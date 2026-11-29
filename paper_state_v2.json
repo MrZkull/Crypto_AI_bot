@@ -234,6 +234,10 @@
       "status": "OPENED",
       "timestamp_ms": 1795802782492
     },
+    "DOGEUSDT_1795919444232": {
+      "status": "OPENED",
+      "timestamp_ms": 1795941452800
+    },
     "DOTUSDT_1793138253647": {
       "status": "OPENED",
       "timestamp_ms": 1793144600492
@@ -6179,6 +6183,136 @@
       "total_fees_usd": 19.221313282086484,
       "tp1": 0.05823101502309358,
       "tp2": 0.059946460763771955
+    },
+    "DOGEUSDT_1795919444232": {
+      "atr_ref": 0.00014743250326692186,
+      "bars_processed": 23,
+      "entry_bar_close_time_ms": 1795921199999,
+      "entry_bar_observation_identity": [
+        "DOGEUSDT",
+        1795920300000,
+        "15m",
+        "binance",
+        "spot"
+      ],
+      "entry_bar_open_time_ms": 1795920300000,
+      "entry_fee_usd": 27.587403794102958,
+      "entry_observation_close_time": 1795919399999,
+      "entry_observation_identity": [
+        "DOGEUSDT",
+        1795918500000,
+        "15m",
+        "binance",
+        "spot"
+      ],
+      "entry_observation_open_time": 1795918500000,
+      "entry_price": 0.05649,
+      "entry_price_source": "NEXT_BAR_OPEN",
+      "entry_ref": 0.05649,
+      "execution_mode": "PAPER_ONLY",
+      "exit_price": 0.05612141874183269,
+      "exit_reason": "STOP_LOSS",
+      "expires_at_ms": 1795941900000,
+      "final_exit_fee_usd": 27.407403794102954,
+      "generated_at": "2026-11-29T02:30:44.232948+00:00",
+      "generated_at_ms": 1795919444232,
+      "initial_risk_usd": 300.0,
+      "interval": "15m",
+      "last_observation_close_time": 1795940999999,
+      "last_observation_identity": [
+        "DOGEUSDT",
+        1795940100000,
+        "15m",
+        "binance",
+        "spot"
+      ],
+      "last_observation_open_time": 1795940100000,
+      "last_processed_candle_close_time": 1795940999999,
+      "live_was_executed_at_signal": false,
+      "logical_symbol": "DOGEUSDT",
+      "model_version": "2026-08-23T19:30:12.136077+00:00",
+      "net_r": -1.1833160252940196,
+      "next_candle_open_time_ms": 1795941000000,
+      "observation_contract": {
+        "btc_source": {
+          "close_time": 1795919399999,
+          "interval": "15m",
+          "logical_symbol": "BTCUSDT",
+          "observation_market": "BINANCE_SPOT",
+          "observation_source": {
+            "exchange": "binance",
+            "market_type": "spot"
+          },
+          "open_time": 1795918500000
+        },
+        "close_time": 1795919399999,
+        "contract_version": "1.0",
+        "execution_instrument": null,
+        "htf_sources": {
+          "1h": {
+            "close_time": 1795917599999,
+            "interval": "1h",
+            "logical_symbol": "DOGEUSDT",
+            "observation_market": "BINANCE_SPOT",
+            "observation_source": {
+              "exchange": "binance",
+              "market_type": "spot"
+            },
+            "open_time": 1795914000000
+          },
+          "4h": {
+            "close_time": 1795910399999,
+            "interval": "4h",
+            "logical_symbol": "DOGEUSDT",
+            "observation_market": "BINANCE_SPOT",
+            "observation_source": {
+              "exchange": "binance",
+              "market_type": "spot"
+            },
+            "open_time": 1795896000000
+          }
+        },
+        "interval": "15m",
+        "logical_symbol": "DOGEUSDT",
+        "observation_market": "BINANCE_SPOT",
+        "observation_source": {
+          "exchange": "binance",
+          "market_type": "spot"
+        },
+        "open_time": 1795918500000,
+        "retrieved_at_ms": 1795919443210
+      },
+      "observation_identity": [
+        "DOGEUSDT",
+        1795918500000,
+        "15m",
+        "binance",
+        "spot"
+      ],
+      "open_time": 1795918500000,
+      "opened_at_ms": 1795920300000,
+      "paper_policy_version": "stage2e-v2",
+      "pred_id": "DOGEUSDT_1795919444232",
+      "qty": 813931.7812622576,
+      "realized_gross_pnl": -300.0,
+      "remaining_qty": 0.0,
+      "resolved_at_ms": 1795941453400,
+      "resolved_candle_close_time": 1795940999999,
+      "side": "BUY",
+      "signal_observation_identity": [
+        "DOGEUSDT",
+        1795918500000,
+        "15m",
+        "binance",
+        "spot"
+      ],
+      "simulated_entry": 0.05649,
+      "state": "CLOSED",
+      "status": "CLOSED",
+      "stop": 0.05612141874183269,
+      "symbol": "DOGEUSDT",
+      "tp1": 0.05700601376143422,
+      "tp2": 0.05759574377450191
     },
     "DOTUSDT_1793138253647": {
       "atr_ref": 0.005775275054027196,
