@@ -636,6 +636,11 @@
       "status": "OPENED",
       "timestamp_ms": 1795996702503
     },
+    "TRUMPUSDT_1796001357246": {
+      "entry_bar_open_time_ms": 1796002200000,
+      "status": "DUPLICATE_SYMBOL_ACTIVE",
+      "timestamp_ms": 1796025359130
+    },
     "TRXUSDT_1794451613778": {
       "entry_bar_open_time_ms": 1794452400000,
       "status": "DIRECTION_LIMIT",
@@ -12374,7 +12379,7 @@
     },
     "TRUMPUSDT_1795979042299": {
       "atr_ref": 0.00807824547233884,
-      "bars_processed": 18,
+      "bars_processed": 24,
       "entry_bar_close_time_ms": 1795980599999,
       "entry_bar_observation_identity": [
         "TRUMPUSDT",
@@ -12398,25 +12403,31 @@
       "entry_price_source": "NEXT_BAR_OPEN",
       "entry_ref": 0.728,
       "execution_mode": "PAPER_ONLY",
+      "exit_price": 0.706,
+      "exit_reason": "EXPIRED",
       "expires_at_ms": 1796001300000,
+      "final_exit_fee_usd": 3.146227740544442,
+      "final_exit_qty": 7427.355383721535,
       "generated_at": "2026-11-29T19:04:02.299635+00:00",
       "generated_at_ms": 1795979042299,
       "initial_risk_usd": 300.0,
       "interval": "15m",
-      "last_observation_close_time": 1795995899999,
+      "last_observation_close_time": 1796001299999,
       "last_observation_identity": [
         "TRUMPUSDT",
-        1795995000000,
+        1796000400000,
         "15m",
         "binance",
         "spot"
       ],
-      "last_observation_open_time": 1795995000000,
-      "last_processed_candle_close_time": 1795995899999,
+      "last_observation_open_time": 1796000400000,
+      "last_processed_candle_close_time": 1796001299999,
       "live_was_executed_at_signal": false,
       "logical_symbol": "TRUMPUSDT",
       "model_version": "2026-08-23T19:30:12.136077+00:00",
-      "next_candle_open_time_ms": 1795995900000,
+      "net_pnl_usd": 360.64878420650064,
+      "net_r": 1.2021626140216688,
+      "next_candle_open_time_ms": 1796001300000,
       "observation_contract": {
         "btc_source": {
           "close_time": 1795978799999,
@@ -12478,7 +12489,10 @@
       "paper_policy_version": "stage2e-v2",
       "pred_id": "TRUMPUSDT_1795979042299",
       "qty": 14854.71076744307,
-      "remaining_qty": 7427.355383721535,
+      "realized_gross_pnl": 373.4018184418738,
+      "remaining_qty": 0.0,
+      "resolved_at_ms": 1796025359695,
+      "resolved_candle_close_time": 1796001299999,
       "side": "SELL",
       "signal_observation_identity": [
         "TRUMPUSDT",
@@ -12488,10 +12502,11 @@
         "spot"
       ],
       "simulated_entry": 0.728,
-      "state": "PARTIAL_TP1",
-      "status": "ACTIVE",
+      "state": "CLOSED",
+      "status": "CLOSED",
       "stop": 0.7481956136808471,
       "symbol": "TRUMPUSDT",
+      "total_fees_usd": 12.75303423537314,
       "tp1": 0.6997261408468141,
       "tp1_fee_usd": 3.118268831609566,
       "tp1_realized_gross_pnl": 209.99999999999986,
