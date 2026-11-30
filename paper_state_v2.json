@@ -646,6 +646,10 @@
       "status": "DIRECTION_LIMIT",
       "timestamp_ms": 1794480830675
     },
+    "TRXUSDT_1796032505939": {
+      "status": "OPENED",
+      "timestamp_ms": 1796073217454
+    },
     "UNIUSDT_1794315726179": {
       "entry_bar_open_time_ms": 1794316500000,
       "status": "DIRECTION_LIMIT",
@@ -12511,6 +12515,139 @@
       "tp1_fee_usd": 3.118268831609566,
       "tp1_realized_gross_pnl": 209.99999999999986,
       "tp2": 0.6674131589574587
+    },
+    "TRXUSDT_1796032505939": {
+      "atr_ref": 0.00045963788987144996,
+      "bars_processed": 24,
+      "entry_bar_close_time_ms": 1796033699999,
+      "entry_bar_observation_identity": [
+        "TRXUSDT",
+        1796032800000,
+        "15m",
+        "binance",
+        "spot"
+      ],
+      "entry_bar_open_time_ms": 1796032800000,
+      "entry_fee_usd": 46.5862377141904,
+      "entry_observation_close_time": 1796031899999,
+      "entry_observation_identity": [
+        "TRXUSDT",
+        1796031000000,
+        "15m",
+        "binance",
+        "spot"
+      ],
+      "entry_observation_open_time": 1796031000000,
+      "entry_price": 0.2974,
+      "entry_price_source": "NEXT_BAR_OPEN",
+      "entry_ref": 0.2974,
+      "execution_mode": "PAPER_ONLY",
+      "exit_price": 0.2962,
+      "exit_reason": "EXPIRED",
+      "expires_at_ms": 1796054400000,
+      "final_exit_fee_usd": 46.3982636548191,
+      "final_exit_qty": 261075.08246015696,
+      "generated_at": "2026-11-30T09:55:05.939149+00:00",
+      "generated_at_ms": 1796032505939,
+      "initial_risk_usd": 300.0,
+      "interval": "15m",
+      "last_observation_close_time": 1796054399999,
+      "last_observation_identity": [
+        "TRXUSDT",
+        1796053500000,
+        "15m",
+        "binance",
+        "spot"
+      ],
+      "last_observation_open_time": 1796053500000,
+      "last_processed_candle_close_time": 1796054399999,
+      "live_was_executed_at_signal": false,
+      "logical_symbol": "TRXUSDT",
+      "model_version": "2026-08-23T19:30:12.136077+00:00",
+      "net_pnl_usd": 220.30559758317335,
+      "net_r": 0.7343519919439112,
+      "next_candle_open_time_ms": 1796054400000,
+      "observation_contract": {
+        "btc_source": {
+          "close_time": 1796031899999,
+          "interval": "15m",
+          "logical_symbol": "BTCUSDT",
+          "observation_market": "BINANCE_SPOT",
+          "observation_source": {
+            "exchange": "binance",
+            "market_type": "spot"
+          },
+          "open_time": 1796031000000
+        },
+        "close_time": 1796031899999,
+        "contract_version": "1.0",
+        "execution_instrument": null,
+        "htf_sources": {
+          "1h": {
+            "close_time": 1796029199999,
+            "interval": "1h",
+            "logical_symbol": "TRXUSDT",
+            "observation_market": "BINANCE_SPOT",
+            "observation_source": {
+              "exchange": "binance",
+              "market_type": "spot"
+            },
+            "open_time": 1796025600000
+          },
+          "4h": {
+            "close_time": 1796025599999,
+            "interval": "4h",
+            "logical_symbol": "TRXUSDT",
+            "observation_market": "BINANCE_SPOT",
+            "observation_source": {
+              "exchange": "binance",
+              "market_type": "spot"
+            },
+            "open_time": 1796011200000
+          }
+        },
+        "interval": "15m",
+        "logical_symbol": "TRXUSDT",
+        "observation_market": "BINANCE_SPOT",
+        "observation_source": {
+          "exchange": "binance",
+          "market_type": "spot"
+        },
+        "open_time": 1796031000000,
+        "retrieved_at_ms": 1796032505084
+      },
+      "observation_identity": [
+        "TRXUSDT",
+        1796031000000,
+        "15m",
+        "binance",
+        "spot"
+      ],
+      "open_time": 1796031000000,
+      "opened_at_ms": 1796032800000,
+      "paper_policy_version": "stage2e-v2",
+      "pred_id": "TRXUSDT_1796032505939",
+      "qty": 261075.08246015696,
+      "realized_gross_pnl": 313.29009895218286,
+      "remaining_qty": 0.0,
+      "resolved_at_ms": 1796073218118,
+      "resolved_candle_close_time": 1796054399999,
+      "side": "SELL",
+      "signal_observation_identity": [
+        "TRXUSDT",
+        1796031000000,
+        "15m",
+        "binance",
+        "spot"
+      ],
+      "simulated_entry": 0.2974,
+      "state": "CLOSED",
+      "status": "CLOSED",
+      "stop": 0.2985490947246786,
+      "symbol": "TRXUSDT",
+      "total_fees_usd": 92.98450136900951,
+      "tp1": 0.2957912673854499,
+      "tp2": 0.2939527158259641
     },
     "UNIUSDT_1794760272073": {
       "atr_ref": 0.04765186148476678,
