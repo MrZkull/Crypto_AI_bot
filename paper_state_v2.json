@@ -20,6 +20,10 @@
       "status": "OPENED",
       "timestamp_ms": 1794886912346
     },
+    "AAVEUSDT_1796080347347": {
+      "status": "OPENED",
+      "timestamp_ms": 1796121665681
+    },
     "ADAUSDT_1793400045566": {
       "status": "OPENED",
       "timestamp_ms": 1793407300228
@@ -52,6 +56,10 @@
     "ADAUSDT_1795790962014": {
       "status": "OPENED",
       "timestamp_ms": 1795802781227
+    },
+    "ADAUSDT_1796080357677": {
+      "status": "OPENED",
+      "timestamp_ms": 1796121666234
     },
     "ALGOUSDT_1793170086338": {
       "status": "OPENED",
@@ -381,6 +389,10 @@
       "status": "OPENED",
       "timestamp_ms": 1795253824350
     },
+    "FILUSDT_1796080372731": {
+      "status": "OPENED",
+      "timestamp_ms": 1796121666805
+    },
     "HBARUSDT_1793138294963": {
       "status": "OPENED",
       "timestamp_ms": 1793144601440
@@ -477,6 +489,10 @@
     "NEARUSDT_1794358124376": {
       "status": "OPENED",
       "timestamp_ms": 1794376609474
+    },
+    "NEARUSDT_1796080320472": {
+      "status": "OPENED",
+      "timestamp_ms": 1796121667355
     },
     "PUMPUSDT_1794358149426": {
       "status": "OPENED",
@@ -669,6 +685,11 @@
       "status": "DUPLICATE_SYMBOL_ACTIVE",
       "timestamp_ms": 1794793878946
     },
+    "UNIUSDT_1796080325679": {
+      "entry_bar_open_time_ms": 1796080500000,
+      "status": "DIRECTION_LIMIT",
+      "timestamp_ms": 1796121667915
+    },
     "XLMUSDT_1793365591599": {
       "status": "OPENED",
       "timestamp_ms": 1793375407137
@@ -687,6 +708,11 @@
       "entry_bar_open_time_ms": 1794479400000,
       "status": "DIRECTION_LIMIT",
       "timestamp_ms": 1794480834047
+    },
+    "XLMUSDT_1796080362459": {
+      "entry_bar_open_time_ms": 1796080500000,
+      "status": "DIRECTION_LIMIT",
+      "timestamp_ms": 1796121668479
     },
     "XRPUSDT_1793584273020": {
       "entry_bar_open_time_ms": 1793584800000,
@@ -762,6 +788,11 @@
       "entry_bar_open_time_ms": 1795791600000,
       "status": "DIRECTION_LIMIT",
       "timestamp_ms": 1795802783756
+    },
+    "XRPUSDT_1796080317902": {
+      "entry_bar_open_time_ms": 1796080500000,
+      "status": "DIRECTION_LIMIT",
+      "timestamp_ms": 1796121669048
     },
     "ZECUSDT_1794410240847": {
       "status": "OPENED",
@@ -1424,6 +1455,136 @@
       "symbol": "AAVEUSDT",
       "tp1": 107.90628928488297,
       "tp2": 105.51347703903495
+    },
+    "AAVEUSDT_1796080347347": {
+      "atr_ref": 0.6993429228620752,
+      "bars_processed": 14,
+      "entry_bar_close_time_ms": 1796081399999,
+      "entry_bar_observation_identity": [
+        "AAVEUSDT",
+        1796080500000,
+        "15m",
+        "binance",
+        "spot"
+      ],
+      "entry_bar_open_time_ms": 1796080500000,
+      "entry_fee_usd": 9.816643274095096,
+      "entry_observation_close_time": 1796079599999,
+      "entry_observation_identity": [
+        "AAVEUSDT",
+        1796078700000,
+        "15m",
+        "binance",
+        "spot"
+      ],
+      "entry_observation_open_time": 1796078700000,
+      "entry_price": 95.35,
+      "entry_price_source": "NEXT_BAR_OPEN",
+      "entry_ref": 95.35,
+      "execution_mode": "PAPER_ONLY",
+      "exit_price": 97.09835730715518,
+      "exit_reason": "STOP_LOSS",
+      "expires_at_ms": 1796102100000,
+      "final_exit_fee_usd": 9.996643274095096,
+      "generated_at": "2026-11-30T23:12:27.347801+00:00",
+      "generated_at_ms": 1796080347347,
+      "initial_risk_usd": 300.0,
+      "interval": "15m",
+      "last_observation_close_time": 1796093099999,
+      "last_observation_identity": [
+        "AAVEUSDT",
+        1796092200000,
+        "15m",
+        "binance",
+        "spot"
+      ],
+      "last_observation_open_time": 1796092200000,
+      "last_processed_candle_close_time": 1796093099999,
+      "live_was_executed_at_signal": false,
+      "logical_symbol": "AAVEUSDT",
+      "model_version": "2026-08-23T19:30:12.136077+00:00",
+      "net_r": -1.0660442884939674,
+      "next_candle_open_time_ms": 1796093100000,
+      "observation_contract": {
+        "btc_source": {
+          "close_time": 1796079599999,
+          "interval": "15m",
+          "logical_symbol": "BTCUSDT",
+          "observation_market": "BINANCE_SPOT",
+          "observation_source": {
+            "exchange": "binance",
+            "market_type": "spot"
+          },
+          "open_time": 1796078700000
+        },
+        "close_time": 1796079599999,
+        "contract_version": "1.0",
+        "execution_instrument": null,
+        "htf_sources": {
+          "1h": {
+            "close_time": 1796079599999,
+            "interval": "1h",
+            "logical_symbol": "AAVEUSDT",
+            "observation_market": "BINANCE_SPOT",
+            "observation_source": {
+              "exchange": "binance",
+              "market_type": "spot"
+            },
+            "open_time": 1796076000000
+          },
+          "4h": {
+            "close_time": 1796068799999,
+            "interval": "4h",
+            "logical_symbol": "AAVEUSDT",
+            "observation_market": "BINANCE_SPOT",
+            "observation_source": {
+              "exchange": "binance",
+              "market_type": "spot"
+            },
+            "open_time": 1796054400000
+          }
+        },
+        "interval": "15m",
+        "logical_symbol": "AAVEUSDT",
+        "observation_market": "BINANCE_SPOT",
+        "observation_source": {
+          "exchange": "binance",
+          "market_type": "spot"
+        },
+        "open_time": 1796078700000,
+        "retrieved_at_ms": 1796080346474
+      },
+      "observation_identity": [
+        "AAVEUSDT",
+        1796078700000,
+        "15m",
+        "binance",
+        "spot"
+      ],
+      "open_time": 1796078700000,
+      "opened_at_ms": 1796080500000,
+      "paper_policy_version": "stage2e-v2",
+      "pred_id": "AAVEUSDT_1796080347347",
+      "qty": 171.5896394702866,
+      "realized_gross_pnl": -300.0,
+      "remaining_qty": 0.0,
+      "resolved_at_ms": 1796121669615,
+      "resolved_candle_close_time": 1796093099999,
+      "side": "SELL",
+      "signal_observation_identity": [
+        "AAVEUSDT",
+        1796078700000,
+        "15m",
+        "binance",
+        "spot"
+      ],
+      "simulated_entry": 95.35,
+      "state": "CLOSED",
+      "status": "CLOSED",
+      "stop": 97.09835730715518,
+      "symbol": "AAVEUSDT",
+      "tp1": 92.90229976998273,
+      "tp2": 90.10492807853443
     },
     "ADAUSDT_1793400045566": {
       "atr_ref": 0.0009436267774764475,
@@ -2356,6 +2517,136 @@
       "total_fees_usd": 17.790378103843167,
       "tp1": 0.1508899952640072,
       "tp2": 0.15567856128001542
+    },
+    "ADAUSDT_1796080357677": {
+      "atr_ref": 0.0009916848429834511,
+      "bars_processed": 12,
+      "entry_bar_close_time_ms": 1796081399999,
+      "entry_bar_observation_identity": [
+        "ADAUSDT",
+        1796080500000,
+        "15m",
+        "binance",
+        "spot"
+      ],
+      "entry_bar_open_time_ms": 1796080500000,
+      "entry_fee_usd": 10.694526668465935,
+      "entry_observation_close_time": 1796079599999,
+      "entry_observation_identity": [
+        "ADAUSDT",
+        1796078700000,
+        "15m",
+        "binance",
+        "spot"
+      ],
+      "entry_observation_open_time": 1796078700000,
+      "entry_price": 0.1473,
+      "entry_price_source": "NEXT_BAR_OPEN",
+      "entry_ref": 0.1473,
+      "execution_mode": "PAPER_ONLY",
+      "exit_price": 0.14977921210745862,
+      "exit_reason": "STOP_LOSS",
+      "expires_at_ms": 1796102100000,
+      "final_exit_fee_usd": 10.874526668465936,
+      "generated_at": "2026-11-30T23:12:37.677521+00:00",
+      "generated_at_ms": 1796080357677,
+      "initial_risk_usd": 300.0,
+      "interval": "15m",
+      "last_observation_close_time": 1796091299999,
+      "last_observation_identity": [
+        "ADAUSDT",
+        1796090400000,
+        "15m",
+        "binance",
+        "spot"
+      ],
+      "last_observation_open_time": 1796090400000,
+      "last_processed_candle_close_time": 1796091299999,
+      "live_was_executed_at_signal": false,
+      "logical_symbol": "ADAUSDT",
+      "model_version": "2026-08-23T19:30:12.136077+00:00",
+      "net_r": -1.0718968444564396,
+      "next_candle_open_time_ms": 1796091300000,
+      "observation_contract": {
+        "btc_source": {
+          "close_time": 1796079599999,
+          "interval": "15m",
+          "logical_symbol": "BTCUSDT",
+          "observation_market": "BINANCE_SPOT",
+          "observation_source": {
+            "exchange": "binance",
+            "market_type": "spot"
+          },
+          "open_time": 1796078700000
+        },
+        "close_time": 1796079599999,
+        "contract_version": "1.0",
+        "execution_instrument": null,
+        "htf_sources": {
+          "1h": {
+            "close_time": 1796079599999,
+            "interval": "1h",
+            "logical_symbol": "ADAUSDT",
+            "observation_market": "BINANCE_SPOT",
+            "observation_source": {
+              "exchange": "binance",
+              "market_type": "spot"
+            },
+            "open_time": 1796076000000
+          },
+          "4h": {
+            "close_time": 1796068799999,
+            "interval": "4h",
+            "logical_symbol": "ADAUSDT",
+            "observation_market": "BINANCE_SPOT",
+            "observation_source": {
+              "exchange": "binance",
+              "market_type": "spot"
+            },
+            "open_time": 1796054400000
+          }
+        },
+        "interval": "15m",
+        "logical_symbol": "ADAUSDT",
+        "observation_market": "BINANCE_SPOT",
+        "observation_source": {
+          "exchange": "binance",
+          "market_type": "spot"
+        },
+        "open_time": 1796078700000,
+        "retrieved_at_ms": 1796080356777
+      },
+      "observation_identity": [
+        "ADAUSDT",
+        1796078700000,
+        "15m",
+        "binance",
+        "spot"
+      ],
+      "open_time": 1796078700000,
+      "opened_at_ms": 1796080500000,
+      "paper_policy_version": "stage2e-v2",
+      "pred_id": "ADAUSDT_1796080357677",
+      "qty": 121006.18543183908,
+      "realized_gross_pnl": -300.0,
+      "remaining_qty": 0.0,
+      "resolved_at_ms": 1796121670183,
+      "resolved_candle_close_time": 1796091299999,
+      "side": "SELL",
+      "signal_observation_identity": [
+        "ADAUSDT",
+        1796078700000,
+        "15m",
+        "binance",
+        "spot"
+      ],
+      "simulated_entry": 0.1473,
+      "state": "CLOSED",
+      "status": "CLOSED",
+      "stop": 0.14977921210745862,
+      "symbol": "ADAUSDT",
+      "tp1": 0.1438291030495579,
+      "tp2": 0.1398623636776241
     },
     "ALGOUSDT_1793170086338": {
       "atr_ref": 0.0004412510455201438,
@@ -9229,6 +9520,139 @@
       "tp1": 0.5194677497248711,
       "tp2": 0.5058308922675808
     },
+    "FILUSDT_1796080372731": {
+      "atr_ref": 0.0035613658974910155,
+      "bars_processed": 24,
+      "entry_bar_close_time_ms": 1796081399999,
+      "entry_bar_observation_identity": [
+        "FILUSDT",
+        1796080500000,
+        "15m",
+        "binance",
+        "spot"
+      ],
+      "entry_bar_open_time_ms": 1796080500000,
+      "entry_fee_usd": 10.700838132596278,
+      "entry_observation_close_time": 1796079599999,
+      "entry_observation_identity": [
+        "FILUSDT",
+        1796078700000,
+        "15m",
+        "binance",
+        "spot"
+      ],
+      "entry_observation_open_time": 1796078700000,
+      "entry_price": 0.5293,
+      "entry_price_source": "NEXT_BAR_OPEN",
+      "entry_ref": 0.5293,
+      "execution_mode": "PAPER_ONLY",
+      "exit_price": 0.5296,
+      "exit_reason": "EXPIRED",
+      "expires_at_ms": 1796102100000,
+      "final_exit_fee_usd": 10.706903221279028,
+      "final_exit_qty": 33694.937126381636,
+      "generated_at": "2026-11-30T23:12:52.731695+00:00",
+      "generated_at_ms": 1796080372731,
+      "initial_risk_usd": 300.0,
+      "interval": "15m",
+      "last_observation_close_time": 1796102099999,
+      "last_observation_identity": [
+        "FILUSDT",
+        1796101200000,
+        "15m",
+        "binance",
+        "spot"
+      ],
+      "last_observation_open_time": 1796101200000,
+      "last_processed_candle_close_time": 1796102099999,
+      "live_was_executed_at_signal": false,
+      "logical_symbol": "FILUSDT",
+      "model_version": "2026-08-23T19:30:12.136077+00:00",
+      "net_pnl_usd": -31.51622249178868,
+      "net_r": -0.10505407497262893,
+      "next_candle_open_time_ms": 1796102100000,
+      "observation_contract": {
+        "btc_source": {
+          "close_time": 1796079599999,
+          "interval": "15m",
+          "logical_symbol": "BTCUSDT",
+          "observation_market": "BINANCE_SPOT",
+          "observation_source": {
+            "exchange": "binance",
+            "market_type": "spot"
+          },
+          "open_time": 1796078700000
+        },
+        "close_time": 1796079599999,
+        "contract_version": "1.0",
+        "execution_instrument": null,
+        "htf_sources": {
+          "1h": {
+            "close_time": 1796079599999,
+            "interval": "1h",
+            "logical_symbol": "FILUSDT",
+            "observation_market": "BINANCE_SPOT",
+            "observation_source": {
+              "exchange": "binance",
+              "market_type": "spot"
+            },
+            "open_time": 1796076000000
+          },
+          "4h": {
+            "close_time": 1796068799999,
+            "interval": "4h",
+            "logical_symbol": "FILUSDT",
+            "observation_market": "BINANCE_SPOT",
+            "observation_source": {
+              "exchange": "binance",
+              "market_type": "spot"
+            },
+            "open_time": 1796054400000
+          }
+        },
+        "interval": "15m",
+        "logical_symbol": "FILUSDT",
+        "observation_market": "BINANCE_SPOT",
+        "observation_source": {
+          "exchange": "binance",
+          "market_type": "spot"
+        },
+        "open_time": 1796078700000,
+        "retrieved_at_ms": 1796080371863
+      },
+      "observation_identity": [
+        "FILUSDT",
+        1796078700000,
+        "15m",
+        "binance",
+        "spot"
+      ],
+      "open_time": 1796078700000,
+      "opened_at_ms": 1796080500000,
+      "paper_policy_version": "stage2e-v2",
+      "pred_id": "FILUSDT_1796080372731",
+      "qty": 33694.937126381636,
+      "realized_gross_pnl": -10.108481137913378,
+      "remaining_qty": 0.0,
+      "resolved_at_ms": 1796121670774,
+      "resolved_candle_close_time": 1796102099999,
+      "side": "SELL",
+      "signal_observation_identity": [
+        "FILUSDT",
+        1796078700000,
+        "15m",
+        "binance",
+        "spot"
+      ],
+      "simulated_entry": 0.5293,
+      "state": "CLOSED",
+      "status": "CLOSED",
+      "stop": 0.5382034147437276,
+      "symbol": "FILUSDT",
+      "total_fees_usd": 21.407741353875306,
+      "tp1": 0.5168352193587814,
+      "tp2": 0.5025897557688174
+    },
     "HBARUSDT_1793138294963": {
       "atr_ref": 0.00036963298402393645,
       "bars_processed": 23,
@@ -10933,6 +11357,136 @@
       "symbol": "NEARUSDT",
       "tp1": 3.525073827634152,
       "tp2": 3.4051582020731823
+    },
+    "NEARUSDT_1796080320472": {
+      "atr_ref": 0.02837051513846243,
+      "bars_processed": 13,
+      "entry_bar_close_time_ms": 1796081399999,
+      "entry_bar_observation_identity": [
+        "NEARUSDT",
+        1796080500000,
+        "15m",
+        "binance",
+        "spot"
+      ],
+      "entry_bar_open_time_ms": 1796080500000,
+      "entry_fee_usd": 7.900314777722666,
+      "entry_observation_close_time": 1796079599999,
+      "entry_observation_identity": [
+        "NEARUSDT",
+        1796078700000,
+        "15m",
+        "binance",
+        "spot"
+      ],
+      "entry_observation_open_time": 1796078700000,
+      "entry_price": 3.113,
+      "entry_price_source": "NEXT_BAR_OPEN",
+      "entry_ref": 3.113,
+      "execution_mode": "PAPER_ONLY",
+      "exit_price": 3.1839262878461563,
+      "exit_reason": "STOP_LOSS",
+      "expires_at_ms": 1796102100000,
+      "final_exit_fee_usd": 8.080314777722666,
+      "generated_at": "2026-11-30T23:12:00.473102+00:00",
+      "generated_at_ms": 1796080320473,
+      "initial_risk_usd": 300.0,
+      "interval": "15m",
+      "last_observation_close_time": 1796092199999,
+      "last_observation_identity": [
+        "NEARUSDT",
+        1796091300000,
+        "15m",
+        "binance",
+        "spot"
+      ],
+      "last_observation_open_time": 1796091300000,
+      "last_processed_candle_close_time": 1796092199999,
+      "live_was_executed_at_signal": false,
+      "logical_symbol": "NEARUSDT",
+      "model_version": "2026-08-23T19:30:12.136077+00:00",
+      "net_r": -1.0532687651848178,
+      "next_candle_open_time_ms": 1796092200000,
+      "observation_contract": {
+        "btc_source": {
+          "close_time": 1796079599999,
+          "interval": "15m",
+          "logical_symbol": "BTCUSDT",
+          "observation_market": "BINANCE_SPOT",
+          "observation_source": {
+            "exchange": "binance",
+            "market_type": "spot"
+          },
+          "open_time": 1796078700000
+        },
+        "close_time": 1796079599999,
+        "contract_version": "1.0",
+        "execution_instrument": null,
+        "htf_sources": {
+          "1h": {
+            "close_time": 1796079599999,
+            "interval": "1h",
+            "logical_symbol": "NEARUSDT",
+            "observation_market": "BINANCE_SPOT",
+            "observation_source": {
+              "exchange": "binance",
+              "market_type": "spot"
+            },
+            "open_time": 1796076000000
+          },
+          "4h": {
+            "close_time": 1796068799999,
+            "interval": "4h",
+            "logical_symbol": "NEARUSDT",
+            "observation_market": "BINANCE_SPOT",
+            "observation_source": {
+              "exchange": "binance",
+              "market_type": "spot"
+            },
+            "open_time": 1796054400000
+          }
+        },
+        "interval": "15m",
+        "logical_symbol": "NEARUSDT",
+        "observation_market": "BINANCE_SPOT",
+        "observation_source": {
+          "exchange": "binance",
+          "market_type": "spot"
+        },
+        "open_time": 1796078700000,
+        "retrieved_at_ms": 1796080319309
+      },
+      "observation_identity": [
+        "NEARUSDT",
+        1796078700000,
+        "15m",
+        "binance",
+        "spot"
+      ],
+      "open_time": 1796078700000,
+      "opened_at_ms": 1796080500000,
+      "paper_policy_version": "stage2e-v2",
+      "pred_id": "NEARUSDT_1796080320472",
+      "qty": 4229.743429554913,
+      "realized_gross_pnl": -300.00000000000006,
+      "remaining_qty": 0.0,
+      "resolved_at_ms": 1796121671330,
+      "resolved_candle_close_time": 1796092199999,
+      "side": "SELL",
+      "signal_observation_identity": [
+        "NEARUSDT",
+        1796078700000,
+        "15m",
+        "binance",
+        "spot"
+      ],
+      "simulated_entry": 3.113,
+      "state": "CLOSED",
+      "status": "CLOSED",
+      "stop": 3.1839262878461563,
+      "symbol": "NEARUSDT",
+      "tp1": 3.0137031970153814,
+      "tp2": 2.9002211364615316
     },
     "PUMPUSDT_1794358149426": {
       "atr_ref": 3.1069894714966696e-05,
