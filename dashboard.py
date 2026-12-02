@@ -210,8 +210,7 @@ def enforce_dashboard_auth():
     if request.path == "/login" and request.method == "GET":
         return None
 
-    # Validate same-origin on all unsafe methods (including /api/login & /api/logout)
-    if request.method in _UNSAFE_METHODS:
+    def _origin_matches() -> bool:
         origin_header = request.headers.get("Origin", "")
         if origin_header:
             supplied_origin = _canonical_origin(origin_header, allow_path=False)
@@ -219,17 +218,15 @@ def enforce_dashboard_auth():
             supplied_origin = _canonical_origin(
                 request.headers.get("Referer", ""), allow_path=True
             )
-        if supplied_origin != expected_origin:
-            return jsonify({
-                "ok": False,
-                "error": "cross_origin_request_rejected",
-            }), 403
+        return supplied_origin == expected_origin
 
-    # /api/login authenticates the user and sets the signed HttpOnly cookie
+    # /api/login must still pass same-origin check before authenticating credentials
     if request.path == "/api/login" and request.method == "POST":
+        if not _origin_matches():
+            return jsonify({"ok": False, "error": "cross_origin_request_rejected"}), 403
         return None
 
-    # Check either signed session cookie OR HTTP Basic Auth header
+    # Authenticate BEFORE origin/read-only checks so unauthenticated requests always get 401/redirect
     cookie_tok = request.cookies.get(_SESSION_COOKIE_NAME, "")
     cookie_ok = _verify_session_token(cookie_tok, expected_user, expected_password)
 
@@ -247,6 +244,12 @@ def enforce_dashboard_auth():
             return _unauthorized_response()
     elif not (cookie_ok or basic_ok):
         return _unauthorized_response()
+
+    if request.method in _UNSAFE_METHODS and not _origin_matches():
+        return jsonify({
+            "ok": False,
+            "error": "cross_origin_request_rejected",
+        }), 403
 
     if (
         request.method in _UNSAFE_METHODS
@@ -571,7 +574,7 @@ def gh_fetch(filename: str):
     return None
 
 def gh_push(filename: str, content_dict, max_retries: int = 2) -> bool:
-    if not GH_TOKEN or not GH_REPO:
+    if _dashboard_read_only_mode() or not GH_TOKEN or not GH_REPO:
         return False
     headers = {"Authorization": f"token {GH_TOKEN}", "Accept": "application/vnd.github.v3+json"}
     url = f"https://api.github.com/repos/{GH_REPO}/contents/{filename}?ref={GH_BRANCH}"
@@ -656,7 +659,9 @@ def _log_email_attempt(recipient: str, scope: str, summary: dict, status: str):
         except Exception: pass
     _cache[EMAIL_TRACKER_FILE] = logs
     _cache_ts[EMAIL_TRACKER_FILE] = time.time()
-    gh_push(EMAIL_TRACKER_FILE, logs)
+    if not _dashboard_read_only_mode():
+
+        gh_push(EMAIL_TRACKER_FILE, logs)
 
 @app.route("/api/dashboard_state", methods=["GET"])
 def api_dashboard_state():
