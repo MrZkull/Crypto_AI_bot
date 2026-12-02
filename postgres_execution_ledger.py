@@ -1,8 +1,8 @@
 """PostgreSQL-backed execution ledger for multi-host deployments.
 
-This module stores order intents, append-only events, and fenced run leases in
-shared PostgreSQL. It does not submit, cancel, or amend exchange orders. Schema
-v2 adds monotonic lease generations and database-validated write fencing.
+This module mirrors the ExecutionLedger interface but stores order intents,
+append-only events, and run leases in a shared PostgreSQL database. It does not
+submit, cancel, or amend exchange orders.
 
 The caller must provide a dedicated database DSN. Connections are opened per
 operation so independent GitHub Actions runners and Render processes contend
@@ -18,6 +18,8 @@ import uuid
 from decimal import Decimal
 from typing import Any, Mapping, Optional
 
+from fill_lifecycle import parse_signed_fee
+
 from exchange_reliability import (
     IdempotencyConflict,
     InvalidTransition,
@@ -27,6 +29,8 @@ from exchange_reliability import (
     UnresolvedExecutionState,
     _ALLOWED_TRANSITIONS,
     _decimal,
+    StaleWriterFence,
+    WriterFence,
 )
 
 
@@ -73,13 +77,9 @@ _SCHEMA_STATEMENTS = (
         owner_id TEXT NOT NULL,
         expires_at DOUBLE PRECISION NOT NULL,
         updated_at DOUBLE PRECISION NOT NULL,
-        fencing_token BIGINT NOT NULL DEFAULT 0
+        generation BIGINT NOT NULL DEFAULT 1
     )
     """,
-    "ALTER TABLE run_leases ADD COLUMN IF NOT EXISTS fencing_token BIGINT NOT NULL DEFAULT 0",
-    "UPDATE run_leases SET fencing_token=0 WHERE fencing_token IS NULL",
-    "ALTER TABLE run_leases ALTER COLUMN fencing_token SET DEFAULT 0",
-    "ALTER TABLE run_leases ALTER COLUMN fencing_token SET NOT NULL",
     """
     CREATE TABLE IF NOT EXISTS execution_ledger_schema (
         version INTEGER PRIMARY KEY,
@@ -87,104 +87,35 @@ _SCHEMA_STATEMENTS = (
     )
     """,
     "INSERT INTO execution_ledger_schema(version, applied_at) VALUES (1, EXTRACT(EPOCH FROM NOW())) ON CONFLICT (version) DO NOTHING",
-    "INSERT INTO execution_ledger_schema(version, applied_at) VALUES (2, EXTRACT(EPOCH FROM NOW())) ON CONFLICT (version) DO NOTHING",
-    """
-    CREATE TABLE IF NOT EXISTS execution_mutations (
-        mutation_id TEXT PRIMARY KEY,
-        exchange TEXT NOT NULL,
-        environment TEXT NOT NULL,
-        account_id TEXT NOT NULL,
-        operation TEXT NOT NULL,
-        resource_id TEXT NOT NULL,
-        request_hash TEXT NOT NULL,
-        payload_json TEXT NOT NULL,
-        state TEXT NOT NULL,
-        response_id TEXT,
-        created_at DOUBLE PRECISION NOT NULL,
-        updated_at DOUBLE PRECISION NOT NULL
-    )
-    """,
-    "CREATE INDEX IF NOT EXISTS idx_execution_mutations_scope ON execution_mutations(exchange, environment, account_id, created_at)",
-    "CREATE INDEX IF NOT EXISTS idx_execution_mutations_unresolved ON execution_mutations(exchange, environment, account_id, state) WHERE state IN ('SUBMITTING','UNKNOWN')",
-    """CREATE TABLE IF NOT EXISTS execution_mutation_events (
-        event_id BIGSERIAL PRIMARY KEY,
-        mutation_id TEXT NOT NULL REFERENCES execution_mutations(mutation_id),
-        event_type TEXT NOT NULL,
-        state TEXT NOT NULL,
-        payload_json TEXT NOT NULL,
-        created_at DOUBLE PRECISION NOT NULL
+
+    "ALTER TABLE order_intents ADD COLUMN IF NOT EXISTS required_protection_quantity TEXT NOT NULL DEFAULT '0'",
+    "UPDATE order_intents SET required_protection_quantity=filled_quantity WHERE reduce_only=FALSE AND CAST(filled_quantity AS NUMERIC)>0 AND CAST(required_protection_quantity AS NUMERIC)=0",
+    """CREATE TABLE IF NOT EXISTS execution_mutations (
+        mutation_id TEXT PRIMARY KEY, exchange TEXT NOT NULL, environment TEXT NOT NULL, account_id TEXT NOT NULL,
+        operation TEXT NOT NULL, resource_id TEXT NOT NULL, request_hash TEXT NOT NULL, payload_json TEXT NOT NULL,
+        state TEXT NOT NULL, response_id TEXT, created_at DOUBLE PRECISION NOT NULL, updated_at DOUBLE PRECISION NOT NULL
     )""",
-    "CREATE INDEX IF NOT EXISTS idx_execution_mutation_events_mutation ON execution_mutation_events(mutation_id, event_id)",
-    """
-    CREATE TABLE IF NOT EXISTS execution_protection_links (
-        parent_intent_id TEXT NOT NULL REFERENCES order_intents(intent_id),
-        protective_intent_id TEXT NOT NULL REFERENCES order_intents(intent_id),
-        active BOOLEAN NOT NULL DEFAULT TRUE,
-        payload_json TEXT NOT NULL,
-        created_at DOUBLE PRECISION NOT NULL,
-        updated_at DOUBLE PRECISION NOT NULL,
-        PRIMARY KEY(parent_intent_id, protective_intent_id)
-    )
-    """,
-    "CREATE INDEX IF NOT EXISTS idx_execution_protection_active ON execution_protection_links(protective_intent_id, active)",
-    "INSERT INTO execution_ledger_schema(version, applied_at) VALUES (3, EXTRACT(EPOCH FROM NOW())) ON CONFLICT (version) DO NOTHING",
-    "INSERT INTO execution_ledger_schema(version, applied_at) VALUES (4, EXTRACT(EPOCH FROM NOW())) ON CONFLICT (version) DO NOTHING",
+    "CREATE INDEX IF NOT EXISTS idx_execution_mutations_scope ON execution_mutations(exchange,environment,account_id,created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_execution_mutations_unresolved ON execution_mutations(exchange,environment,account_id,state) WHERE state IN ('SUBMITTING','UNKNOWN')",
+    """CREATE TABLE IF NOT EXISTS execution_mutation_events (
+        event_id BIGSERIAL PRIMARY KEY, mutation_id TEXT NOT NULL REFERENCES execution_mutations(mutation_id),
+        event_type TEXT NOT NULL, state TEXT NOT NULL, payload_json TEXT NOT NULL, created_at DOUBLE PRECISION NOT NULL
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_execution_mutation_events_mutation ON execution_mutation_events(mutation_id,event_id)",
+    """CREATE TABLE IF NOT EXISTS execution_protection_links (
+        parent_intent_id TEXT NOT NULL REFERENCES order_intents(intent_id), protective_intent_id TEXT NOT NULL REFERENCES order_intents(intent_id),
+        active BOOLEAN NOT NULL DEFAULT TRUE, payload_json TEXT NOT NULL, created_at DOUBLE PRECISION NOT NULL,
+        updated_at DOUBLE PRECISION NOT NULL, PRIMARY KEY(parent_intent_id,protective_intent_id)
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_execution_protection_active ON execution_protection_links(protective_intent_id,active)",
+    """CREATE TABLE IF NOT EXISTS execution_exit_links (
+        parent_intent_id TEXT NOT NULL REFERENCES order_intents(intent_id), exit_intent_id TEXT NOT NULL REFERENCES order_intents(intent_id),
+        applied_filled_quantity TEXT NOT NULL DEFAULT '0', payload_json TEXT NOT NULL, created_at DOUBLE PRECISION NOT NULL,
+        updated_at DOUBLE PRECISION NOT NULL, PRIMARY KEY(parent_intent_id,exit_intent_id), UNIQUE(exit_intent_id)
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_execution_exit_parent ON execution_exit_links(parent_intent_id,updated_at)",
+    "INSERT INTO execution_ledger_schema(version, applied_at) VALUES (2, EXTRACT(EPOCH FROM clock_timestamp())) ON CONFLICT (version) DO NOTHING",
 )
-
-
-def apply_schema_migrations(
-    dsn: str,
-    *,
-    sslmode: str = "require",
-    connect_timeout: int = 10,
-) -> int:
-    """Apply the idempotent execution-ledger schema using a migration DSN.
-
-    This function performs DDL and must never be called by the scanner or
-    dashboard runtime. The supplied database role must own the schema/tables
-    or otherwise have the required CREATE/ALTER privileges. Runtime roles
-    should be limited to SELECT/INSERT/UPDATE plus sequence access.
-    """
-    if not isinstance(dsn, str) or not dsn.strip():
-        raise ValueError("A privileged PostgreSQL migration DSN is required")
-    if sslmode not in {"disable", "allow", "prefer", "require", "verify-ca", "verify-full"}:
-        raise ValueError("Unsupported PostgreSQL sslmode")
-    if int(connect_timeout) < 1 or int(connect_timeout) > 60:
-        raise ValueError("connect_timeout must be between 1 and 60 seconds")
-    try:
-        psycopg = importlib.import_module("psycopg")
-        rows_module = importlib.import_module("psycopg.rows")
-        dict_row = rows_module.dict_row
-    except ImportError as exc:
-        raise RuntimeError(
-            "PostgreSQL migrations require psycopg 3; install requirements-postgres.txt"
-        ) from exc
-    try:
-        with psycopg.connect(
-            dsn.strip(), connect_timeout=int(connect_timeout), sslmode=sslmode,
-            row_factory=dict_row,
-        ) as conn:
-            with conn.cursor() as cur:
-                # Serialize deployment jobs so two migrations cannot interleave.
-                cur.execute(
-                    "SELECT pg_advisory_xact_lock(hashtext(%s))",
-                    ("cryptobot_execution_ledger_schema",),
-                )
-                for statement in _SCHEMA_STATEMENTS:
-                    cur.execute(statement)
-                cur.execute("SELECT MAX(version) AS version FROM execution_ledger_schema")
-                row = cur.fetchone()
-                version = int(row["version"] or 0) if row else 0
-                if version != 4:
-                    raise ReliabilityError("Unsupported execution-ledger schema version after migration")
-                return version
-    except ReliabilityError:
-        raise
-    except Exception as exc:
-        # Do not include driver exception text: it can contain host/user details.
-        raise ReliabilityError(
-            f"Could not apply PostgreSQL execution-ledger migrations ({type(exc).__name__})"
-        ) from exc
 
 
 class PostgresExecutionLedger:
@@ -192,9 +123,8 @@ class PostgresExecutionLedger:
 
     Each method obtains its own connection and transaction. Row transitions use
     SELECT ... FOR UPDATE, and run lease acquisition is one conditional UPSERT.
-    When require_fenced_writes is enabled, every ledger mutation must present a
-    still-current owner/generation tuple which is checked and row-locked in the
-    same transaction as that mutation.
+    This provides cross-process coordination only for processes connected to
+    the same PostgreSQL database.
     """
 
     def __init__(
@@ -203,7 +133,8 @@ class PostgresExecutionLedger:
         *,
         sslmode: str = "require",
         connect_timeout: int = 10,
-        require_fenced_writes: bool = False,
+        require_writer_fence: bool = False,
+        initialize_schema: bool = True,
     ) -> None:
         if not isinstance(dsn, str) or not dsn.strip():
             raise ValueError("A dedicated PostgreSQL execution-ledger DSN is required")
@@ -214,7 +145,8 @@ class PostgresExecutionLedger:
         self._dsn = dsn.strip()
         self.sslmode = sslmode
         self.connect_timeout = int(connect_timeout)
-        self.require_fenced_writes = bool(require_fenced_writes)
+        self.require_writer_fence = bool(require_writer_fence)
+        self.initialize_schema_on_connect = bool(initialize_schema)
         try:
             self._psycopg = importlib.import_module("psycopg")
             rows_module = importlib.import_module("psycopg.rows")
@@ -222,30 +154,108 @@ class PostgresExecutionLedger:
         except ImportError as exc:
             raise RuntimeError(
                 "PostgreSQL execution storage requires psycopg 3; install "
-                "the project requirements (psycopg[binary])"
+                "the optional requirements-postgres.txt extra"
             ) from exc
-        # Runtime roles are deliberately DML-only. Schema changes run through
-        # scripts/migrate_execution_ledger.py using a separate privileged DSN.
-        self._verify_schema()
+        if self.initialize_schema_on_connect:
+            self._initialize_schema()
+        else:
+            self._verify_schema()
+
+    @staticmethod
+    def _default_sslrootcert() -> Optional[str]:
+        import os
+        from pathlib import Path
+        env_cert = os.getenv("PGSSLROOTCERT", "").strip()
+        if env_cert:
+            return env_cert
+        try:
+            certifi = importlib.import_module("certifi")
+            ca_path = certifi.where()
+            if ca_path and Path(ca_path).is_file():
+                return ca_path
+        except Exception:
+            pass
+        return "system"
 
     def _connect(self):
         # Never log or include the DSN in raised errors.
-        return self._psycopg.connect(
-            self._dsn,
-            row_factory=self._dict_row,
-            connect_timeout=self.connect_timeout,
-            sslmode=self.sslmode,
-        )
+        kwargs = {
+            "row_factory": self._dict_row,
+            "connect_timeout": self.connect_timeout,
+            "sslmode": self.sslmode,
+        }
+        if self.sslmode in {"verify-ca", "verify-full"} and "sslrootcert=" not in self._dsn.lower():
+            rootcert = self._default_sslrootcert()
+            if rootcert:
+                kwargs["sslrootcert"] = rootcert
+        return self._psycopg.connect(self._dsn, **kwargs)
 
-    def _verify_schema(self) -> None:
-        """Verify the deployed schema without attempting DDL or migration."""
+    def _initialize_schema(self) -> None:
         try:
             with self._connect() as conn:
                 with conn.cursor() as cur:
+                    for statement in _SCHEMA_STATEMENTS:
+                        cur.execute(statement)
+                    cur.execute(
+                        """SELECT EXISTS (
+                               SELECT 1 FROM information_schema.columns
+                               WHERE table_schema=current_schema()
+                                 AND table_name='run_leases'
+                                 AND column_name='generation'
+                           ) AS generation_column_present"""
+                    )
+                    generation_row = cur.fetchone()
+                    if not generation_row or not generation_row["generation_column_present"]:
+                        raise ReliabilityError(
+                            "Writer-generation schema migration is required before fenced PostgreSQL writes"
+                        )
                     cur.execute("SELECT MAX(version) AS version FROM execution_ledger_schema")
                     row = cur.fetchone()
-                    if not row or int(row["version"] or 0) != 4:
+                    if not row or int(row["version"] or 0) < 2:
                         raise ReliabilityError("Unsupported execution-ledger schema version")
+                    cur.execute("""SELECT
+                        (SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='order_intents' AND column_name='required_protection_quantity') AS residual_column,
+                        (SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=current_schema() AND table_name IN ('execution_mutations','execution_mutation_events','execution_protection_links','execution_exit_links')) AS lifecycle_tables
+                    """)
+                    extension = cur.fetchone()
+                    if not extension or int(extension["residual_column"] or 0) != 1 or int(extension["lifecycle_tables"] or 0) != 4:
+                        raise ReliabilityError("Execution lifecycle schema migration 009 is required")
+        except ReliabilityError:
+            raise
+        except Exception as exc:
+            raise ReliabilityError(
+                f"Could not initialize PostgreSQL execution ledger ({type(exc).__name__})"
+            ) from exc
+
+    def _verify_schema(self) -> None:
+        """Read-only startup check for a runtime role without DDL privileges."""
+        try:
+            with self._connect() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """SELECT EXISTS (
+                               SELECT 1 FROM information_schema.columns
+                               WHERE table_schema=current_schema()
+                                 AND table_name='run_leases'
+                                 AND column_name='generation'
+                           ) AS generation_column_present"""
+                    )
+                    generation_row = cur.fetchone()
+                    if not generation_row or not generation_row["generation_column_present"]:
+                        raise ReliabilityError(
+                            "Writer-generation schema migration is required before fenced PostgreSQL writes"
+                        )
+                    cur.execute("SELECT MAX(version) AS version FROM execution_ledger_schema")
+                    row = cur.fetchone()
+                    if not row or int(row["version"] or 0) < 2:
+                        raise ReliabilityError("Unsupported execution-ledger schema version")
+                    cur.execute("""SELECT
+                        (SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='order_intents' AND column_name='required_protection_quantity') AS residual_column,
+                        (SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=current_schema() AND table_name IN ('execution_mutations','execution_mutation_events','execution_protection_links','execution_exit_links')) AS lifecycle_tables
+                    """)
+                    extension = cur.fetchone()
+                    if not extension or int(extension["residual_column"] or 0) != 1 or int(extension["lifecycle_tables"] or 0) != 4:
+                        raise ReliabilityError("Execution lifecycle schema migration 009 is required")
         except ReliabilityError:
             raise
         except Exception as exc:
@@ -268,41 +278,28 @@ class PostgresExecutionLedger:
         # Connections are scoped to individual operations and closed by context managers.
         return None
 
-    def _assert_fenced_lease(
-        self,
-        cur,
-        *,
-        lease_key: Optional[str],
-        lease_owner_id: Optional[str],
-        fencing_token: Optional[int],
-    ) -> None:
-        """Lock and validate the current lease in the same transaction as a write.
-
-        The SELECT FOR UPDATE prevents a new owner from advancing the generation
-        until this short ledger transaction completes. The database clock is the
-        sole authority for expiry. This fences stale database writers; it does
-        not itself fence an external exchange API call.
-        """
-        supplied_context = any(value is not None for value in (lease_key, lease_owner_id, fencing_token))
-        if not self.require_fenced_writes and not supplied_context:
+    def _assert_writer_fence(self, cur, writer_fence: Optional[WriterFence]) -> None:
+        """Lock and validate the lease row inside the same write transaction."""
+        if writer_fence is None:
+            if self.require_writer_fence:
+                raise StaleWriterFence("A current writer-generation fence is required for ledger writes")
             return
-        key = str(lease_key or "").strip()
-        owner = str(lease_owner_id or "").strip()
-        try:
-            token = int(fencing_token) if fencing_token is not None else 0
-        except (TypeError, ValueError, OverflowError):
-            token = 0
-        if not key or not owner or token < 1:
-            raise ReliabilityError("A current lease key, owner ID and positive fencing token are required")
+        if not isinstance(writer_fence, WriterFence):
+            raise TypeError("writer_fence must be a WriterFence")
         cur.execute(
-            """SELECT lease_key FROM run_leases
-            WHERE lease_key=%s AND owner_id=%s AND fencing_token=%s
-              AND expires_at > EXTRACT(EPOCH FROM clock_timestamp())
-            FOR UPDATE""",
-            (key, owner, token),
+            """SELECT owner_id,generation,expires_at,
+                      EXTRACT(EPOCH FROM clock_timestamp())::double precision AS now_epoch
+               FROM run_leases WHERE lease_key=%s FOR UPDATE""",
+            (writer_fence.lease_key,),
         )
-        if cur.fetchone() is None:
-            raise ReliabilityError("Execution lease is expired, replaced or fenced by a newer owner")
+        row = cur.fetchone()
+        if (
+            row is None
+            or str(row["owner_id"]) != writer_fence.owner_id
+            or int(row["generation"]) != writer_fence.generation
+            or float(row["expires_at"]) <= float(row["now_epoch"])
+        ):
+            raise StaleWriterFence("Writer lease is missing, expired, or superseded by a newer generation")
 
     def create_intent(
         self,
@@ -318,9 +315,7 @@ class PostgresExecutionLedger:
         reduce_only: bool = False,
         payload: Optional[Mapping[str, Any]] = None,
         enforce_unresolved_gate: bool = False,
-        lease_key: Optional[str] = None,
-        lease_owner_id: Optional[str] = None,
-        fencing_token: Optional[int] = None,
+        writer_fence: Optional[WriterFence] = None,
     ) -> dict:
         values = {
             "exchange": str(exchange).upper(),
@@ -344,10 +339,7 @@ class PostgresExecutionLedger:
         now = time.time()
         with self._connect() as conn:
             with conn.cursor() as cur:
-                self._assert_fenced_lease(
-                    cur, lease_key=lease_key, lease_owner_id=lease_owner_id,
-                    fencing_token=fencing_token,
-                )
+                self._assert_writer_fence(cur, writer_fence)
                 if enforce_unresolved_gate and not values["reduce_only"]:
                     # Serialize entry admissions for this account across PostgreSQL clients.
                     gate_key = "|".join(values[key] for key in ("exchange", "environment", "account_id"))
@@ -360,7 +352,7 @@ class PostgresExecutionLedger:
                     if existing_for_key is None:
                         cur.execute(
                             """SELECT intent_id FROM order_intents
-                            WHERE exchange=%s AND environment=%s AND account_id=%s AND reduce_only=FALSE
+                            WHERE exchange=%s AND environment=%s AND account_id=%s
                               AND (state IN ('INTENT_CREATED','SUBMITTING','ACKNOWLEDGED','PARTIALLY_FILLED','UNKNOWN','RECONCILING')
                                    OR (CAST(filled_quantity AS NUMERIC) > 0
                                        AND (protection_state != 'PROTECTED'
@@ -404,285 +396,8 @@ class PostgresExecutionLedger:
                         "INSERT INTO order_events(intent_id,state,event_type,payload_json,created_at) VALUES(%s,%s,%s,%s,%s)",
                         (intent_id, OrderState.INTENT_CREATED.value, "INTENT_CREATED", payload_json, now),
                     )
+                self._assert_writer_fence(cur, writer_fence)
         return self.get_intent(intent_id)
-
-    def get_intent_by_client_order_id(
-        self, *, exchange: str, environment: str, account_id: str, client_order_id: str,
-    ) -> Optional[dict]:
-        with self._connect() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """SELECT * FROM order_intents WHERE exchange=%s AND environment=%s
-                    AND account_id=%s AND client_order_id=%s""",
-                    (str(exchange).upper(), str(environment).lower(), str(account_id), str(client_order_id)),
-                )
-                row = cur.fetchone()
-                return self._normalise_intent(row) if row is not None else None
-
-    def get_intent_by_exchange_order_id(self, exchange_order_id: str) -> Optional[dict]:
-        with self._connect() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT * FROM order_intents WHERE exchange_order_id=%s ORDER BY updated_at DESC LIMIT 1",
-                    (str(exchange_order_id),),
-                )
-                row = cur.fetchone()
-                return self._normalise_intent(row) if row is not None else None
-
-    def claim_submission(
-        self, intent_id: str, *, lease_key: Optional[str] = None,
-        lease_owner_id: Optional[str] = None, fencing_token: Optional[int] = None,
-    ) -> bool:
-        now = time.time()
-        with self._connect() as conn:
-            with conn.cursor() as cur:
-                self._assert_fenced_lease(
-                    cur, lease_key=lease_key, lease_owner_id=lease_owner_id,
-                    fencing_token=fencing_token,
-                )
-                cur.execute(
-                    "UPDATE order_intents SET state=%s,updated_at=%s WHERE intent_id=%s AND state=%s RETURNING intent_id",
-                    (OrderState.SUBMITTING.value, now, str(intent_id), OrderState.INTENT_CREATED.value),
-                )
-                row = cur.fetchone()
-                if row is None:
-                    return False
-                cur.execute(
-                    "INSERT INTO order_events(intent_id,state,event_type,payload_json,created_at) VALUES(%s,%s,%s,%s,%s)",
-                    (str(intent_id), OrderState.SUBMITTING.value, "SUBMISSION_CLAIMED", "{}", now),
-                )
-                return True
-
-    def link_protection_order(
-        self, parent_intent_id: str, protective_intent_id: str,
-        *, payload: Optional[Mapping[str, Any]] = None,
-        lease_key: Optional[str] = None, lease_owner_id: Optional[str] = None,
-        fencing_token: Optional[int] = None,
-    ) -> None:
-        now = time.time()
-        with self._connect() as conn:
-            with conn.cursor() as cur:
-                self._assert_fenced_lease(
-                    cur, lease_key=lease_key, lease_owner_id=lease_owner_id,
-                    fencing_token=fencing_token,
-                )
-                cur.execute("SELECT instrument_id,reduce_only FROM order_intents WHERE intent_id=%s", (str(parent_intent_id),))
-                parent = cur.fetchone()
-                cur.execute("SELECT instrument_id,reduce_only FROM order_intents WHERE intent_id=%s", (str(protective_intent_id),))
-                protective = cur.fetchone()
-                if parent is None or protective is None:
-                    raise KeyError("parent or protective intent missing")
-                if not protective["reduce_only"] or parent["instrument_id"] != protective["instrument_id"]:
-                    raise ReliabilityError("Protective link must reference a same-instrument reduce-only order")
-                cur.execute(
-                    """INSERT INTO execution_protection_links
-                    (parent_intent_id,protective_intent_id,active,payload_json,created_at,updated_at)
-                    VALUES(%s,%s,TRUE,%s,%s,%s)
-                    ON CONFLICT(parent_intent_id,protective_intent_id) DO UPDATE SET
-                    active=TRUE,payload_json=EXCLUDED.payload_json,updated_at=EXCLUDED.updated_at""",
-                    (str(parent_intent_id), str(protective_intent_id), self._json(payload), now, now),
-                )
-
-    def active_protection_parent_ids(
-        self, protective_intent_id: Optional[str] = None,
-        *, lease_key: Optional[str] = None, lease_owner_id: Optional[str] = None,
-        fencing_token: Optional[int] = None,
-    ) -> list[str]:
-        with self._connect() as conn:
-            with conn.cursor() as cur:
-                self._assert_fenced_lease(
-                    cur, lease_key=lease_key, lease_owner_id=lease_owner_id,
-                    fencing_token=fencing_token,
-                )
-                if protective_intent_id is None:
-                    cur.execute("SELECT DISTINCT parent_intent_id FROM execution_protection_links WHERE active=TRUE")
-                else:
-                    cur.execute("SELECT DISTINCT parent_intent_id FROM execution_protection_links WHERE active=TRUE AND protective_intent_id=%s", (str(protective_intent_id),))
-                return [str(row["parent_intent_id"]) for row in cur.fetchall()]
-
-    def deactivate_protection_links(
-        self, protective_intent_id: Optional[str] = None,
-        *, lease_key: Optional[str] = None, lease_owner_id: Optional[str] = None,
-        fencing_token: Optional[int] = None,
-    ) -> int:
-        with self._connect() as conn:
-            with conn.cursor() as cur:
-                self._assert_fenced_lease(
-                    cur, lease_key=lease_key, lease_owner_id=lease_owner_id,
-                    fencing_token=fencing_token,
-                )
-                if protective_intent_id is None:
-                    cur.execute("UPDATE execution_protection_links SET active=FALSE,updated_at=EXTRACT(EPOCH FROM clock_timestamp()) WHERE active=TRUE")
-                else:
-                    cur.execute("UPDATE execution_protection_links SET active=FALSE,updated_at=EXTRACT(EPOCH FROM clock_timestamp()) WHERE active=TRUE AND protective_intent_id=%s", (str(protective_intent_id),))
-                return int(cur.rowcount)
-
-    def begin_mutation(
-        self, *, mutation_id: str, exchange: str, environment: str, account_id: str,
-        operation: str, resource_id: str, request_hash: str, payload: Optional[Mapping[str, Any]] = None,
-        lease_key: Optional[str] = None, lease_owner_id: Optional[str] = None,
-        fencing_token: Optional[int] = None,
-    ) -> dict:
-        now = time.time()
-        with self._connect() as conn:
-            with conn.cursor() as cur:
-                self._assert_fenced_lease(
-                    cur, lease_key=lease_key, lease_owner_id=lease_owner_id,
-                    fencing_token=fencing_token,
-                )
-                # Serialize the check+insert across all PostgreSQL writers. The
-                # execution lease further fences the authorized owner where enabled.
-                cur.execute("LOCK TABLE execution_mutations IN SHARE ROW EXCLUSIVE MODE")
-                cur.execute(
-                    """SELECT mutation_id,state,operation,resource_id FROM execution_mutations
-                    WHERE exchange=%s AND environment=%s AND account_id=%s
-                      AND state IN ('SUBMITTING','UNKNOWN')
-                    ORDER BY created_at LIMIT 1 FOR UPDATE""",
-                    (str(exchange).upper(), str(environment).lower(), str(account_id)),
-                )
-                unresolved = cur.fetchone()
-                if unresolved is not None:
-                    raise UnresolvedExecutionState(
-                        "Prior exchange control mutation remains unresolved: "
-                        + str(unresolved["mutation_id"]) + " (" + str(unresolved["state"]) + ")"
-                    )
-                cur.execute(
-                    """INSERT INTO execution_mutations
-                    (mutation_id,exchange,environment,account_id,operation,resource_id,request_hash,
-                     payload_json,state,created_at,updated_at)
-                    VALUES(%s,%s,%s,%s,%s,%s,%s,%s,'SUBMITTING',%s,%s)""",
-                    (str(mutation_id), str(exchange).upper(), str(environment).lower(), str(account_id),
-                     str(operation), str(resource_id), str(request_hash), self._json(payload), now, now),
-                )
-                cur.execute(
-                    "INSERT INTO execution_mutation_events(mutation_id,event_type,state,payload_json,created_at) VALUES(%s,%s,%s,%s,%s)",
-                    (str(mutation_id), "SUBMISSION_STARTED", "SUBMITTING", self._json(payload), now),
-                )
-        return self.get_mutation(mutation_id)
-
-    def finish_mutation(
-        self, mutation_id: str, *, state: str, response_id: Optional[str] = None,
-        payload: Optional[Mapping[str, Any]] = None, lease_key: Optional[str] = None,
-        lease_owner_id: Optional[str] = None, fencing_token: Optional[int] = None,
-    ) -> dict:
-        state = str(state).upper()
-        if state not in {"ACKNOWLEDGED", "REJECTED", "UNKNOWN"}:
-            raise ValueError("Invalid execution mutation terminal state")
-        now = time.time()
-        with self._connect() as conn:
-            with conn.cursor() as cur:
-                self._assert_fenced_lease(
-                    cur, lease_key=lease_key, lease_owner_id=lease_owner_id,
-                    fencing_token=fencing_token,
-                )
-                cur.execute(
-                    """UPDATE execution_mutations SET state=%s,response_id=%s,payload_json=%s,updated_at=%s
-                    WHERE mutation_id=%s AND state='SUBMITTING' RETURNING mutation_id""",
-                    (state, response_id, self._json(payload), now, str(mutation_id)),
-                )
-                if cur.fetchone() is None:
-                    raise ReliabilityError("Execution mutation missing or no longer submitting")
-                cur.execute(
-                    "INSERT INTO execution_mutation_events(mutation_id,event_type,state,payload_json,created_at) VALUES(%s,%s,%s,%s,%s)",
-                    (str(mutation_id), "EXCHANGE_RESPONSE_RECORDED", state, self._json(payload), now),
-                )
-        return self.get_mutation(mutation_id)
-
-    def get_mutation(self, mutation_id: str) -> dict:
-        with self._connect() as conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT * FROM execution_mutations WHERE mutation_id=%s", (str(mutation_id),))
-                row = cur.fetchone()
-                if row is None:
-                    raise KeyError(mutation_id)
-                result = dict(row)
-                result["payload"] = json.loads(result.pop("payload_json"))
-                return result
-
-    def resolve_mutation(
-        self, mutation_id: str, *, state: str, evidence: Mapping[str, Any], resolved_by: str,
-        lease_key: Optional[str] = None, lease_owner_id: Optional[str] = None,
-        fencing_token: Optional[int] = None,
-    ) -> dict:
-        state = str(state).upper()
-        if state not in {"ACKNOWLEDGED", "REJECTED"}:
-            raise ValueError("A reconciled mutation must resolve to ACKNOWLEDGED or REJECTED")
-        if not isinstance(evidence, Mapping) or evidence.get("verified") is not True:
-            raise ValueError("Read-only reconciliation evidence must explicitly set verified=True")
-        required = ("verification_method", "observed_status", "observed_at", "resource_id")
-        if any(not str(evidence.get(key) or "").strip() for key in required):
-            raise ValueError("Reconciliation evidence requires method, status, timestamp and resource identity")
-        operator = str(resolved_by or "").strip()
-        if not operator:
-            raise ValueError("resolved_by operator identity is required")
-        now = time.time()
-        with self._connect() as conn:
-            with conn.cursor() as cur:
-                self._assert_fenced_lease(
-                    cur, lease_key=lease_key, lease_owner_id=lease_owner_id,
-                    fencing_token=fencing_token,
-                )
-                cur.execute("SELECT * FROM execution_mutations WHERE mutation_id=%s FOR UPDATE", (str(mutation_id),))
-                row = cur.fetchone()
-                if row is None:
-                    raise KeyError(mutation_id)
-                if row["state"] != "UNKNOWN":
-                    raise ReliabilityError("Only UNKNOWN control mutations require explicit reconciliation")
-                if str(evidence.get("resource_id")) != str(row["resource_id"]):
-                    raise ReliabilityError("Reconciliation evidence resource does not match the mutation")
-                payload = json.loads(row["payload_json"])
-                payload["reconciliation"] = dict(evidence)
-                payload["reconciled_by"] = operator
-                cur.execute(
-                    "UPDATE execution_mutations SET state=%s,payload_json=%s,updated_at=%s WHERE mutation_id=%s AND state='UNKNOWN'",
-                    (state, self._json(payload), now, str(mutation_id)),
-                )
-                if cur.rowcount != 1:
-                    raise ReliabilityError("Control mutation reconciliation lost its state race")
-                cur.execute(
-                    "INSERT INTO execution_mutation_events(mutation_id,event_type,state,payload_json,created_at) VALUES(%s,%s,%s,%s,%s)",
-                    (str(mutation_id), "READ_ONLY_RECONCILIATION_CONFIRMED", state,
-                     self._json({"reconciliation": dict(evidence), "resolved_by": operator}), now),
-                )
-        return self.get_mutation(mutation_id)
-
-    def mutation_events(self, mutation_id: str) -> list[dict]:
-        with self._connect() as conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT * FROM execution_mutation_events WHERE mutation_id=%s ORDER BY event_id", (str(mutation_id),))
-                rows = cur.fetchall()
-        result = []
-        for row in rows:
-            item = dict(row)
-            item["payload"] = json.loads(item.pop("payload_json"))
-            result.append(item)
-        return result
-
-    def unresolved_mutations(
-        self, *, exchange: Optional[str] = None, environment: Optional[str] = None,
-        account_id: Optional[str] = None,
-    ) -> list[dict]:
-        clauses = ["state IN ('SUBMITTING','UNKNOWN')"]
-        params = []
-        for column, value, normalizer in (
-            ("exchange", exchange, str.upper),
-            ("environment", environment, str.lower),
-            ("account_id", account_id, str),
-        ):
-            if value is not None:
-                clauses.append(f"{column}=%s")
-                params.append(normalizer(str(value)))
-        sql = "SELECT * FROM execution_mutations WHERE " + " AND ".join(clauses) + " ORDER BY created_at"
-        with self._connect() as conn:
-            with conn.cursor() as cur:
-                cur.execute(sql, tuple(params))
-                rows = cur.fetchall()
-        result = []
-        for row in rows:
-            item = dict(row)
-            item["payload"] = json.loads(item.pop("payload_json"))
-            result.append(item)
-        return result
 
     def get_intent(self, intent_id: str) -> dict:
         with self._connect() as conn:
@@ -701,9 +416,7 @@ class PostgresExecutionLedger:
         event_type: Optional[str] = None,
         exchange_order_id: Optional[str] = None,
         payload: Optional[Mapping[str, Any]] = None,
-        lease_key: Optional[str] = None,
-        lease_owner_id: Optional[str] = None,
-        fencing_token: Optional[int] = None,
+        writer_fence: Optional[WriterFence] = None,
     ) -> dict:
         if not isinstance(new_state, OrderState):
             new_state = OrderState(str(new_state))
@@ -711,10 +424,7 @@ class PostgresExecutionLedger:
         payload_json = self._json(payload)
         with self._connect() as conn:
             with conn.cursor() as cur:
-                self._assert_fenced_lease(
-                    cur, lease_key=lease_key, lease_owner_id=lease_owner_id,
-                    fencing_token=fencing_token,
-                )
+                self._assert_writer_fence(cur, writer_fence)
                 cur.execute("SELECT state FROM order_intents WHERE intent_id=%s FOR UPDATE", (str(intent_id),))
                 row = cur.fetchone()
                 if row is None:
@@ -733,6 +443,7 @@ class PostgresExecutionLedger:
                         "INSERT INTO order_events(intent_id,state,event_type,payload_json,created_at) VALUES(%s,%s,%s,%s,%s)",
                         (str(intent_id), new_state.value, event_type or new_state.value, payload_json, now),
                     )
+                self._assert_writer_fence(cur, writer_fence)
         return self.get_intent(intent_id)
 
     def record_fill(
@@ -745,9 +456,7 @@ class PostgresExecutionLedger:
         fee: Optional[Any] = None,
         fee_currency: Optional[str] = None,
         payload: Optional[Mapping[str, Any]] = None,
-        lease_key: Optional[str] = None,
-        lease_owner_id: Optional[str] = None,
-        fencing_token: Optional[int] = None,
+        writer_fence: Optional[WriterFence] = None,
     ) -> dict:
         filled = _decimal(cumulative_filled_quantity, "cumulative_filled_quantity")
         price = _decimal(average_fill_price, "average_fill_price")
@@ -756,10 +465,7 @@ class PostgresExecutionLedger:
         now = time.time()
         with self._connect() as conn:
             with conn.cursor() as cur:
-                self._assert_fenced_lease(
-                    cur, lease_key=lease_key, lease_owner_id=lease_owner_id,
-                    fencing_token=fencing_token,
-                )
+                self._assert_writer_fence(cur, writer_fence)
                 cur.execute("SELECT * FROM order_intents WHERE intent_id=%s FOR UPDATE", (str(intent_id),))
                 row = cur.fetchone()
                 if row is None:
@@ -782,6 +488,7 @@ class PostgresExecutionLedger:
                 if new_state not in _ALLOWED_TRANSITIONS[state] and new_state != state:
                     raise InvalidTransition(f"{state.value} -> {new_state.value} is not allowed")
                 if new_state == state and filled == previous:
+                    self._assert_writer_fence(cur, writer_fence)
                     return self._normalise_intent(row)
                 merged = dict(payload or {})
                 if fee is not None:
@@ -792,14 +499,17 @@ class PostgresExecutionLedger:
                 cur.execute(
                     """UPDATE order_intents SET state=%s,
                     exchange_order_id=COALESCE(%s,exchange_order_id), filled_quantity=%s,
-                    average_fill_price=%s, protection_state='REQUIRED', updated_at=%s
+                    average_fill_price=%s,
+                    required_protection_quantity=CASE WHEN reduce_only=FALSE THEN %s ELSE required_protection_quantity END,
+                    protection_state=CASE WHEN reduce_only=FALSE THEN 'REQUIRED' ELSE protection_state END, updated_at=%s
                     WHERE intent_id=%s""",
-                    (new_state.value, exchange_order_id, str(filled), str(price), now, str(intent_id)),
+                    (new_state.value, exchange_order_id, str(filled), str(price), str(filled), now, str(intent_id)),
                 )
                 cur.execute(
                     "INSERT INTO order_events(intent_id,state,event_type,payload_json,created_at) VALUES(%s,%s,%s,%s,%s)",
                     (str(intent_id), new_state.value, "FILL_UPDATE", self._json(merged), now),
                 )
+                self._assert_writer_fence(cur, writer_fence)
         return self.get_intent(intent_id)
 
     def mark_protected(
@@ -807,54 +517,48 @@ class PostgresExecutionLedger:
         intent_id: str,
         protected_quantity: Any,
         *,
+        required_quantity: Any = None,
         payload: Optional[Mapping[str, Any]] = None,
-        lease_key: Optional[str] = None,
-        lease_owner_id: Optional[str] = None,
-        fencing_token: Optional[int] = None,
+        writer_fence: Optional[WriterFence] = None,
     ) -> dict:
         protected = _decimal(protected_quantity, "protected_quantity")
         now = time.time()
         with self._connect() as conn:
             with conn.cursor() as cur:
-                self._assert_fenced_lease(
-                    cur, lease_key=lease_key, lease_owner_id=lease_owner_id,
-                    fencing_token=fencing_token,
-                )
-                cur.execute("SELECT filled_quantity,state FROM order_intents WHERE intent_id=%s FOR UPDATE", (str(intent_id),))
+                self._assert_writer_fence(cur, writer_fence)
+                cur.execute("SELECT filled_quantity,state,required_protection_quantity,reduce_only FROM order_intents WHERE intent_id=%s FOR UPDATE", (str(intent_id),))
                 row = cur.fetchone()
                 if row is None:
                     raise KeyError(intent_id)
                 filled = Decimal(row["filled_quantity"])
-                if filled <= 0 or protected < filled:
+                required = Decimal(row["required_protection_quantity"] or "0") if required_quantity is None else _decimal(required_quantity, "required_quantity")
+                if bool(row["reduce_only"]) or filled <= 0 or required <= 0 or required > filled or protected < required:
                     raise ProtectionInvariantError(
-                        f"Protective quantity {protected} does not cover filled quantity {filled}"
+                        f"Protective quantity {protected} does not cover remaining required quantity {required} (gross fill {filled})"
                     )
                 if OrderState(row["state"]) not in {
                     OrderState.PARTIALLY_FILLED, OrderState.FILLED, OrderState.CANCELLED
                 }:
                     raise InvalidTransition("Protection cannot be confirmed before an exchange fill")
                 cur.execute(
-                    "UPDATE order_intents SET protected_quantity=%s, protection_state='PROTECTED', updated_at=%s WHERE intent_id=%s",
-                    (str(protected), now, str(intent_id)),
+                    "UPDATE order_intents SET protected_quantity=%s, required_protection_quantity=%s, protection_state='PROTECTED', updated_at=%s WHERE intent_id=%s",
+                    (str(protected), str(required), now, str(intent_id)),
                 )
                 cur.execute(
                     "INSERT INTO order_events(intent_id,state,event_type,payload_json,created_at) VALUES(%s,%s,%s,%s,%s)",
                     (str(intent_id), row["state"], "PROTECTION_VERIFIED", self._json(payload), now),
                 )
+                self._assert_writer_fence(cur, writer_fence)
         return self.get_intent(intent_id)
 
     def mark_unprotected(
         self, intent_id: str, *, payload: Optional[Mapping[str, Any]] = None,
-        lease_key: Optional[str] = None, lease_owner_id: Optional[str] = None,
-        fencing_token: Optional[int] = None,
+        writer_fence: Optional[WriterFence] = None,
     ) -> dict:
         now = time.time()
         with self._connect() as conn:
             with conn.cursor() as cur:
-                self._assert_fenced_lease(
-                    cur, lease_key=lease_key, lease_owner_id=lease_owner_id,
-                    fencing_token=fencing_token,
-                )
+                self._assert_writer_fence(cur, writer_fence)
                 cur.execute("SELECT filled_quantity FROM order_intents WHERE intent_id=%s FOR UPDATE", (str(intent_id),))
                 row = cur.fetchone()
                 if row is None:
@@ -869,6 +573,7 @@ class PostgresExecutionLedger:
                     "INSERT INTO order_events(intent_id,state,event_type,payload_json,created_at) VALUES(%s,%s,%s,%s,%s)",
                     (str(intent_id), "UNPROTECTED", "PROTECTION_FAILURE", self._json(payload), now),
                 )
+                self._assert_writer_fence(cur, writer_fence)
         return self.get_intent(intent_id)
 
     def unresolved_intents(
@@ -876,10 +581,12 @@ class PostgresExecutionLedger:
     ) -> list[dict]:
         query = """SELECT * FROM order_intents
             WHERE exchange=%s AND environment=%s AND account_id=%s
-              AND (state IN ('INTENT_CREATED','SUBMITTING','ACKNOWLEDGED','PARTIALLY_FILLED','UNKNOWN','RECONCILING')
-                   OR (CAST(filled_quantity AS NUMERIC) > 0
-                       AND (protection_state != 'PROTECTED'
-                            OR CAST(protected_quantity AS NUMERIC) < CAST(filled_quantity AS NUMERIC))))
+              AND ((reduce_only=FALSE AND state IN ('INTENT_CREATED','SUBMITTING','ACKNOWLEDGED','PARTIALLY_FILLED','UNKNOWN','RECONCILING'))
+                   OR (reduce_only=TRUE AND state IN ('INTENT_CREATED','SUBMITTING','UNKNOWN','RECONCILING'))
+                   OR (reduce_only=FALSE AND CAST(filled_quantity AS NUMERIC) > 0
+                       AND (protection_state NOT IN ('PROTECTED','FLAT_VERIFIED')
+                            OR (protection_state='PROTECTED' AND CAST(protected_quantity AS NUMERIC) < CAST(required_protection_quantity AS NUMERIC))
+                            OR (protection_state='FLAT_VERIFIED' AND CAST(required_protection_quantity AS NUMERIC) <> 0))))
             ORDER BY created_at"""
         with self._connect() as conn:
             with conn.cursor() as cur:
@@ -913,13 +620,7 @@ class PostgresExecutionLedger:
 
     def acquire_fenced_run_lease(
         self, lease_key: str, owner_id: str, *, ttl_seconds: float = 120.0
-    ) -> Optional[int]:
-        """Acquire a lease and return its monotonically increasing generation.
-
-        Re-acquisition by the current owner preserves its generation. A new
-        owner can acquire only after expiry/release and receives generation+1.
-        Owner IDs must be unique per process/run attempt, not static host names.
-        """
+    ) -> Optional[WriterFence]:
         key = str(lease_key or "").strip()
         owner = str(owner_id or "").strip()
         ttl = float(ttl_seconds)
@@ -928,94 +629,61 @@ class PostgresExecutionLedger:
         query = """WITH db_clock AS (
             SELECT EXTRACT(EPOCH FROM clock_timestamp())::double precision AS now_epoch
         )
-        INSERT INTO run_leases(lease_key,owner_id,expires_at,updated_at,fencing_token)
+        INSERT INTO run_leases(lease_key,owner_id,expires_at,updated_at,generation)
         SELECT %s,%s,db_clock.now_epoch + %s,db_clock.now_epoch,1 FROM db_clock WHERE TRUE
         ON CONFLICT (lease_key) DO UPDATE SET
             owner_id=EXCLUDED.owner_id,
+            generation=CASE
+                WHEN run_leases.owner_id=EXCLUDED.owner_id
+                 AND run_leases.expires_at>EXCLUDED.updated_at
+                THEN run_leases.generation
+                ELSE run_leases.generation+1
+            END,
             expires_at=EXCLUDED.expires_at,
-            updated_at=EXCLUDED.updated_at,
-            fencing_token=CASE
-                WHEN run_leases.fencing_token < 1 THEN 1
-                WHEN run_leases.expires_at <= EXCLUDED.updated_at THEN run_leases.fencing_token + 1
-                ELSE run_leases.fencing_token
-            END
+            updated_at=EXCLUDED.updated_at
         WHERE run_leases.expires_at <= EXCLUDED.updated_at
            OR run_leases.owner_id = EXCLUDED.owner_id
-        RETURNING fencing_token"""
+        RETURNING generation"""
         with self._connect() as conn:
             with conn.cursor() as cur:
                 cur.execute(query, (key, owner, ttl))
                 row = cur.fetchone()
-                return int(row["fencing_token"]) if row is not None else None
+                if row is None:
+                    return None
+                return WriterFence(key, owner, int(row["generation"]))
+
+    def acquire_run_lease(
+        self, lease_key: str, owner_id: str, *, ttl_seconds: float = 120.0
+    ) -> bool:
+        return self.acquire_fenced_run_lease(
+            lease_key, owner_id, ttl_seconds=ttl_seconds
+        ) is not None
 
     def renew_fenced_run_lease(
-        self, lease_key: str, owner_id: str, fencing_token: int, *, ttl_seconds: float = 120.0
+        self, writer_fence: WriterFence, *, ttl_seconds: float = 120.0
     ) -> bool:
         ttl = float(ttl_seconds)
-        try:
-            token = int(fencing_token)
-        except (TypeError, ValueError, OverflowError):
-            token = 0
-        if not math.isfinite(ttl) or ttl <= 0 or token < 1:
-            raise ValueError("ttl_seconds must be finite and fencing_token must be positive")
+        if not isinstance(writer_fence, WriterFence):
+            raise TypeError("writer_fence must be a WriterFence")
+        if not math.isfinite(ttl) or ttl <= 0:
+            raise ValueError("ttl_seconds must be finite and positive")
         query = """WITH db_clock AS (
             SELECT EXTRACT(EPOCH FROM clock_timestamp())::double precision AS now_epoch
         )
         UPDATE run_leases
         SET expires_at=db_clock.now_epoch + %s, updated_at=db_clock.now_epoch
         FROM db_clock
-        WHERE lease_key=%s AND owner_id=%s AND fencing_token=%s
+        WHERE lease_key=%s AND owner_id=%s AND generation=%s
           AND run_leases.expires_at>db_clock.now_epoch
-        RETURNING run_leases.fencing_token"""
-        with self._connect() as conn:
-            with conn.cursor() as cur:
-                cur.execute(query, (ttl, str(lease_key), str(owner_id), token))
-                return cur.fetchone() is not None
-
-    def release_fenced_run_lease(
-        self, lease_key: str, owner_id: str, fencing_token: int
-    ) -> bool:
-        try:
-            token = int(fencing_token)
-        except (TypeError, ValueError, OverflowError):
-            token = 0
-        if token < 1:
-            return False
-        # Keep the row so the next owner cannot reset the generation to 1.
-        query = """WITH db_clock AS (
-            SELECT EXTRACT(EPOCH FROM clock_timestamp())::double precision AS now_epoch
-        )
-        UPDATE run_leases
-        SET expires_at=db_clock.now_epoch, updated_at=db_clock.now_epoch
-        FROM db_clock
-        WHERE lease_key=%s AND owner_id=%s AND fencing_token=%s
         RETURNING run_leases.lease_key"""
         with self._connect() as conn:
             with conn.cursor() as cur:
-                cur.execute(query, (str(lease_key), str(owner_id), token))
+                cur.execute(query, (ttl, writer_fence.lease_key, writer_fence.owner_id, writer_fence.generation))
                 return cur.fetchone() is not None
 
-    def acquire_run_lease(
+    def renew_run_lease(
         self, lease_key: str, owner_id: str, *, ttl_seconds: float = 120.0
     ) -> bool:
-        """Compatibility API for non-fenced development callers only."""
-        if self.require_fenced_writes:
-            raise ReliabilityError("Fenced mode requires acquire_fenced_run_lease() and its token")
-        return self.acquire_fenced_run_lease(
-            lease_key, owner_id, ttl_seconds=ttl_seconds
-        ) is not None
-
-    def renew_run_lease(
-        self, lease_key: str, owner_id: str, *, ttl_seconds: float = 120.0,
-        fencing_token: Optional[int] = None,
-    ) -> bool:
-        if self.require_fenced_writes:
-            if fencing_token is None:
-                return False
-            return self.renew_fenced_run_lease(
-                lease_key, owner_id, fencing_token, ttl_seconds=ttl_seconds
-            )
-        # Legacy owner-only renewal remains available only when fencing is not required.
         ttl = float(ttl_seconds)
         if not math.isfinite(ttl) or ttl <= 0:
             raise ValueError("ttl_seconds must be finite and positive")
@@ -1032,19 +700,28 @@ class PostgresExecutionLedger:
                 cur.execute(query, (ttl, str(lease_key), str(owner_id)))
                 return cur.fetchone() is not None
 
-    def release_run_lease(
-        self, lease_key: str, owner_id: str, *, fencing_token: Optional[int] = None
-    ) -> bool:
-        if self.require_fenced_writes:
-            if fencing_token is None:
-                return False
-            return self.release_fenced_run_lease(lease_key, owner_id, fencing_token)
-        # Retain the lease row and generation; never DELETE it.
+    def release_fenced_run_lease(self, writer_fence: WriterFence) -> bool:
+        if not isinstance(writer_fence, WriterFence):
+            raise TypeError("writer_fence must be a WriterFence")
         query = """WITH db_clock AS (
             SELECT EXTRACT(EPOCH FROM clock_timestamp())::double precision AS now_epoch
         )
         UPDATE run_leases
-        SET expires_at=db_clock.now_epoch, updated_at=db_clock.now_epoch
+        SET expires_at=db_clock.now_epoch - 1.0, updated_at=db_clock.now_epoch
+        FROM db_clock
+        WHERE lease_key=%s AND owner_id=%s AND generation=%s
+        RETURNING run_leases.lease_key"""
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(query, (writer_fence.lease_key, writer_fence.owner_id, writer_fence.generation))
+                return cur.fetchone() is not None
+
+    def release_run_lease(self, lease_key: str, owner_id: str) -> bool:
+        query = """WITH db_clock AS (
+            SELECT EXTRACT(EPOCH FROM clock_timestamp())::double precision AS now_epoch
+        )
+        UPDATE run_leases
+        SET expires_at=db_clock.now_epoch - 1.0, updated_at=db_clock.now_epoch
         FROM db_clock
         WHERE lease_key=%s AND owner_id=%s
         RETURNING run_leases.lease_key"""
@@ -1052,6 +729,394 @@ class PostgresExecutionLedger:
             with conn.cursor() as cur:
                 cur.execute(query, (str(lease_key), str(owner_id)))
                 return cur.fetchone() is not None
+
+    def get_intent_by_client_order_id(self, *, exchange: str, environment: str, account_id: str, client_order_id: str) -> Optional[dict]:
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute('SELECT * FROM order_intents WHERE exchange=%s AND environment=%s\n                    AND account_id=%s AND client_order_id=%s', (str(exchange).upper(), str(environment).lower(), str(account_id), str(client_order_id)))
+                row = cur.fetchone()
+                return self._normalise_intent(row) if row is not None else None
+
+    def get_intent_by_exchange_order_id(self, exchange_order_id: str) -> Optional[dict]:
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute('SELECT * FROM order_intents WHERE exchange_order_id=%s ORDER BY updated_at DESC LIMIT 1', (str(exchange_order_id),))
+                row = cur.fetchone()
+                return self._normalise_intent(row) if row is not None else None
+
+    def claim_submission(self, intent_id: str, *, writer_fence: Optional[WriterFence]=None) -> bool:
+        now = time.time()
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                self._assert_writer_fence(cur, writer_fence)
+                cur.execute('UPDATE order_intents SET state=%s,updated_at=%s WHERE intent_id=%s AND state=%s RETURNING intent_id', (OrderState.SUBMITTING.value, now, str(intent_id), OrderState.INTENT_CREATED.value))
+                row = cur.fetchone()
+                if row is None:
+                    return False
+                cur.execute('INSERT INTO order_events(intent_id,state,event_type,payload_json,created_at) VALUES(%s,%s,%s,%s,%s)', (str(intent_id), OrderState.SUBMITTING.value, 'SUBMISSION_CLAIMED', '{}', now))
+                self._assert_writer_fence(cur, writer_fence)
+                return True
+
+    def link_protection_order(self, parent_intent_id: str, protective_intent_id: str, *, payload: Optional[Mapping[str, Any]]=None, writer_fence: Optional[WriterFence]=None) -> None:
+        now = time.time()
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                self._assert_writer_fence(cur, writer_fence)
+                cur.execute('SELECT instrument_id,reduce_only FROM order_intents WHERE intent_id=%s', (str(parent_intent_id),))
+                parent = cur.fetchone()
+                cur.execute('SELECT instrument_id,reduce_only FROM order_intents WHERE intent_id=%s', (str(protective_intent_id),))
+                protective = cur.fetchone()
+                if parent is None or protective is None:
+                    raise KeyError('parent or protective intent missing')
+                if not protective['reduce_only'] or parent['instrument_id'] != protective['instrument_id']:
+                    raise ReliabilityError('Protective link must reference a same-instrument reduce-only order')
+                cur.execute('INSERT INTO execution_protection_links\n                    (parent_intent_id,protective_intent_id,active,payload_json,created_at,updated_at)\n                    VALUES(%s,%s,TRUE,%s,%s,%s)\n                    ON CONFLICT(parent_intent_id,protective_intent_id) DO UPDATE SET\n                    active=TRUE,payload_json=EXCLUDED.payload_json,updated_at=EXCLUDED.updated_at', (str(parent_intent_id), str(protective_intent_id), self._json(payload), now, now))
+                self._assert_writer_fence(cur, writer_fence)
+
+    def active_protection_parent_ids(self, protective_intent_id: Optional[str]=None, *, writer_fence: Optional[WriterFence]=None) -> list[str]:
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                if protective_intent_id is None:
+                    cur.execute('SELECT DISTINCT parent_intent_id FROM execution_protection_links WHERE active=TRUE')
+                else:
+                    cur.execute('SELECT DISTINCT parent_intent_id FROM execution_protection_links WHERE active=TRUE AND protective_intent_id=%s', (str(protective_intent_id),))
+                return [str(row['parent_intent_id']) for row in cur.fetchall()]
+
+    def deactivate_protection_links(self, protective_intent_id: Optional[str]=None, *, writer_fence: Optional[WriterFence]=None) -> int:
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                self._assert_writer_fence(cur, writer_fence)
+                if protective_intent_id is None:
+                    cur.execute('UPDATE execution_protection_links SET active=FALSE,updated_at=EXTRACT(EPOCH FROM clock_timestamp()) WHERE active=TRUE')
+                else:
+                    cur.execute('UPDATE execution_protection_links SET active=FALSE,updated_at=EXTRACT(EPOCH FROM clock_timestamp()) WHERE active=TRUE AND protective_intent_id=%s', (str(protective_intent_id),))
+                self._assert_writer_fence(cur, writer_fence)
+                return int(cur.rowcount)
+
+    def begin_mutation(self, *, mutation_id: str, exchange: str, environment: str, account_id: str, operation: str, resource_id: str, request_hash: str, payload: Optional[Mapping[str, Any]]=None, writer_fence: Optional[WriterFence]=None) -> dict:
+        now = time.time()
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                self._assert_writer_fence(cur, writer_fence)
+                mut_lock_key = 'execution_mutations|' + '|'.join((str(exchange).upper(), str(environment).lower(), str(account_id)))
+                cur.execute('SELECT pg_advisory_xact_lock(hashtext(%s))', (mut_lock_key,))
+                cur.execute("SELECT mutation_id,state,operation,resource_id FROM execution_mutations\n                    WHERE exchange=%s AND environment=%s AND account_id=%s\n                      AND state IN ('SUBMITTING','UNKNOWN')\n                    ORDER BY created_at LIMIT 1 FOR UPDATE", (str(exchange).upper(), str(environment).lower(), str(account_id)))
+                unresolved = cur.fetchone()
+                if unresolved is not None:
+                    raise UnresolvedExecutionState('Prior exchange control mutation remains unresolved: ' + str(unresolved['mutation_id']) + ' (' + str(unresolved['state']) + ')')
+                cur.execute("INSERT INTO execution_mutations\n                    (mutation_id,exchange,environment,account_id,operation,resource_id,request_hash,\n                     payload_json,state,created_at,updated_at)\n                    VALUES(%s,%s,%s,%s,%s,%s,%s,%s,'SUBMITTING',%s,%s)", (str(mutation_id), str(exchange).upper(), str(environment).lower(), str(account_id), str(operation), str(resource_id), str(request_hash), self._json(payload), now, now))
+                cur.execute('INSERT INTO execution_mutation_events(mutation_id,event_type,state,payload_json,created_at) VALUES(%s,%s,%s,%s,%s)', (str(mutation_id), 'SUBMISSION_STARTED', 'SUBMITTING', self._json(payload), now))
+                self._assert_writer_fence(cur, writer_fence)
+        return self.get_mutation(mutation_id)
+
+    def finish_mutation(self, mutation_id: str, *, state: str, response_id: Optional[str]=None, payload: Optional[Mapping[str, Any]]=None, writer_fence: Optional[WriterFence]=None) -> dict:
+        state = str(state).upper()
+        if state not in {'ACKNOWLEDGED', 'REJECTED', 'UNKNOWN'}:
+            raise ValueError('Invalid execution mutation terminal state')
+        now = time.time()
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                self._assert_writer_fence(cur, writer_fence)
+                cur.execute("UPDATE execution_mutations SET state=%s,response_id=%s,payload_json=%s,updated_at=%s\n                    WHERE mutation_id=%s AND state='SUBMITTING' RETURNING mutation_id", (state, response_id, self._json(payload), now, str(mutation_id)))
+                if cur.fetchone() is None:
+                    raise ReliabilityError('Execution mutation missing or no longer submitting')
+                cur.execute('INSERT INTO execution_mutation_events(mutation_id,event_type,state,payload_json,created_at) VALUES(%s,%s,%s,%s,%s)', (str(mutation_id), 'EXCHANGE_RESPONSE_RECORDED', state, self._json(payload), now))
+                self._assert_writer_fence(cur, writer_fence)
+        return self.get_mutation(mutation_id)
+
+    def get_mutation(self, mutation_id: str) -> dict:
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute('SELECT * FROM execution_mutations WHERE mutation_id=%s', (str(mutation_id),))
+                row = cur.fetchone()
+                if row is None:
+                    raise KeyError(mutation_id)
+                result = dict(row)
+                result['payload'] = json.loads(result.pop('payload_json'))
+                return result
+
+    def resolve_mutation(self, mutation_id: str, *, state: str, evidence: Mapping[str, Any], resolved_by: str, writer_fence: Optional[WriterFence]=None) -> dict:
+        state = str(state).upper()
+        if state not in {'ACKNOWLEDGED', 'REJECTED'}:
+            raise ValueError('A reconciled mutation must resolve to ACKNOWLEDGED or REJECTED')
+        if not isinstance(evidence, Mapping) or evidence.get('verified') is not True:
+            raise ValueError('Read-only reconciliation evidence must explicitly set verified=True')
+        required = ('verification_method', 'observed_status', 'observed_at', 'resource_id')
+        if any((not str(evidence.get(key) or '').strip() for key in required)):
+            raise ValueError('Reconciliation evidence requires method, status, timestamp and resource identity')
+        operator = str(resolved_by or '').strip()
+        if not operator:
+            raise ValueError('resolved_by operator identity is required')
+        now = time.time()
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                self._assert_writer_fence(cur, writer_fence)
+                cur.execute('SELECT * FROM execution_mutations WHERE mutation_id=%s FOR UPDATE', (str(mutation_id),))
+                row = cur.fetchone()
+                if row is None:
+                    raise KeyError(mutation_id)
+                if row['state'] != 'UNKNOWN':
+                    raise ReliabilityError('Only UNKNOWN control mutations require explicit reconciliation')
+                if str(evidence.get('resource_id')) != str(row['resource_id']):
+                    raise ReliabilityError('Reconciliation evidence resource does not match the mutation')
+                payload = json.loads(row['payload_json'])
+                payload['reconciliation'] = dict(evidence)
+                payload['reconciled_by'] = operator
+                cur.execute("UPDATE execution_mutations SET state=%s,payload_json=%s,updated_at=%s WHERE mutation_id=%s AND state='UNKNOWN'", (state, self._json(payload), now, str(mutation_id)))
+                if cur.rowcount != 1:
+                    raise ReliabilityError('Control mutation reconciliation lost its state race')
+                cur.execute('INSERT INTO execution_mutation_events(mutation_id,event_type,state,payload_json,created_at) VALUES(%s,%s,%s,%s,%s)', (str(mutation_id), 'READ_ONLY_RECONCILIATION_CONFIRMED', state, self._json({'reconciliation': dict(evidence), 'resolved_by': operator}), now))
+                self._assert_writer_fence(cur, writer_fence)
+        return self.get_mutation(mutation_id)
+
+    def mutation_events(self, mutation_id: str) -> list[dict]:
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute('SELECT * FROM execution_mutation_events WHERE mutation_id=%s ORDER BY event_id', (str(mutation_id),))
+                rows = cur.fetchall()
+        result = []
+        for row in rows:
+            item = dict(row)
+            item['payload'] = json.loads(item.pop('payload_json'))
+            result.append(item)
+        return result
+
+    def unresolved_mutations(self, *, exchange: Optional[str]=None, environment: Optional[str]=None, account_id: Optional[str]=None) -> list[dict]:
+        clauses = ["state IN ('SUBMITTING','UNKNOWN')"]
+        params = []
+        for column, value, normalizer in (('exchange', exchange, str.upper), ('environment', environment, str.lower), ('account_id', account_id, str)):
+            if value is not None:
+                clauses.append(f'{column}=%s')
+                params.append(normalizer(str(value)))
+        sql = 'SELECT * FROM execution_mutations WHERE ' + ' AND '.join(clauses) + ' ORDER BY created_at'
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, tuple(params))
+                rows = cur.fetchall()
+        result = []
+        for row in rows:
+            item = dict(row)
+            item['payload'] = json.loads(item.pop('payload_json'))
+            result.append(item)
+        return result
+
+    def account_intents(self, *, exchange: str, environment: str, account_id: str) -> list[dict]:
+        """Return every durable order intent for an account, including terminal rows."""
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute('SELECT * FROM order_intents\n                    WHERE exchange=%s AND environment=%s AND account_id=%s\n                    ORDER BY created_at,intent_id', (str(exchange).upper(), str(environment).lower(), str(account_id)))
+                return [self._normalise_intent(row) for row in cur.fetchall()]
+
+    def find_parent_intents_for_instrument(self, *, exchange: str, environment: str, account_id: str, instrument_id: str, side: Optional[str]=None) -> list[dict]:
+        clauses = ['exchange=%s', 'environment=%s', 'account_id=%s', 'instrument_id=%s', 'reduce_only=FALSE', 'CAST(filled_quantity AS NUMERIC)>0', "protection_state!='FLAT_VERIFIED'", 'CAST(required_protection_quantity AS NUMERIC)>0']
+        params: list[Any] = [str(exchange).upper(), str(environment).lower(), str(account_id), str(instrument_id)]
+        if side:
+            clauses.append('side=%s')
+            params.append(str(side).upper())
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute('SELECT * FROM order_intents WHERE ' + ' AND '.join(clauses) + ' ORDER BY created_at', tuple(params))
+                return [self._normalise_intent(row) for row in cur.fetchall()]
+
+    def link_exit_order(self, parent_intent_id: str, exit_intent_id: str, *, payload: Optional[Mapping[str, Any]]=None, writer_fence: Optional[WriterFence]=None) -> dict:
+        now = time.time()
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                self._assert_writer_fence(cur, writer_fence)
+                cur.execute('SELECT * FROM order_intents WHERE intent_id=%s FOR UPDATE', (str(parent_intent_id),))
+                parent = cur.fetchone()
+                cur.execute('SELECT * FROM order_intents WHERE intent_id=%s FOR UPDATE', (str(exit_intent_id),))
+                child = cur.fetchone()
+                if parent is None or child is None:
+                    raise KeyError('parent or exit intent missing')
+                if bool(parent['reduce_only']) or not bool(child['reduce_only']):
+                    raise ReliabilityError('Exit link must connect a non-reduce-only parent to a reduce-only child')
+                for key in ('exchange', 'environment', 'account_id', 'instrument_id'):
+                    if str(parent[key]) != str(child[key]):
+                        raise ReliabilityError(f'Exit link {key} mismatch')
+                if str(parent['side']).upper() == str(child['side']).upper():
+                    raise ReliabilityError('Exit order side must oppose its parent entry side')
+                if Decimal(parent['filled_quantity']) <= 0:
+                    raise ProtectionInvariantError('Exit link requires a confirmed parent fill')
+                cur.execute('SELECT parent_intent_id FROM execution_exit_links WHERE exit_intent_id=%s FOR UPDATE', (str(exit_intent_id),))
+                existing = cur.fetchone()
+                if existing and str(existing['parent_intent_id']) != str(parent_intent_id):
+                    raise IdempotencyConflict('Exit intent is already linked to another parent')
+                cur.execute("INSERT INTO execution_exit_links\n                    (parent_intent_id,exit_intent_id,applied_filled_quantity,payload_json,created_at,updated_at)\n                    VALUES(%s,%s,'0',%s,%s,%s)\n                    ON CONFLICT(parent_intent_id,exit_intent_id) DO NOTHING", (str(parent_intent_id), str(exit_intent_id), self._json(payload), now, now))
+                cur.execute('INSERT INTO order_events(intent_id,state,event_type,payload_json,created_at) VALUES(%s,%s,%s,%s,%s)', (str(exit_intent_id), child['state'], 'EXIT_ORDER_LINKED', self._json({'parent_intent_id': str(parent_intent_id), **dict(payload or {})}), now))
+                self._assert_writer_fence(cur, writer_fence)
+        return self.get_exit_link(exit_intent_id)
+
+    def get_exit_link(self, exit_intent_id: str) -> Optional[dict]:
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute('SELECT * FROM execution_exit_links WHERE exit_intent_id=%s', (str(exit_intent_id),))
+                row = cur.fetchone()
+                return dict(row) if row else None
+
+    def apply_exit_fill(self, exit_intent_id: str, cumulative_filled_quantity: Any, *, payload: Optional[Mapping[str, Any]]=None, writer_fence: Optional[WriterFence]=None) -> Optional[dict]:
+        cumulative = _decimal(cumulative_filled_quantity, 'cumulative_exit_fill')
+        now = time.time()
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                self._assert_writer_fence(cur, writer_fence)
+                cur.execute('SELECT * FROM execution_exit_links WHERE exit_intent_id=%s FOR UPDATE', (str(exit_intent_id),))
+                link = cur.fetchone()
+                if link is None:
+                    return None
+                cur.execute('SELECT filled_quantity FROM order_intents WHERE intent_id=%s FOR UPDATE', (str(exit_intent_id),))
+                child = cur.fetchone()
+                cur.execute('SELECT * FROM order_intents WHERE intent_id=%s FOR UPDATE', (str(link['parent_intent_id']),))
+                parent = cur.fetchone()
+                if child is None or parent is None:
+                    raise ReliabilityError('Exit allocation references a missing durable intent')
+                if cumulative > Decimal(child['filled_quantity']):
+                    raise ProtectionInvariantError('Allocated exit fill exceeds the durable child fill')
+                applied = Decimal(link['applied_filled_quantity'])
+                if cumulative < applied:
+                    raise ProtectionInvariantError('Cumulative exit fill regressed')
+                delta = cumulative - applied
+                if delta == 0:
+                    return self._normalise_intent(parent)
+                required = Decimal(parent['required_protection_quantity'])
+                if required <= 0 or delta > required:
+                    raise ProtectionInvariantError('Exit fill exceeds remaining parent exposure')
+                remaining = required - delta
+                next_state = 'UNVERIFIED_FLAT' if remaining == 0 else 'REQUIRED'
+                cur.execute('UPDATE execution_exit_links SET applied_filled_quantity=%s,updated_at=%s\n                    WHERE exit_intent_id=%s', (str(cumulative), now, str(exit_intent_id)))
+                cur.execute("UPDATE order_intents SET required_protection_quantity=%s,\n                    protected_quantity='0',protection_state=%s,updated_at=%s WHERE intent_id=%s", (str(remaining), next_state, now, str(link['parent_intent_id'])))
+                event_payload = {'exit_intent_id': str(exit_intent_id), 'cumulative_exit_fill': str(cumulative), 'incremental_exit_fill': str(delta), 'remaining_required_protection_quantity': str(remaining), **dict(payload or {})}
+                cur.execute('INSERT INTO order_events(intent_id,state,event_type,payload_json,created_at) VALUES(%s,%s,%s,%s,%s)', (str(link['parent_intent_id']), parent['state'], 'EXIT_FILL_APPLIED', self._json(event_payload), now))
+                self._assert_writer_fence(cur, writer_fence)
+        return self.get_intent(str(link['parent_intent_id']))
+
+    def record_fill_details(
+        self, intent_id: str, trades: list[Mapping[str, Any]], *,
+        complete_snapshot: bool = True, writer_fence: Optional[WriterFence] = None,
+    ) -> dict:
+        """Persist order-scoped trade IDs and native-currency fees exactly once."""
+        if not isinstance(trades, list) or not trades:
+            raise ValueError("A non-empty trade detail list is required")
+        now = time.time()
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                self._assert_writer_fence(cur, writer_fence)
+                cur.execute("SELECT * FROM order_intents WHERE intent_id=%s FOR UPDATE", (str(intent_id),))
+                intent = cur.fetchone()
+                if intent is None:
+                    raise KeyError(intent_id)
+                order_id = str(intent["exchange_order_id"] or "")
+                instrument = str(intent["instrument_id"] or "")
+                side = str(intent["side"] or "").upper()
+                if not order_id or Decimal(intent["filled_quantity"]) <= 0:
+                    raise ProtectionInvariantError("Fill details require an acknowledged order with a durable fill")
+                cur.execute(
+                    "SELECT payload_json FROM order_events WHERE intent_id=%s AND event_type='FILL_TRADE_DETAILS' ORDER BY event_id",
+                    (str(intent_id),),
+                )
+                prior_rows = cur.fetchall()
+                by_id: dict[str, dict[str, Any]] = {}
+                for prior in prior_rows:
+                    payload = json.loads(prior["payload_json"] or "{}")
+                    for item in payload.get("new_trades", []):
+                        tid = str(item.get("trade_id") or "")
+                        if tid:
+                            by_id[tid] = dict(item)
+                incoming: dict[str, dict[str, Any]] = {}
+                for raw in trades:
+                    if not isinstance(raw, Mapping):
+                        raise ValueError("Trade detail is not a mapping")
+                    item = dict(raw)
+                    tid = str(item.get("trade_id") or "").strip()
+                    if not tid or str(item.get("order_id") or "") != order_id or str(item.get("instrument_id") or "") != instrument or str(item.get("side") or "").upper() != side:
+                        raise ProtectionInvariantError("Trade detail identity differs from its durable order")
+                    amount = _decimal(item.get("amount"), "trade_amount")
+                    price = _decimal(item.get("price"), "trade_price")
+                    item["trade_id"] = tid
+                    item["amount"] = str(amount)
+                    item["price"] = str(price)
+                    if item.get("fee") is None or not str(item.get("fee_currency") or "").strip():
+                        raise ValueError("Complete trade detail requires fee and native fee currency")
+                    fee = parse_signed_fee(item.get("fee"))
+                    currency = str(item.get("fee_currency") or "").strip().upper()
+                    item["fee"] = str(fee)
+                    item["fee_currency"] = currency
+                    previous = incoming.get(tid) or by_id.get(tid)
+                    if previous is not None and previous != item:
+                        raise IdempotencyConflict("A previously recorded exchange trade ID changed its values")
+                    incoming[tid] = item
+                new_rows = [item for tid, item in incoming.items() if tid not in by_id]
+                all_rows = list(by_id.values()) + new_rows
+                total_qty = sum((_decimal(item["amount"], "trade_amount") for item in all_rows), Decimal("0"))
+                filled_qty = Decimal(intent["filled_quantity"])
+                if total_qty > filled_qty:
+                    raise ProtectionInvariantError("Recorded trade details exceed durable cumulative fill")
+                if complete_snapshot and total_qty != filled_qty:
+                    raise ProtectionInvariantError("Complete trade detail snapshot does not equal durable cumulative fill")
+                fee_totals: dict[str, Decimal] = {}
+                total_value = Decimal("0")
+                for item in all_rows:
+                    qty = _decimal(item["amount"], "trade_amount")
+                    total_value += qty * _decimal(item["price"], "trade_price")
+                    if item.get("fee") is not None:
+                        currency = str(item["fee_currency"]).upper()
+                        fee_totals[currency] = fee_totals.get(currency, Decimal("0")) + parse_signed_fee(item["fee"])
+                weighted_average = (total_value / total_qty) if total_qty else Decimal("0")
+                summary = {
+                    "trade_count": len(all_rows),
+                    "cumulative_filled_quantity": str(total_qty),
+                    "weighted_average_price": str(weighted_average),
+                    "fees_by_currency": {key: str(value) for key, value in sorted(fee_totals.items())},
+                    "new_trade_count": len(new_rows),
+                }
+                if new_rows:
+                    payload = {"new_trades": new_rows, "complete_snapshot": bool(complete_snapshot), "summary": summary}
+                    cur.execute(
+                        "INSERT INTO order_events(intent_id,state,event_type,payload_json,created_at) VALUES(%s,%s,%s,%s,%s)",
+                        (str(intent_id), str(intent["state"]), "FILL_TRADE_DETAILS", self._json(payload), now),
+                    )
+                self._assert_writer_fence(cur, writer_fence)
+                return summary
+
+    def active_protection_links(self, parent_intent_id: str, *, writer_fence: Optional[WriterFence]=None) -> list[dict]:
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute('SELECT * FROM execution_protection_links\n                    WHERE parent_intent_id=%s AND active=TRUE ORDER BY created_at', (str(parent_intent_id),))
+                return [dict(row) for row in cur.fetchall()]
+
+    def mark_flat_verified(self, intent_id: str, *, evidence: Mapping[str, Any], writer_fence: Optional[WriterFence]=None) -> dict:
+        if not isinstance(evidence, Mapping):
+            raise ValueError('Flat verification evidence must be a mapping')
+        flags = ('positions_snapshot_complete', 'open_orders_snapshot_complete', 'unresolved_order_intents_empty', 'signed_position_zero')
+        if any((evidence.get(flag) is not True for flag in flags)):
+            raise ProtectionInvariantError('Flat verification requires complete zero-position and order evidence')
+        now = time.time()
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                self._assert_writer_fence(cur, writer_fence)
+                cur.execute('SELECT * FROM order_intents WHERE intent_id=%s FOR UPDATE', (str(intent_id),))
+                row = cur.fetchone()
+                if row is None:
+                    raise KeyError(intent_id)
+                if bool(row['reduce_only']) or Decimal(row['filled_quantity']) <= 0:
+                    raise ProtectionInvariantError('Only a filled entry parent can be marked flat')
+                if row['state'] not in {OrderState.FILLED.value, OrderState.CANCELLED.value, OrderState.REJECTED.value}:
+                    raise ProtectionInvariantError('Parent order is not in a terminal state')
+                if Decimal(row['required_protection_quantity']) != 0:
+                    raise ProtectionInvariantError('Flat verification requires all entry exposure to be allocated to exits')
+                if evidence.get('open_order_count') != 0 or evidence.get('unresolved_child_intents_empty') is not True:
+                    raise ProtectionInvariantError('Flat verification requires zero open orders and resolved child intents')
+                cur.execute('SELECT child.state FROM execution_exit_links link\n                    JOIN order_intents child ON child.intent_id=link.exit_intent_id\n                    WHERE link.parent_intent_id=%s', (str(intent_id),))
+                children = cur.fetchall()
+                if any((child['state'] not in {OrderState.FILLED.value, OrderState.CANCELLED.value, OrderState.REJECTED.value} for child in children)):
+                    raise ProtectionInvariantError('A linked exit order remains non-terminal')
+                cur.execute('SELECT 1 FROM execution_protection_links WHERE parent_intent_id=%s AND active=TRUE LIMIT 1', (str(intent_id),))
+                if cur.fetchone():
+                    raise ProtectionInvariantError('An active protective order link remains')
+                cur.execute("UPDATE order_intents SET protected_quantity='0',\n                    required_protection_quantity='0',protection_state='FLAT_VERIFIED',updated_at=%s\n                    WHERE intent_id=%s", (now, str(intent_id)))
+                cur.execute('INSERT INTO order_events(intent_id,state,event_type,payload_json,created_at) VALUES(%s,%s,%s,%s,%s)', (str(intent_id), row['state'], 'POSITION_FLAT_VERIFIED', self._json(evidence), now))
+                self._assert_writer_fence(cur, writer_fence)
+        return self.get_intent(intent_id)
 
     def events(self, intent_id: str) -> list[dict]:
         with self._connect() as conn:

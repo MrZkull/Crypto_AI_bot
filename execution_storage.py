@@ -29,7 +29,8 @@ def create_execution_ledger(
     dsn: Optional[str] = None,
     shared_required: Optional[bool] = None,
     sslmode: Optional[str] = None,
-    require_fenced_writes: Optional[bool] = None,
+    require_writer_fence: Optional[bool] = None,
+    initialize_postgres_schema: Optional[bool] = None,
 ):
     """Create the configured ledger without silently downgrading durability.
 
@@ -39,7 +40,8 @@ def create_execution_ledger(
       EXECUTION_LEDGER_SQLITE_PATH=/persistent/path/ledger.sqlite3
       EXECUTION_LEDGER_DSN=<secret PostgreSQL DSN>
       EXECUTION_LEDGER_SSLMODE=require
-      EXECUTION_LEDGER_REQUIRE_FENCED_WRITES=true|false
+      EXECUTION_LEDGER_REQUIRE_WRITER_FENCE=true|false (mandatory for PostgreSQL)
+      EXECUTION_LEDGER_INITIALIZE_SCHEMA=false (mandatory for PostgreSQL runtime; owner migrations are separate)
 
     If shared storage is required, SQLite is rejected. PostgreSQL connection or
     driver failures are raised to the caller; there is no fallback to a local
@@ -51,6 +53,16 @@ def create_execution_ledger(
         if shared_required is None
         else bool(shared_required)
     )
+    fence_env = os.getenv("EXECUTION_LEDGER_REQUIRE_WRITER_FENCE")
+    require_fence = (
+        _as_bool(fence_env) if fence_env is not None
+        else (selected in {"postgres", "postgresql"} or require_shared)
+    ) if require_writer_fence is None else bool(require_writer_fence)
+    initialize_pg_schema = (
+        _as_bool(os.getenv("EXECUTION_LEDGER_INITIALIZE_SCHEMA", "false"))
+        if initialize_postgres_schema is None
+        else bool(initialize_postgres_schema)
+    )
     if selected not in {"sqlite", "postgres", "postgresql"}:
         raise ExecutionStorageConfigurationError(
             f"Unsupported EXECUTION_LEDGER_BACKEND={selected!r}"
@@ -60,22 +72,26 @@ def create_execution_ledger(
             "Shared execution storage is required; SQLite cannot coordinate independent hosts"
         )
     if selected in {"postgres", "postgresql"}:
+        if not require_fence:
+            raise ExecutionStorageConfigurationError(
+                "PostgreSQL execution storage requires writer-generation fencing; "
+                "EXECUTION_LEDGER_REQUIRE_WRITER_FENCE=false is not permitted"
+            )
+        if initialize_pg_schema:
+            raise ExecutionStorageConfigurationError(
+                "PostgreSQL runtime must use read-only schema verification; "
+                "apply reviewed owner migrations separately and set EXECUTION_LEDGER_INITIALIZE_SCHEMA=false"
+            )
         database_dsn = dsn or os.getenv("EXECUTION_LEDGER_DSN", "")
         if not database_dsn.strip():
             raise ExecutionStorageConfigurationError(
                 "PostgreSQL backend selected but EXECUTION_LEDGER_DSN is missing"
             )
-        configured_fencing = (
-            _as_bool(os.getenv("EXECUTION_LEDGER_REQUIRE_FENCED_WRITES", "false"))
-            if require_fenced_writes is None
-            else bool(require_fenced_writes)
-        )
-        # Shared-required mode may not silently opt out of token validation.
-        fenced_writes = bool(require_shared or configured_fencing)
         return PostgresExecutionLedger(
             database_dsn,
             sslmode=sslmode or os.getenv("EXECUTION_LEDGER_SSLMODE", "require"),
-            require_fenced_writes=fenced_writes,
+            require_writer_fence=require_fence,
+            initialize_schema=initialize_pg_schema,
         )
     path = sqlite_path or os.getenv(
         "EXECUTION_LEDGER_SQLITE_PATH", str(Path("data") / "execution_ledger.sqlite3")
@@ -84,4 +100,4 @@ def create_execution_ledger(
         raise ExecutionStorageConfigurationError(
             "In-memory/local SQLite is forbidden when shared execution storage is required"
         )
-    return ExecutionLedger(path)
+    return ExecutionLedger(path, require_writer_fence=require_fence)

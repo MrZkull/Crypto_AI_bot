@@ -1,6 +1,7 @@
 from unittest.mock import MagicMock, patch
 
 import trade_executor
+import execution_runtime
 
 
 def test_default_execution_mode_is_predict_only():
@@ -303,8 +304,7 @@ def test_manage_only_bypasses_scheduler_and_runs_management():
 
         def fake_env(key, default=""):
             values = {
-                "DERIBIT_CLIENT_ID": "test-client-id",
-                "DERIBIT_CLIENT_SECRET": "test-client-secret",
+                "DERIBIT_TESTNET_MUTATIONS_ENABLED": "true",
             }
             return values.get(key, default)
 
@@ -313,7 +313,28 @@ def test_manage_only_bypasses_scheduler_and_runs_management():
         def fake_save_json(path, payload):
             status_writes.append((str(path), dict(payload)))
 
-        with patch.object(
+        with patch.dict(
+            trade_executor.os.environ,
+            {
+                "DERIBIT_ENVIRONMENT": "TESTNET",
+                "DERIBIT_BASE_URL": "https://test.deribit.com/api/v2",
+                "DERIBIT_TESTNET_CLIENT_ID": "test-client-id",
+                "DERIBIT_TESTNET_CLIENT_SECRET": "test-client-secret",
+                "DERIBIT_TESTNET_MUTATIONS_ENABLED": "true",
+                "DERIBIT_TESTNET_MUTATION_ACK": "I_ACKNOWLEDGE_DERIBIT_TESTNET_ONLY",
+                "DERIBIT_CLIENT_ID": "",
+                "DERIBIT_CLIENT_SECRET": "",
+                "DERIBIT_MAINNET_CLIENT_ID": "",
+                "DERIBIT_MAINNET_CLIENT_SECRET": "",
+                "DERIBIT_PRODUCTION_CLIENT_ID": "",
+                "DERIBIT_PRODUCTION_CLIENT_SECRET": "",
+            },
+            clear=False,
+        ), patch.object(
+            trade_executor,
+            "ORDER_LIFECYCLE_COORDINATOR_INTEGRATED",
+            True,
+        ), patch.object(
             trade_executor,
             "should_scan",
             side_effect=AssertionError(
@@ -342,6 +363,10 @@ def test_manage_only_bypasses_scheduler_and_runs_management():
             "DeribitClient",
             return_value=deribit,
         ) as deribit_ctor, patch.object(
+            execution_runtime,
+            "bind_durable_testnet_gateway",
+            return_value=MagicMock(),
+        ) as gateway_bind, patch.object(
             trade_executor.os,
             "getenv",
             side_effect=fake_env,
@@ -379,7 +404,11 @@ def test_manage_only_bypasses_scheduler_and_runs_management():
         deribit_ctor.assert_called_once_with(
             "test-client-id",
             "test-client-secret",
+            testnet=True,
+            auth_scope="trade:read_write account:read",
+            allow_mutations=True,
         )
+        gateway_bind.assert_called_once_with(deribit)
         deribit.test_connection.assert_called_once()
 
         assert management_calls == [
@@ -485,12 +514,24 @@ def test_manual_workflow_can_select_manage_only_without_enabling_entries():
     try:
         trade_executor.config.EXECUTION_MODE = "PREDICT_ONLY"
 
-        with patch.dict(
+        with patch.object(trade_executor, "ORDER_LIFECYCLE_COORDINATOR_INTEGRATED", True), patch.dict(
             trade_executor.os.environ,
             {
                 "GITHUB_ACTIONS": "true",
                 "GITHUB_EVENT_NAME": "workflow_dispatch",
                 "EXECUTION_MODE_OVERRIDE": "MANAGE_ONLY",
+                "DERIBIT_ENVIRONMENT": "TESTNET",
+                "DERIBIT_BASE_URL": "https://test.deribit.com/api/v2",
+                "DERIBIT_TESTNET_CLIENT_ID": "test-client-id",
+                "DERIBIT_TESTNET_CLIENT_SECRET": "test-client-secret",
+                "DERIBIT_TESTNET_MUTATIONS_ENABLED": "true",
+                "DERIBIT_TESTNET_MUTATION_ACK": "I_ACKNOWLEDGE_DERIBIT_TESTNET_ONLY",
+                "DERIBIT_CLIENT_ID": "",
+                "DERIBIT_CLIENT_SECRET": "",
+                "DERIBIT_MAINNET_CLIENT_ID": "",
+                "DERIBIT_MAINNET_CLIENT_SECRET": "",
+                "DERIBIT_PRODUCTION_CLIENT_ID": "",
+                "DERIBIT_PRODUCTION_CLIENT_SECRET": "",
             },
             clear=False,
         ):
@@ -614,3 +655,41 @@ def test_manual_workflow_rejects_invalid_override():
             raise AssertionError(
                 "Invalid manual override was accepted"
             )
+
+
+def test_testnet_mutations_remain_blocked_until_order_coordinator_is_wired():
+    original = getattr(trade_executor.config, "EXECUTION_MODE", None)
+    try:
+        with patch.object(trade_executor, "ORDER_LIFECYCLE_COORDINATOR_INTEGRATED", False), patch.dict(
+            trade_executor.os.environ,
+            {"DERIBIT_TESTNET_MUTATIONS_ENABLED": "true", "GITHUB_ACTIONS": "", "GITHUB_EVENT_NAME": "", "EXECUTION_MODE_OVERRIDE": ""},
+            clear=False,
+        ):
+            trade_executor.config.EXECUTION_MODE = "MANAGE_ONLY"
+            assert trade_executor._deribit_testnet_mutations_enabled() is False
+            assert trade_executor._execution_allows_management() is False
+    finally:
+        if original is None:
+            try:
+                delattr(trade_executor.config, "EXECUTION_MODE")
+            except AttributeError:
+                pass
+        else:
+            trade_executor.config.EXECUTION_MODE = original
+
+
+def test_manage_only_scan_does_not_construct_exchange_without_coordinator(monkeypatch):
+    monkeypatch.setattr(trade_executor.config, "EXECUTION_MODE", "MANAGE_ONLY", raising=False)
+    monkeypatch.setattr(trade_executor, "ORDER_LIFECYCLE_COORDINATOR_INTEGRATED", False)
+    monkeypatch.setattr(trade_executor, "DeribitClient", lambda *a, **k: (_ for _ in ()).throw(AssertionError("client must not be constructed")))
+    writes = []
+    monkeypatch.setattr(trade_executor, "save_json", lambda path, payload: writes.append(dict(payload)))
+    with patch.dict(trade_executor.os.environ, {
+        "GITHUB_ACTIONS": "", "GITHUB_EVENT_NAME": "", "EXECUTION_MODE_OVERRIDE": "",
+        "DERIBIT_TESTNET_MUTATIONS_ENABLED": "true",
+    }, clear=False):
+        trade_executor._run_execution_scan_locked()
+    final = [row for row in writes if row.get("phase") == "completed"][-1]
+    assert final["skip_reason"] == "DERIBIT_ORDER_COORDINATOR_NOT_INTEGRATED"
+    assert final["management_ran"] is False
+    assert final["exchange_mutations_enabled"] is False
