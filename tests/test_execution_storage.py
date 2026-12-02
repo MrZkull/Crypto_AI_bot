@@ -43,45 +43,20 @@ def test_factory_rejects_unknown_backend():
         create_execution_ledger(backend="redis", shared_required=True)
 
 
-def test_factory_enforces_fencing_when_shared_postgres_is_required(monkeypatch):
-    import execution_storage
+def test_factory_can_require_generation_fence_for_sqlite(tmp_path):
+    from exchange_reliability import StaleWriterFence
 
-    # Isolate the factory default from CI's localhost SSL override.
-    monkeypatch.delenv("EXECUTION_LEDGER_SSLMODE", raising=False)
-
-    captured = {}
-
-    class FakePostgresLedger:
-        def __init__(self, dsn, **kwargs):
-            captured["dsn"] = dsn
-            captured.update(kwargs)
-
-    monkeypatch.setattr(execution_storage, "PostgresExecutionLedger", FakePostgresLedger)
     ledger = create_execution_ledger(
-        backend="postgresql",
-        dsn="postgresql://redacted.invalid/db",
-        shared_required=True,
-        require_fenced_writes=False,  # shared_required must override this unsafe opt-out
+        backend="sqlite", sqlite_path=tmp_path / "fenced.sqlite3",
+        shared_required=False, require_writer_fence=True,
     )
-    assert isinstance(ledger, FakePostgresLedger)
-    assert captured["require_fenced_writes"] is True
-    assert captured["sslmode"] == "require"
-
-
-def test_factory_can_enable_fencing_explicitly_for_non_shared_postgres(monkeypatch):
-    import execution_storage
-
-    captured = {}
-
-    class FakePostgresLedger:
-        def __init__(self, dsn, **kwargs):
-            captured.update(kwargs)
-
-    monkeypatch.setattr(execution_storage, "PostgresExecutionLedger", FakePostgresLedger)
-    create_execution_ledger(
-        backend="postgresql",
-        dsn="postgresql://redacted.invalid/db",
-        shared_required=False,
-        require_fenced_writes=True,
-    )
-    assert captured["require_fenced_writes"] is True
+    try:
+        import pytest
+        with pytest.raises(StaleWriterFence, match="required"):
+            ledger.create_intent(
+                exchange="DERIBIT", environment="testnet", account_id="acct",
+                client_order_id="missing-fence", instrument_id="ETH_USDC-PERPETUAL",
+                side="BUY", quantity="1", settlement_currency="USDC",
+            )
+    finally:
+        ledger.close()

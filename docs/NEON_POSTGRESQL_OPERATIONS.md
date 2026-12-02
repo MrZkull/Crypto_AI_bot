@@ -66,12 +66,13 @@ Install the optional dependency:
 python -m pip install -r requirements-postgres.txt
 ```
 
-The migration command requires `EXECUTION_LEDGER_MIGRATION_DSN` and uses
-`EXECUTION_LEDGER_SSLMODE=require` by default:
+The migration command requires `EXECUTION_LEDGER_MIGRATION_DSN`. For Neon, explicitly
+set `EXECUTION_LEDGER_SSLMODE=verify-full`; do not rely on the driver's weaker
+`require` default:
 
 ```powershell
 $env:EXECUTION_LEDGER_MIGRATION_DSN = '<privileged-migration-dsn>'
-$env:EXECUTION_LEDGER_SSLMODE = 'require'
+$env:EXECUTION_LEDGER_SSLMODE = 'verify-full'
 python scripts/migrate_execution_ledger.py
 Remove-Item Env:\EXECUTION_LEDGER_MIGRATION_DSN
 ```
@@ -80,10 +81,16 @@ Run this only against a new/dedicated Testnet ledger database. Do not run routin
 test suites against the live Neon ledger; CI uses a disposable PostgreSQL 16 service.
 After migrations and permission review, a future runtime can use
 `EXECUTION_LEDGER_BACKEND=postgresql`, `EXECUTION_LEDGER_SHARED_REQUIRED=true`,
-`EXECUTION_LEDGER_REQUIRE_FENCED_WRITES=true`, `EXECUTION_LEDGER_SSLMODE=require`,
-and `EXECUTION_LEDGER_DSN` set to the runtime-writer connection string. Runtime
-construction now verifies schema version only; it performs no DDL and cannot silently
-downgrade to SQLite when shared storage is required.
+`EXECUTION_LEDGER_REQUIRE_FENCED_WRITES=true`, `EXECUTION_LEDGER_SSLMODE=verify-full`,
+and `EXECUTION_LEDGER_DSN` set to the runtime-writer connection string. The runtime factory treats `EXECUTION_LEDGER_SHARED_REQUIRED=true` and
+`EXECUTION_LEDGER_REQUIRE_FENCED_WRITES=true` as non-downgradable policy floors,
+even when an explicit function argument says `false`. It rejects SQLite whenever
+shared storage or fenced writes are required, and rejects `require`, `prefer`,
+`disable`, `verify-ca` and other TLS modes below `verify-full` for fenced PostgreSQL.
+The Deribit gateway factory also honors these environment flags outside GitHub Actions
+instead of silently overriding them with local defaults. Runtime construction verifies
+schema version only; it performs no DDL and cannot silently downgrade to SQLite in
+shared/fenced mode.
 
 Keep DSNs only in protected GitHub Environment secrets. Do not place them in YAML,
 repository variables, command output, artifacts or logs. Rotate credentials if they
@@ -107,6 +114,28 @@ labels, instrument and order IDs; incomplete or bounded lookup results remain
 `UNKNOWN`. Protective actions/close behavior must be separately proven not to depend
 on a database fallback. Fault-injection tests are required before any Testnet execution
 review.
+
+
+
+## Fenced lease renewal and stale-runner boundary
+
+A gateway backed by a ledger with `require_fenced_writes=true` must receive a lease
+renewal callback. The gateway renews the lease periodically in a background thread
+and also renews synchronously at mutation admission/dispatch checkpoints. A failed,
+false or ambiguous renewal permanently latches that gateway instance as lease-lost;
+it must not retry to reacquire ownership. Closing the gateway stops and joins the
+heartbeat before releasing the lease. If the heartbeat cannot be stopped promptly,
+the release is skipped and the database TTL is allowed to expire naturally.
+
+The PostgreSQL fencing token protects database transactions only. Deribit does not
+consume this fencing token, so it cannot stop an HTTP request that was already in
+flight when a runner lost ownership. A production/testnet execution owner therefore
+also requires one serialized runner workflow, `cancel-in-progress: false`, confirmed
+termination of any prior runner before takeover, and complete read-only exchange
+reconciliation of unresolved intents before any new mutation. GitHub concurrency is
+not a substitute for the database lease, and the database lease is not a substitute
+for runner termination. No execution-owner workflow is authorized by this change;
+`ORDER_LIFECYCLE_COORDINATOR_INTEGRATED` remains `False`.
 
 ## Backups
 

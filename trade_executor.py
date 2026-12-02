@@ -1,9 +1,10 @@
 # trade_executor.py — V4.2: Enforced EV Clamp, Code 11030 Prevention,
 # Symmetrical State Guard, Prediction Ledger, and Adaptation Overrides
 
-import os, json, time, logging, requests, joblib, base64, math
+import os, json, time, logging, requests, joblib, base64, math, hashlib, uuid, hmac
 import pandas as pd, numpy as np
 from datetime import datetime, timezone
+from decimal import Decimal
 from pathlib import Path
 from dotenv import load_dotenv
 
@@ -14,7 +15,23 @@ from config import (
     RISK_PER_TRADE, MODEL_FILE, LOG_FILE, get_tier,
     TIMEFRAME_ENTRY, TIMEFRAME_CONFIRM, TIMEFRAME_TREND, LIVE_LIMIT
 )
-from deribit_client import DeribitClient, TRADEABLE_SYMBOLS
+from deribit_client import (
+    DeribitClient, TRADEABLE_SYMBOLS, OrderOutcomeUnknown, DeribitRPCError,
+    ProtectiveOrderVerificationError,
+)
+from exchange_reliability import (
+    InstrumentSpec, RiskCapital, RiskLimits, calculate_position_size,
+)
+from execution_state_persistence import (
+    StatePersistenceError,
+    canonical_json_bytes,
+    read_json_mirrors,
+    write_json_mirrors,
+)
+from exchange_environment_guard import (
+    EnvironmentGuardError,
+    validate_deribit_testnet_mutation_environment,
+)
 from feature_engineering import add_indicators
 from legacy_production_features import add_legacy_production_indicators
 from market_data_integrity import (
@@ -648,28 +665,207 @@ def _check_funding_rate(deribit, symbol: str, signal: str) -> float:
         return 0.0
 
 def _wait_for_position(deribit, symbol: str, side: str, entry_oid: str, timeout: float = 8.0) -> bool:
-    """Confirm a position from a successful position read; order status is not enough."""
+    """Confirm a complete, side-correct position snapshot after the fill."""
+    expected_sign = 1 if str(side).upper() == "BUY" else -1
     deadline = time.time() + timeout
     step = 0.5
     while time.time() < deadline:
         time.sleep(step)
         try:
-            size = deribit.get_position_size(symbol)
+            size = float(deribit.get_position_size(symbol))
+            if not math.isfinite(size):
+                raise ValueError("position quantity is non-finite")
         except Exception as exc:
             log.critical(
-                "  %s: position verification failed (%s); refusing to treat order status as a position",
+                "  %s: position verification failed (%s); refusing to infer exposure from order status",
                 symbol,
                 type(exc).__name__,
             )
             return False
-        if abs(size) > 0:
-            log.info(f"  ✅ Position confirmed: {symbol} size={size}")
+        if abs(size) > 0 and (1 if size > 0 else -1) == expected_sign:
+            log.info("  ✅ Side-correct position confirmed: %s size=%s", symbol, size)
             return True
+        if abs(size) > 0 and (1 if size > 0 else -1) != expected_sign:
+            log.critical("  %s: position direction conflicts with submitted entry side", symbol)
+            return False
         step = min(step * 1.5, 2.0)
-    log.critical(f"  {symbol}: position not confirmed after {timeout}s — FAIL-CLOSED")
+    log.critical("  %s: position not confirmed after %ss — FAIL-CLOSED", symbol, timeout)
     return False
 
+
+def _trade_state_mirror_paths():
+    """Return the legacy root/data mirror paths in their established order."""
+    return (Path(TRADES_FILE), Path("data") / Path(TRADES_FILE).name)
+
+
+def _persist_trade_snapshot(symbol: str, trade: dict) -> bool:
+    """Strictly persist and verify a complete lifecycle snapshot before mutation.
+
+    Unlike the generic UI/reporting JSON helper, this critical path refuses
+    corrupt or divergent mirrors, flushes each temporary file before atomic
+    replacement, and compares the complete read-back snapshot. A failed or
+    partial mirror write returns False so the caller must not submit/cancel.
+    """
+    try:
+        paths = _trade_state_mirror_paths()
+        current = read_json_mirrors(paths, default={})
+        if not isinstance(current, dict):
+            raise StatePersistenceError("Trade state root must be a JSON object")
+        current[str(symbol)] = dict(trade)
+        write_json_mirrors(paths, current)
+        persisted = read_json_mirrors(paths, default=None)
+        expected_trade = json.loads(canonical_json_bytes(dict(trade)).decode("utf-8"))
+        return isinstance(persisted, dict) and persisted.get(str(symbol)) == expected_trade
+    except Exception as exc:
+        log.critical("  %s: lifecycle marker persistence failed (%s)", symbol, type(exc).__name__)
+        return False
+
+
+def _order_label_matches(deribit, symbol: str, label: str) -> list:
+    """Query Deribit label endpoints without submitting/cancelling anything."""
+    instrument = deribit.get_instrument_name(symbol)
+    info = deribit.get_instrument_info(symbol)
+    if not isinstance(info, dict) or not info:
+        raise ValueError("instrument metadata unavailable for label reconciliation")
+    currency = str(info.get("base_currency", "")).strip().upper()
+    if not currency:
+        raise ValueError("instrument base currency missing for label reconciliation")
+    states = deribit.get_order_state_by_label(currency, label)
+    opens = deribit.get_open_orders_by_label(currency, label)
+    rows = list(states) + list(opens)
+    matches = [
+        row for row in rows
+        if str(row.get("label", "")) == label
+        and str(row.get("instrument_name", "")) == instrument
+    ]
+    unique = {}
+    for row in matches:
+        oid = str(row.get("order_id", "")).strip()
+        if oid:
+            unique[oid] = row
+    return list(unique.values())
+
+
+def _verify_reduce_only_limit_ack(deribit, symbol: str, side: str, qty, price: float, result: dict, client_label: str = None) -> dict:
+    """Independently verify a reduce-only TP acknowledgement against exchange state."""
+    immediate = result.get("order", result) if isinstance(result, dict) else None
+    order_id = str(immediate.get("order_id", "")).strip() if isinstance(immediate, dict) else ""
+    if not order_id:
+        raise OrderOutcomeUnknown("TP acknowledgement omitted exchange order ID")
+    try:
+        observed = deribit.get_order(order_id)
+    except Exception as exc:
+        raise OrderOutcomeUnknown(
+            f"TP order {order_id} state could not be independently read ({type(exc).__name__})"
+        ) from None
+    if not isinstance(observed, dict) or str(observed.get("order_id", "")) != order_id:
+        raise OrderOutcomeUnknown("TP order-state identity could not be verified")
+    instrument = str(deribit.get_instrument_name(symbol))
+    try:
+        actual_amount = float(observed.get("amount"))
+        actual_price = float(observed.get("price"))
+        expected_amount = float(deribit.round_amount(symbol, qty))
+        expected_price = float(deribit.round_price(symbol, price))
+        tick = float(deribit.get_tick_size(symbol))
+    except Exception:
+        raise ProtectiveOrderVerificationError("TP amount/price precision could not be verified") from None
+    state = str(observed.get("order_state", "")).lower()
+    valid = (
+        str(observed.get("instrument_name", "")) == instrument
+        and str(observed.get("order_type", "")).lower() == "limit"
+        and str(observed.get("direction", "")).lower() == str(side).lower()
+        and observed.get("reduce_only") is True
+        and math.isfinite(actual_amount)
+        and math.isclose(actual_amount, expected_amount, rel_tol=1e-8, abs_tol=max(1e-12, expected_amount * 1e-8))
+        and math.isfinite(actual_price)
+        and math.isfinite(tick) and tick > 0
+        and abs(actual_price - expected_price) <= tick * 0.5
+        and state in {"open", "untriggered", "filled"}
+        and (client_label is None or str(observed.get("label", client_label)) == client_label)
+    )
+    if not valid:
+        raise ProtectiveOrderVerificationError(
+            f"TP order {order_id} failed exchange contract verification (state={state or 'missing'})"
+        )
+    return observed
+
+
 def _place_tp_with_fallback(deribit, symbol: str, side: str, qty, price: float, label: str, trade: dict, key: str, dec: int) -> str:
+    states = trade.setdefault("order_submission_states", {})
+    labels = trade.setdefault("order_client_labels", {})
+    prior_submission = states.get(key)
+    if trade.get("emergency_recovery_required") and prior_submission not in {"SUBMITTING", "UNKNOWN", "REJECTED"}:
+        return ""
+    if trade.get("manual_reconciliation_required") and prior_submission not in {"SUBMITTING", "UNKNOWN", "REJECTED"}:
+        return ""
+    client_label = labels.get(key) or _deterministic_order_label(trade, symbol, key.upper())
+    labels[key] = client_label
+    if states.get(key) in {"SUBMITTING", "UNKNOWN", "REJECTED"}:
+        try:
+            matches = _order_label_matches(deribit, symbol, client_label)
+        except Exception as exc:
+            matches = []
+            trade["manual_reconciliation_required"] = True
+            trade["protection_reconciliation_required"] = True
+            trade["protection_reconciliation_reason"] = f"{key} label query unavailable ({type(exc).__name__})"
+            states[key] = "UNKNOWN"
+            _persist_trade_snapshot(symbol, trade)
+            return ""
+        if len(matches) == 1:
+            match = matches[0]
+            oid = str(match.get("order_id", "")).strip()
+            order_state = str(match.get("order_state", "")).lower()
+            try:
+                matched_amount = float(match.get("amount"))
+                matched_price = float(match.get("price"))
+                expected_price = float(deribit.round_price(symbol, price))
+                expected_amount = float(deribit.round_amount(symbol, qty))
+                amount_ok = math.isfinite(matched_amount) and math.isclose(
+                    matched_amount, expected_amount, rel_tol=1e-8,
+                    abs_tol=max(1e-12, expected_amount * 1e-8),
+                )
+                tick = float(deribit.get_tick_size(symbol))
+                price_ok = math.isfinite(matched_price) and tick > 0 and abs(matched_price - expected_price) <= tick * 0.5
+            except Exception:
+                amount_ok = price_ok = False
+            contract_ok = bool(
+                oid
+                and str(match.get("order_type", "")).lower() == "limit"
+                and match.get("reduce_only") is True
+                and str(match.get("direction", "")).lower() == str(side).lower()
+                and amount_ok
+                and price_ok
+                and str(match.get("label", "")) == client_label
+            )
+            if contract_ok and order_state in {"open", "untriggered", "triggered", "filled"}:
+                states[key] = "RECONCILED"
+                trade.setdefault("order_ids", {})[key] = oid
+                other_pending = any(
+                    name != key and status in {"SUBMITTING", "UNKNOWN", "REJECTED"}
+                    for name, status in states.items()
+                )
+                if not other_pending and trade.get("stop_loss_submission_state") not in {"SUBMITTING", "UNKNOWN", "REJECTED"}:
+                    trade.pop("manual_reconciliation_required", None)
+                    trade.pop("protection_reconciliation_required", None)
+                    trade.pop("protection_reconciliation_reason", None)
+                _persist_trade_snapshot(symbol, trade)
+                return oid
+            if contract_ok and order_state in {"cancelled", "canceled", "rejected", "closed", "expired"}:
+                # A terminal order is evidence of its identity, not permission
+                # to create another order with the same intent automatically.
+                states[key] = "REJECTED"
+                trade.setdefault("order_ids", {})[key] = oid
+                trade["manual_reconciliation_required"] = True
+                trade["protection_reconciliation_required"] = True
+                trade["protection_reconciliation_reason"] = f"{key} matched a terminal order ({order_state}); inspect fills and remaining exposure"
+                _persist_trade_snapshot(symbol, trade)
+                return ""
+        trade["manual_reconciliation_required"] = True
+        trade["protection_reconciliation_required"] = True
+        trade["protection_reconciliation_reason"] = f"{key} prior submission remains unmatched or ambiguous"
+        states[key] = "UNKNOWN"
+        _persist_trade_snapshot(symbol, trade)
+        return ""
     try:
         actual_pos = abs(deribit.get_position_size(symbol))
         min_lot = deribit.get_min_trade_amount(symbol)
@@ -683,19 +879,34 @@ def _place_tp_with_fallback(deribit, symbol: str, side: str, qty, price: float, 
         tick = deribit.get_tick_size(symbol)
 
         existing_reduce_qty = 0.0
+        expected_instrument = deribit.get_instrument_name(symbol)
         for o in open_orders:
+            if not isinstance(o, dict):
+                continue
             o_side = str(o.get("direction", "")).lower()
-            o_price = float(o.get("price", 0) or 0)
-            o_trig = float(o.get("trigger_price", 0) or o.get("stop_price", 0) or 0)
-            o_qty = float(o.get("amount", 0) or 0) - float(o.get("filled_amount", 0) or 0)
-
-            # Limit orders in the closing direction (excluding SL triggers)
-            if o_side == target_side and o_trig <= 0:
-                # If an order already rests at this target price, adopt it into trades.json
+            o_type = str(o.get("order_type", "")).lower()
+            o_instrument = str(o.get("instrument_name", ""))
+            if (
+                o_instrument != expected_instrument
+                or o.get("reduce_only") is not True
+                or o_type != "limit"
+                or o_side != target_side
+            ):
+                continue
+            try:
+                o_price = float(o.get("price", 0) or 0)
+                o_trig = float(o.get("trigger_price", 0) or o.get("stop_price", 0) or 0)
+                o_qty = float(o.get("amount", 0) or 0) - float(o.get("filled_amount", 0) or 0)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if not all(math.isfinite(value) for value in (o_price, o_trig, o_qty)) or o_qty <= 0:
+                continue
+            # Adopt only an exact-identity, reduce-only limit order.
+            if o_trig <= 0:
                 if abs(o_price - price) <= (tick * 1.5):
-                    oid = str(o.get("order_id", ""))
+                    oid = str(o.get("order_id", "")).strip()
                     if oid:
-                        log.info(f"  ✓ Adopted existing {label} {symbol} order on exchange @ {o_price:.{dec}f} id:{oid}")
+                        log.info(f"  ✓ Adopted existing {label} {symbol} reduce-only order @ {o_price:.{dec}f} id:{oid}")
                         return oid
                 existing_reduce_qty += o_qty
 
@@ -720,20 +931,48 @@ def _place_tp_with_fallback(deribit, symbol: str, side: str, qty, price: float, 
         )
         return ""
 
-    # ── 3. PLACE ORDER WITH REFINED CAPACITY ──
+    # ── 3. PERSIST ONE ATTEMPT, THEN SUBMIT EXACTLY ONCE ──
+    states[key] = "SUBMITTING"
+    trade.setdefault("order_ids", {})[f"{key}_label"] = client_label
+    if not _persist_trade_snapshot(symbol, trade):
+        states[key] = "UNKNOWN"
+        trade["manual_reconciliation_required"] = True
+        trade["protection_reconciliation_required"] = True
+        trade["protection_reconciliation_reason"] = f"{key} pre-submit intent persistence failed"
+        _persist_trade_snapshot(symbol, trade)
+        return ""
     try:
-        res = deribit.place_limit_order(symbol, side, qty, price, use_reduce_only=True)
-        o   = res.get("order", res)
-        oid = str(o.get("order_id", ""))
-        if oid:
-            log.info(f"  🛠 Re-placed {label} {symbol} @ {price:.{dec}f} × {qty} id:{oid}")
-            return oid
-    except Exception as e:
-        err_str = str(e)
-        if "11030" in err_str:
-            log.warning(f"  {label} {symbol}: Code 11030 (capacity full) — position already covered on exchange")
-        else:
-            log.warning(f"  {label} re-place {symbol}: {e}")
+        res = deribit.place_limit_order(
+            symbol, side, qty, price, use_reduce_only=True, client_label=client_label
+        )
+        verified_order = _verify_reduce_only_limit_ack(
+            deribit, symbol, side, qty, price, res, client_label
+        )
+        oid = str(verified_order.get("order_id", "")).strip()
+        trade.setdefault("order_ids", {})[key] = oid
+        states[key] = "ACKNOWLEDGED"
+        if not _persist_trade_snapshot(symbol, trade):
+            trade["manual_reconciliation_required"] = True
+            trade["protection_reconciliation_required"] = True
+            trade["protection_reconciliation_reason"] = f"{key} acknowledgement persistence failed"
+            _persist_trade_snapshot(symbol, trade)
+            return ""
+        log.info(f"  🛠 Re-placed {label} {symbol} @ {price:.{dec}f} × {qty} id:{oid}")
+        return oid
+    except OrderOutcomeUnknown as exc:
+        states[key] = "UNKNOWN"
+        trade["manual_reconciliation_required"] = True
+        trade["protection_reconciliation_required"] = True
+        trade["protection_reconciliation_reason"] = f"{key} outcome unknown ({type(exc).__name__})"
+        _persist_trade_snapshot(symbol, trade)
+        log.critical("  %s %s outcome UNKNOWN; no retry; manual reconciliation required", label, symbol)
+    except Exception as exc:
+        states[key] = "REJECTED"
+        trade["manual_reconciliation_required"] = True
+        trade["protection_reconciliation_required"] = True
+        trade["protection_reconciliation_reason"] = f"{key} submission rejected/failed ({type(exc).__name__})"
+        _persist_trade_snapshot(symbol, trade)
+        log.warning("  %s re-place %s failed; same parameters will not be retried (%s)", label, symbol, type(exc).__name__)
     return ""
     
 def _cancel_all_open_orders_for_symbol(deribit: DeribitClient, symbol: str) -> bool:
@@ -834,23 +1073,40 @@ def _verify_actually_closed(deribit: DeribitClient, symbol: str, tolerance: floa
         return False
 
 def save_balance(deribit: DeribitClient) -> float:
+    """Persist one validated account snapshot and return USDC risk capital."""
+    from risk_accounting import build_balance_payload, unavailable_balance_payload
     try:
-        bals  = deribit.get_all_balances()
-        total = deribit.get_total_equity_usd()
-        pos   = deribit.get_positions()
-        upnl  = sum(float(p.get("floating_profit_loss_usd") or p.get("floating_profit_loss") or 0) for p in pos)
-        assets = [{"asset":c,"free":str(round(i["available"],6)), "total":str(round(i["equity_usd"],2))} for c,i in bals.items()]
-        save_json(BALANCE_FILE, {
-            "usdt":round(total,2),"equity":round(total+upnl,2),
-            "unrealised":round(upnl,4),"assets":assets,
-            "updated_at":datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
-            "mode":"deribit_testnet","exchange":"Deribit(by Coinbase) Testnet",
-            "open_positions":len(pos),
-        })
-        log.info(f"  Balance: ${total:.2f} | upnl:{upnl:+.2f} | positions:{len(pos)}")
-        return total
-    except Exception as e:
-        log.error(f"  save_balance: {e}"); return 0.0
+        snapshot = deribit.get_risk_capital_snapshot()
+        positions = deribit.get_positions()
+        payload, risk_equity = build_balance_payload(snapshot, positions)
+        save_json(BALANCE_FILE, payload)
+        # The same validated snapshot is consumed by execute_trade; this avoids
+        # a second account-summary read and any cross-snapshot sizing drift.
+        deribit._last_risk_capital_snapshot = dict(snapshot)
+        if snapshot.get("entry_enabled") is not True:
+            log.warning("New entries disabled by account risk policy: %s", snapshot.get("risk_block_reason"))
+            return 0.0
+        log.info(
+            "Risk equity: %.2f USDC | available: %.2f USDC | positions: %d",
+            risk_equity, payload["available_funds"], len(positions),
+        )
+        return risk_equity
+    except Exception as exc:
+        try:
+            deribit._last_risk_capital_snapshot = {
+                "entry_enabled": False,
+                "risk_equity": None,
+                "risk_currency": "USDC",
+                "available_funds": None,
+                "margin_mode": "unknown",
+                "risk_block_reason": "ACCOUNT_SNAPSHOT_UNAVAILABLE",
+            }
+            save_json(BALANCE_FILE, unavailable_balance_payload())
+        except Exception:
+            pass
+        log.error("save_balance failed; new-entry risk capital unavailable (%s)", type(exc).__name__)
+        return 0.0
+
 
 def _fetch_deribit_klines_live(symbol: str, interval: str, limit: int = LIVE_LIMIT) -> pd.DataFrame:
     try:
@@ -1696,8 +1952,1096 @@ def generate_signal(symbol, pipeline, thresholds, btc_momentum=None, whale_flow=
         log.error(f"    Signal {symbol}: {e}")
         return None
 
+def _deribit_instrument_spec_for_decimal_sizing(deribit, symbol: str) -> tuple:
+    """Build a sizing spec only from the verified live instrument response.
+
+    Deribit documents min_trade_amount as both minimum order quantity and the
+    quantity increment. For linear USDC perpetuals, order amounts are base-coin
+    quantities, so one unit of order quantity represents one base coin for
+    price-move/notional calculations; contract_size is validated separately
+    and is not multiplied a second time into a base-quantity order amount.
+    """
+    from decimal import Decimal
+
+    info = deribit.get_instrument_info(symbol)
+    if not isinstance(info, dict) or not info:
+        raise ValueError("verified Deribit instrument metadata unavailable")
+    expected_name = deribit.get_instrument_name(symbol)
+    if str(info.get("instrument_name", "")) != expected_name:
+        raise ValueError("Deribit instrument identity mismatch")
+    if info.get("is_active") is not True or str(info.get("state", "")).lower() != "open":
+        raise ValueError("Deribit instrument is not currently open for new orders")
+    if str(info.get("instrument_type", "")).lower() != "linear":
+        raise ValueError("only verified linear Deribit instruments may use this sizing model")
+    if str(info.get("kind", "")).lower() != "future":
+        raise ValueError("Deribit instrument kind is not future")
+    if str(info.get("settlement_period", "")).lower() != "perpetual":
+        raise ValueError("Deribit instrument is not perpetual")
+    if str(info.get("settlement_currency", "")).upper() != "USDC":
+        raise ValueError("Deribit instrument settlement currency is not USDC")
+    if not str(info.get("base_currency", "")).strip():
+        raise ValueError("Deribit instrument base currency is missing")
+
+    try:
+        min_step = Decimal(str(info["min_trade_amount"]))
+        contract_size = Decimal(str(info["contract_size"]))
+        tick_size = Decimal(str(deribit.get_tick_size(symbol)))
+        taker_fee = Decimal(str(info["taker_commission"]))
+    except (KeyError, TypeError, ValueError, ArithmeticError):
+        raise ValueError("Deribit quantity, contract, tick or fee specification is incomplete") from None
+    if not all(value.is_finite() for value in (min_step, contract_size, tick_size, taker_fee)):
+        raise ValueError("Deribit instrument specification contains non-finite values")
+    if min_step <= 0 or contract_size <= 0 or tick_size <= 0 or taker_fee < 0:
+        raise ValueError("Deribit instrument specification contains invalid values")
+
+    max_qty = None
+    raw_max = info.get("max_trade_amount")
+    if raw_max is not None:
+        max_qty = Decimal(str(raw_max))
+        if not max_qty.is_finite() or max_qty < min_step:
+            raise ValueError("Deribit maximum quantity is invalid")
+
+    spec = InstrumentSpec(
+        exchange="DERIBIT",
+        symbol=str(symbol).upper(),
+        instrument_id=expected_name,
+        settlement_currency="USDC",
+        quantity_unit="BASE",
+        contract_value_base=Decimal("1"),
+        qty_step=min_step,
+        min_qty=min_step,
+        max_qty=max_qty,
+        tick_size=tick_size,
+        min_notional=Decimal("0"),
+        linear=True,
+    )
+    return spec, taker_fee
+
+
+def _calculate_deribit_decimal_size(
+    deribit, symbol: str, risk_snapshot: dict, *, entry_price, stop_price, risk_multiplier,
+):
+    """Use the shared Decimal sizing engine in the actual Deribit entry path."""
+    from decimal import Decimal
+
+    if not isinstance(risk_snapshot, dict) or risk_snapshot.get("entry_enabled") is not True:
+        raise ValueError("validated risk-capital snapshot is unavailable")
+    if str(risk_snapshot.get("risk_currency", "")).upper() != "USDC":
+        raise ValueError("risk-capital currency must be USDC")
+    if str(risk_snapshot.get("margin_mode", "")).lower() != "segregated":
+        raise ValueError("new entries require segregated USDC margin")
+    equity = Decimal(str(risk_snapshot.get("risk_equity")))
+    available = Decimal(str(risk_snapshot.get("available_funds")))
+    multiplier = Decimal(str(risk_multiplier))
+    base_risk_fraction = Decimal(str(RISK_PER_TRADE))
+    effective_risk_fraction = base_risk_fraction * multiplier
+    # Keep effective risk, including any strategy multiplier, within the
+    # hard 5% per-trade maximum in the shared sizing policy.
+    if not effective_risk_fraction.is_finite() or effective_risk_fraction <= 0 or effective_risk_fraction > Decimal("0.05"):
+        raise ValueError("effective per-trade risk exceeds the 5% hard ceiling")
+
+    capital = RiskCapital(
+        equity=equity,
+        currency="USDC",
+        available_funds=available,
+        margin_mode="segregated",
+        source=str(risk_snapshot.get("source", "deribit_account_snapshot")),
+    )
+    spec, taker_fee = _deribit_instrument_spec_for_decimal_sizing(deribit, symbol)
+    limits = RiskLimits(
+        risk_fraction=effective_risk_fraction,
+        max_notional_fraction=Decimal("0.05"),
+        taker_fee_rate=taker_fee,
+    )
+    result = calculate_position_size(
+        capital,
+        spec,
+        entry_price=entry_price,
+        stop_price=stop_price,
+        limits=limits,
+        risk_multiplier=Decimal("1"),
+    )
+    return result, spec, taker_fee, effective_risk_fraction
+
+
+def _deterministic_order_label(sig: dict, symbol: str, slot: str) -> str:
+    """Deribit label derived from prediction identity and lifecycle slot."""
+    identity = str(sig.get("pred_id") or sig.get("open_time") or sig.get("opened_at") or "")
+    if not identity:
+        raise ValueError("prediction identity is required for deterministic order labels")
+    raw = f"DERIBIT|TESTNET|{str(symbol).upper()}|{identity}|{slot}"
+    return "cb_" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
+
+def _logical_entry_intent_id(sig: dict, symbol: str, signal: str) -> str:
+    """Stable identity for one prediction's entry intent, independent of retries."""
+    identity = str(sig.get("pred_id") or sig.get("open_time") or sig.get("opened_at") or "").strip()
+    if not identity:
+        raise ValueError("prediction identity is required for entry intent identity")
+    raw = f"DERIBIT|TESTNET|ENTRY|{str(symbol).upper()}|{str(signal).upper()}|{identity}"
+    return "li_" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+
+
+def _entry_attempt_client_label(logical_intent_id: str, attempt_id: str) -> str:
+    """Create a Deribit label unique to one persisted order attempt (not an idempotency key)."""
+    if not logical_intent_id or not attempt_id:
+        raise ValueError("logical intent and attempt identities are required")
+    raw = f"DERIBIT|TESTNET|ENTRY_ATTEMPT|{logical_intent_id}|{attempt_id}"
+    return "cb_" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
+
+class EntryIntentReplayBlocked(RuntimeError):
+    """A previously attempted logical entry must not be submitted again implicitly."""
+
+
+def _copy_entry_attempt_history(previous_trade: dict) -> list:
+    history = previous_trade.get("entry_attempt_history", []) if isinstance(previous_trade, dict) else []
+    if not isinstance(history, list) or any(not isinstance(item, dict) for item in history):
+        raise EntryIntentReplayBlocked("persisted entry attempt history is malformed; manual review required")
+    copied = [dict(item) for item in history]
+    seen_ids = set()
+    for item in copied:
+        attempt_id = str(item.get("attempt_id", "")).strip()
+        logical_id = str(item.get("logical_intent_id", "")).strip()
+        try:
+            attempt_number = int(item.get("attempt_number"))
+        except (TypeError, ValueError, OverflowError):
+            raise EntryIntentReplayBlocked("persisted attempt number is malformed; manual review required") from None
+        if (
+            not attempt_id or not logical_id or attempt_id in seen_ids
+            or isinstance(item.get("attempt_number"), bool) or attempt_number < 1
+        ):
+            raise EntryIntentReplayBlocked("persisted attempt identity is missing or duplicated; manual review required")
+        seen_ids.add(attempt_id)
+    return copied
+
+
+def _has_unresolved_entry_attempt(trade: dict) -> bool:
+    """Fail closed when any historical attempt lacks a terminal disposition."""
+    if not isinstance(trade, dict):
+        return True
+    history = trade.get("entry_attempt_history", [])
+    if not isinstance(history, list):
+        return True
+    unresolved_states = {"SUBMITTING", "ACKNOWLEDGED", "UNKNOWN", "SUBMISSION_UNKNOWN"}
+    for item in history:
+        if not isinstance(item, dict):
+            return True
+        if str(item.get("submission_state", "")).strip().upper() in unresolved_states:
+            return True
+    return False
+
+
+def _legacy_entry_intent_matches(previous_trade: dict, sig: dict, symbol: str, signal: str, logical_intent_id: str) -> bool:
+    """Recognize a same-prediction record written before attempt identities existed."""
+    if not isinstance(previous_trade, dict):
+        return False
+    if str(previous_trade.get("logical_intent_id", "")) == logical_intent_id:
+        return True
+    previous_pred_id = previous_trade.get("pred_id")
+    current_pred_id = sig.get("pred_id")
+    if previous_pred_id not in (None, "") and current_pred_id not in (None, ""):
+        # A prediction ID is itself unique; a changed direction must not turn
+        # an already-attempted prediction into a fresh entry intent.
+        return str(previous_pred_id) == str(current_pred_id)
+    if previous_pred_id not in (None, ""):
+        previous_signal = str(previous_trade.get("signal") or signal)
+        try:
+            return _logical_entry_intent_id({"pred_id": previous_pred_id}, symbol, previous_signal) == logical_intent_id
+        except ValueError:
+            return True
+    prior_orders = previous_trade.get("order_ids", {})
+    prior_labels = previous_trade.get("order_client_labels", {})
+    prior_label = ""
+    if isinstance(prior_orders, dict):
+        prior_label = str(prior_orders.get("entry_label", ""))
+    if not prior_label and isinstance(prior_labels, dict):
+        prior_label = str(prior_labels.get("entry", ""))
+    try:
+        legacy_label = _deterministic_order_label(sig, symbol, "ENTRY")
+    except ValueError:
+        return False
+    return bool(prior_label and prior_label == legacy_label)
+
+
+def _prepare_entry_attempt(
+    sig: dict,
+    symbol: str,
+    signal: str,
+    requested_qty: float,
+    previous_trade: dict = None,
+) -> dict:
+    """Build next attempt identity; replay is blocked unless a verified zero-fill retry is explicitly authorized."""
+    logical_id = _logical_entry_intent_id(sig, symbol, signal)
+    history = _copy_entry_attempt_history(previous_trade or {})
+    same_intent = [
+        item for item in history
+        if str(item.get("logical_intent_id", "")) == logical_id
+    ]
+    retry_authorization = None
+
+    if same_intent:
+        prior = max(same_intent, key=lambda item: int(item.get("attempt_number", 0) or 0))
+        prior_id = str(prior.get("attempt_id", "")).strip()
+        retryable_states = {
+            "ZERO_FILL_VERIFIED", "EXCHANGE_REJECTED_ZERO_FILL", "PREFLIGHT_BLOCKED"
+        }
+        if (
+            not prior_id
+            or str(prior.get("submission_state", "")) not in retryable_states
+            or prior.get("zero_fill_position_unchanged") is not True
+        ):
+            raise EntryIntentReplayBlocked(
+                "previous logical entry is unresolved, filled, or lacks verified zero-fill disposition"
+            )
+        expected = f"{logical_id}:{prior_id}"
+        supplied = os.getenv("CRYPTOBOT_ENTRY_RETRY_AUTHORIZATION", "").strip()
+        if not supplied or not hmac.compare_digest(supplied, expected):
+            raise EntryIntentReplayBlocked(
+                "same logical entry already has a verified zero-fill attempt; explicit attempt-scoped operator authorization is required"
+            )
+        retry_authorization = {
+            "method": "CRYPTOBOT_ENTRY_RETRY_AUTHORIZATION",
+            "previous_attempt_id": prior_id,
+            "authorized_at": datetime.now(timezone.utc).isoformat(),
+        }
+        attempt_number = max(int(item.get("attempt_number", 0) or 0) for item in same_intent) + 1
+    else:
+        if _legacy_entry_intent_matches(previous_trade or {}, sig, symbol, signal, logical_id):
+            raise EntryIntentReplayBlocked(
+                "matching legacy trade exists without verified attempt disposition; refusing replay"
+            )
+        attempt_number = 1
+
+    attempt_id = uuid.uuid4().hex
+    label = _entry_attempt_client_label(logical_id, attempt_id)
+    now = datetime.now(timezone.utc).isoformat()
+    attempt = {
+        "logical_intent_id": logical_id,
+        "attempt_id": attempt_id,
+        "attempt_number": attempt_number,
+        "client_label": label,
+        "requested_qty": float(requested_qty),
+        "created_at": now,
+        "submission_state": "SUBMITTING",
+        "zero_fill_position_unchanged": False,
+    }
+    if retry_authorization is not None:
+        attempt["retry_authorization"] = retry_authorization
+    history.append(dict(attempt))
+    return {
+        "logical_intent_id": logical_id,
+        "attempt_id": attempt_id,
+        "attempt_number": attempt_number,
+        "client_label": label,
+        "attempt": attempt,
+        "history": history,
+    }
+
+
+def _update_entry_attempt_history(record: dict, attempt_id: str, **updates) -> None:
+    history = record.get("entry_attempt_history")
+    if not isinstance(history, list):
+        raise StatePersistenceError("entry attempt history is absent or malformed")
+    matches = [item for item in history if isinstance(item, dict) and item.get("attempt_id") == attempt_id]
+    if len(matches) != 1:
+        raise StatePersistenceError("entry attempt identity is missing or non-unique in persisted history")
+    matches[0].update(updates)
+    record["entry_attempt"] = dict(matches[0])
+    record["entry_attempt_id"] = attempt_id
+
+
+def _verify_entry_position_unchanged(deribit, symbol: str, before_signed_position: float) -> dict:
+    """Require a fresh, finite signed position identical to the pre-submit snapshot."""
+    try:
+        before = float(before_signed_position)
+        after = float(deribit.get_position_size(symbol))
+    except Exception as exc:
+        raise OrderOutcomeUnknown(
+            f"entry zero-fill position comparison unavailable ({type(exc).__name__})"
+        ) from None
+    if not math.isfinite(before) or not math.isfinite(after):
+        raise OrderOutcomeUnknown("entry zero-fill position comparison is non-finite")
+    tolerance = max(1e-12, abs(before) * 1e-9)
+    if abs(after - before) > tolerance:
+        raise OrderOutcomeUnknown("entry reports no fill but signed position changed")
+    return {
+        "verified": True,
+        "position_before": before,
+        "position_after": after,
+        "absolute_tolerance": tolerance,
+    }
+
+
+def _assert_entry_order_contract(immediate: dict, observed: dict, expected: dict) -> None:
+    """Require acknowledgement and independent readback to match the complete IOC entry contract."""
+    if not all(isinstance(item, dict) for item in (immediate, observed, expected)):
+        raise OrderOutcomeUnknown("entry order contract evidence is malformed")
+    aliases = {"order_type": ("order_type", "type")}
+    fields = ("instrument_name", "direction", "amount", "order_type", "time_in_force", "reduce_only", "label")
+
+    def read_field(row, field):
+        for key in aliases.get(field, (field,)):
+            if key in row:
+                return row.get(key)
+        return None
+
+    for field in fields:
+        acknowledged = read_field(immediate, field)
+        independently_observed = read_field(observed, field)
+        if acknowledged is None or independently_observed is None:
+            raise OrderOutcomeUnknown(f"entry {field} is missing from acknowledgement or exchange readback")
+        target = expected.get(field)
+        if field == "amount":
+            try:
+                ack_value = float(acknowledged)
+                observed_value = float(independently_observed)
+                target_value = float(target)
+            except (TypeError, ValueError, OverflowError):
+                raise OrderOutcomeUnknown("entry amount contract is invalid") from None
+            if not all(math.isfinite(v) for v in (ack_value, observed_value, target_value)):
+                raise OrderOutcomeUnknown("entry amount contract is non-finite")
+            tolerance = max(1e-12, abs(target_value) * 1e-9)
+            if abs(ack_value - target_value) > tolerance or abs(observed_value - target_value) > tolerance:
+                raise OrderOutcomeUnknown("entry amount differs from the requested contract")
+        elif field == "reduce_only":
+            if acknowledged is not False or independently_observed is not False or target is not False:
+                raise OrderOutcomeUnknown("entry reduce_only contract mismatch")
+        else:
+            ack_value = str(acknowledged).strip().lower()
+            observed_value = str(independently_observed).strip().lower()
+            target_value = str(target).strip().lower()
+            if ack_value != target_value or observed_value != target_value:
+                raise OrderOutcomeUnknown(f"entry {field} contract mismatch")
+
+    try:
+        ack_price = float(immediate.get("price"))
+        observed_price = float(observed.get("price"))
+    except (TypeError, ValueError, OverflowError):
+        raise OrderOutcomeUnknown("entry limit price is missing or invalid") from None
+    try:
+        expected_price = float(expected.get("price"))
+    except (TypeError, ValueError, OverflowError):
+        raise OrderOutcomeUnknown("entry expected limit price is missing or invalid") from None
+    if (
+        not all(math.isfinite(v) for v in (ack_price, observed_price, expected_price))
+        or ack_price <= 0 or observed_price <= 0 or expected_price <= 0
+        or not math.isclose(ack_price, observed_price, rel_tol=1e-12, abs_tol=1e-12)
+        or not math.isclose(ack_price, expected_price, rel_tol=1e-12, abs_tol=1e-12)
+    ):
+        raise OrderOutcomeUnknown("entry limit price differs from the persisted acknowledgement/readback contract")
+
+
+def _attach_durable_execution_ledger_link(deribit, record: dict, client_label: str) -> bool:
+    """Copy the canonical durable ledger identity/state into the local mirror.
+
+    The shared ledger remains authoritative. This local reference is only a
+    correlation aid; a missing row never permits a resubmit.
+    """
+    if not getattr(deribit, "require_execution_gateway", False):
+        return True
+    gateway = getattr(deribit, "execution_gateway", None)
+    ledger = getattr(gateway, "ledger", None)
+    getter = getattr(ledger, "get_intent_by_client_order_id", None)
+    if gateway is None or not callable(getter):
+        return False
+    try:
+        intent = getter(
+            exchange=str(getattr(gateway, "exchange", "DERIBIT")),
+            environment=str(getattr(gateway, "environment", "testnet")),
+            account_id=str(getattr(gateway, "account_id", "")),
+            client_order_id=str(client_label),
+        )
+    except Exception:
+        return False
+    if not isinstance(intent, dict) or not intent.get("intent_id"):
+        return False
+    record["execution_ledger_intent_id"] = str(intent["intent_id"])
+    record["execution_ledger_state"] = str(intent.get("state") or "UNKNOWN")
+    record["execution_ledger_exchange_order_id"] = (
+        str(intent.get("exchange_order_id")) if intent.get("exchange_order_id") else None
+    )
+    record["execution_ledger_link_status"] = "LINKED"
+    return _persist_trade_snapshot(str(record.get("symbol") or ""), record)
+
+
+def _build_entry_submission_intent(
+    sig: dict,
+    symbol: str,
+    signal: str,
+    model_entry: float,
+    execution_entry_ref: float,
+    requested_qty: float,
+    client_label: str,
+    *,
+    attempt: dict = None,
+    attempt_history: list = None,
+) -> dict:
+    """Build a durable local intent before the first entry mutation.
+
+    Requested quantity is kept separate from ``qty`` so an in-flight order is
+    never represented as an exchange-confirmed position.
+    """
+    now = datetime.now(timezone.utc).isoformat()
+    record = {
+        **_candidate_identity_fields(),
+        "symbol": str(symbol),
+        "signal": str(signal),
+        "entry": float(execution_entry_ref),
+        "model_entry": float(model_entry),
+        "execution_entry_ref": float(execution_entry_ref),
+        "actual_entry": 0.0,
+        "qty": 0.0,
+        "requested_qty": float(requested_qty),
+        "filled_qty": 0.0,
+        "quantity_source": "entry_order_not_yet_confirmed",
+        "pred_id": sig.get("pred_id"),
+        "opened_at": now,
+        "closed": False,
+        "order_ids": {"entry_label": str(client_label)},
+        "order_submission_states": {"entry": "SUBMITTING"},
+        "order_client_labels": {"entry": str(client_label)},
+        "entry_submission_state": "SUBMITTING",
+        "stop_loss_submission_state": "NOT_SUBMITTED",
+        "manual_reconciliation_required": True,
+        "protection_reconciliation_required": True,
+        "protection_reconciliation_reason": "entry submission in progress",
+        "exchange": "deribit_testnet",
+        "pnl_currency": "USDC",
+        "snapshot": sig.get("snapshot", {}) if isinstance(sig.get("snapshot", {}), dict) else {},
+    }
+    if attempt is not None:
+        record.update({
+            "logical_intent_id": str(attempt["logical_intent_id"]),
+            "entry_attempt_id": str(attempt["attempt_id"]),
+            "entry_attempt_number": int(attempt["attempt_number"]),
+            "entry_attempt": dict(attempt),
+            "entry_attempt_history": [dict(item) for item in (attempt_history or [attempt])],
+        })
+    elif attempt_history is not None:
+        record["entry_attempt_history"] = [dict(item) for item in attempt_history]
+    return record
+
+
+def _entry_terminal_has_confirmed_fill(order: dict) -> bool:
+    """Return whether a terminal entry order has exposure that needs protection."""
+    if not isinstance(order, dict):
+        raise OrderOutcomeUnknown("terminal entry order is not a structured object")
+    state = str(order.get("order_state", "")).strip().lower()
+    if state not in {"filled", "cancelled", "canceled", "rejected", "closed", "expired"}:
+        raise OrderOutcomeUnknown("entry order is not in a verified terminal state")
+    raw_filled = order.get("filled_amount")
+    if raw_filled is None or isinstance(raw_filled, bool):
+        raise OrderOutcomeUnknown("terminal entry order has no confirmed filled_amount")
+    try:
+        filled = float(raw_filled)
+    except (TypeError, ValueError, OverflowError):
+        raise OrderOutcomeUnknown("terminal entry filled_amount is invalid") from None
+    if not math.isfinite(filled) or filled < 0:
+        raise OrderOutcomeUnknown("terminal entry filled_amount is non-finite or negative")
+    if state == "rejected" and filled > 0:
+        raise OrderOutcomeUnknown("rejected entry unexpectedly reports a non-zero fill")
+    return filled > 0
+
+
+def _reconcile_unknown_entry_by_label_read_only(deribit, symbol: str, client_label: str) -> dict:
+    """Collect read-only Deribit evidence after an ambiguous entry submission.
+
+    This routine never retries, cancels, or otherwise mutates an order. A missing
+    label match is not interpreted as proof of rejection because Deribit's
+    closed-order label search has a limited recency window.
+    """
+    evidence = {
+        "client_label": str(client_label),
+        "symbol": str(symbol).upper(),
+        "label_lookup_window": "recent closed orders only (Deribit documents 30 minutes)",
+        "recent_trade_lookup_window": "recent trade endpoint (Deribit documents 24 hours; maximum 1,000 rows per request)",
+        "read_only": True,
+        "order_state_matches": [],
+        "open_order_matches": [],
+        "position_snapshot": {"verified": False},
+        "recent_trade_snapshot": {"verified": False},
+        "read_errors": [],
+    }
+    instrument = None
+    currency = None
+    try:
+        instrument = deribit.get_instrument_name(symbol)
+        info = deribit.get_instrument_info(symbol)
+        if not isinstance(info, dict) or not info:
+            raise ValueError("instrument metadata missing")
+        currency = str(info.get("base_currency", "")).strip().upper()
+        if not currency:
+            raise ValueError("instrument base currency missing")
+        evidence["instrument_name"] = str(instrument)
+        evidence["label_currency"] = currency
+    except Exception as exc:
+        evidence["read_errors"].append({"source": "instrument_identity", "error": type(exc).__name__})
+
+    state_matches = []
+    open_matches = []
+    if currency:
+        try:
+            rows = deribit.get_order_state_by_label(currency, client_label)
+            state_matches = [
+                row for row in rows
+                if str(row.get("label", "")) == client_label
+                and str(row.get("instrument_name", "")) == str(instrument)
+            ]
+            evidence["order_state_matches"] = [
+                {
+                    "order_id": str(row.get("order_id", "")),
+                    "order_state": str(row.get("order_state", "")),
+                    "instrument_name": str(row.get("instrument_name", "")),
+                    "filled_amount": row.get("filled_amount"),
+                    "average_price": row.get("average_price"),
+                    "direction": row.get("direction"),
+                    "label": str(row.get("label", "")),
+                }
+                for row in state_matches
+            ]
+            evidence["order_state_query_succeeded"] = True
+        except Exception as exc:
+            evidence["read_errors"].append({"source": "order_state_by_label", "error": type(exc).__name__})
+        try:
+            rows = deribit.get_open_orders_by_label(currency, client_label)
+            open_matches = [
+                row for row in rows
+                if str(row.get("label", "")) == client_label
+                and str(row.get("instrument_name", "")) == str(instrument)
+            ]
+            evidence["open_order_matches"] = [
+                {
+                    "order_id": str(row.get("order_id", "")),
+                    "order_state": str(row.get("order_state", "")),
+                    "instrument_name": str(row.get("instrument_name", "")),
+                    "amount": row.get("amount"),
+                    "filled_amount": row.get("filled_amount"),
+                    "direction": row.get("direction"),
+                    "label": str(row.get("label", "")),
+                }
+                for row in open_matches
+            ]
+            evidence["open_orders_query_succeeded"] = True
+        except Exception as exc:
+            evidence["read_errors"].append({"source": "open_orders_by_label", "error": type(exc).__name__})
+
+    try:
+        position = float(deribit.get_position_size(symbol))
+        if not math.isfinite(position):
+            raise ValueError("position snapshot is non-finite")
+        evidence["position_snapshot"] = {"verified": True, "signed_quantity": position}
+    except Exception as exc:
+        evidence["read_errors"].append({"source": "position_snapshot", "error": type(exc).__name__})
+
+    trade_matches = []
+    trade_order_ids = set()
+    historical_order_matches = []
+    historical_trade_matches = []
+    historical_order_ids = set()
+    historical_trade_order_ids = set()
+    historical_order_query_succeeded = False
+    historical_history_complete = False
+    historical_trade_query_succeeded_ids = set()
+    historical_trade_query_failed_ids = set()
+    if instrument:
+        try:
+            # Deribit returns at most 1,000 recent trades per request. Trade
+            # rows can carry the original user-defined order label even after
+            # the closed-order-by-label 30-minute window has elapsed.
+            # Recent instrument trades are capped at 1,000 rows per request.
+            # Continue backward by sequence number when a full page is returned.
+            # Bound the scan at 10,000 rows; a cap or missing sequence makes the
+            # result incomplete, never a reason to infer rejection.
+            rows = []
+            recent_trade_page_size = 1000
+            max_recent_trade_pages = 10
+            recent_trade_pages = 0
+            recent_trade_history_complete = False
+            next_end_seq = None
+            for _page in range(max_recent_trade_pages):
+                kwargs = {"count": recent_trade_page_size, "strict": True}
+                if next_end_seq is not None:
+                    kwargs["end_seq"] = next_end_seq
+                page_rows = deribit.get_trade_history_by_instrument_name(
+                    instrument, **kwargs
+                )
+                if not isinstance(page_rows, list) or any(not isinstance(row, dict) for row in page_rows):
+                    raise ValueError("Malformed recent trade-history page")
+                recent_trade_pages += 1
+                rows.extend(page_rows)
+                if len(page_rows) < recent_trade_page_size:
+                    recent_trade_history_complete = True
+                    break
+                oldest_seq = page_rows[-1].get("trade_seq")
+                if isinstance(oldest_seq, bool) or not isinstance(oldest_seq, int) or oldest_seq <= 0:
+                    break
+                next_end_seq = oldest_seq - 1
+
+            known_ids = {
+                str(row.get("order_id", ""))
+                for row in state_matches + open_matches
+                if str(row.get("order_id", "")).strip()
+            }
+            trade_matches = [
+                row for row in rows
+                if isinstance(row, dict)
+                and str(row.get("instrument_name", "")) == str(instrument)
+                and (
+                    str(row.get("order_id", "")) in known_ids
+                    or str(row.get("label", "")) == client_label
+                )
+            ]
+            trade_order_ids = {
+                str(row.get("order_id", "")).strip()
+                for row in trade_matches
+                if str(row.get("order_id", "")).strip()
+            }
+            evidence["recent_trade_snapshot"] = {
+                "verified": True,
+                "rows_returned": len(rows),
+                "pages_returned": recent_trade_pages,
+                "matching_order_ids": sorted(trade_order_ids | known_ids),
+                "matching_trade_count": len(trade_matches),
+                "matching_trade_ids": [
+                    str(row.get("trade_id", ""))
+                    for row in trade_matches if row.get("trade_id")
+                ],
+                "matched_by_exact_label_count": sum(
+                    1 for row in trade_matches
+                    if str(row.get("label", "")) == client_label
+                ),
+                "history_complete": recent_trade_history_complete,
+                "pagination_capped": not recent_trade_history_complete,
+                "note": (
+                    "Recent trades are queried in descending sequence pages up to "
+                    "10,000 rows. Empty or incomplete history is not proof of no fill. "
+                    "Historical order/trade queries and position reconciliation are also required."
+                ),
+            }
+        except Exception as exc:
+            evidence["read_errors"].append({"source": "recent_trade_history", "error": type(exc).__name__})
+
+        # The label-state endpoint is limited to recently closed orders. Query
+        # Deribit's indexed historical order store as a second, read-only source.
+        # Historical=true does not include the recent window, so both result
+        # sets are retained separately and absence from either remains UNKNOWN.
+        try:
+            # The endpoint caps each response at 1,000 rows and supports offset
+            # pagination. Search a bounded window (up to 10,000 historical orders)
+            # so a busy instrument cannot silently hide an older matching label.
+            # If the cap is reached, the snapshot is explicitly incomplete and an
+            # absent label remains UNKNOWN.
+            historical_rows = []
+            historical_page_count = 0
+            historical_history_complete = False
+            historical_page_size = 1000
+            max_historical_pages = 10
+            for page_number in range(max_historical_pages):
+                page_offset = page_number * historical_page_size
+                page_rows = deribit.get_order_history_by_instrument_name(
+                    instrument,
+                    count=historical_page_size,
+                    historical=True,
+                    include_old=True,
+                    include_unfilled=True,
+                    offset=page_offset,
+                    strict=True,
+                )
+                if not isinstance(page_rows, list):
+                    raise ValueError("Malformed historical order page")
+                historical_page_count += 1
+                historical_rows.extend(page_rows)
+                if len(page_rows) < historical_page_size:
+                    historical_history_complete = True
+                    break
+            historical_order_query_succeeded = True
+            historical_order_matches = [
+                row for row in historical_rows
+                if isinstance(row, dict)
+                and str(row.get("instrument_name", "")) == str(instrument)
+                and str(row.get("label", "")) == client_label
+            ]
+            evidence["historical_order_snapshot"] = {
+                "query_succeeded": True,
+                "verified": True,
+                "rows_returned": len(historical_rows),
+                "pages_returned": historical_page_count,
+                "matching_orders": [
+                    {
+                        "order_id": str(row.get("order_id", "")),
+                        "order_state": str(row.get("order_state", "")),
+                        "filled_amount": row.get("filled_amount"),
+                        "average_price": row.get("average_price"),
+                        "direction": row.get("direction"),
+                        "label": str(row.get("label", "")),
+                        "instrument_name": str(row.get("instrument_name", "")),
+                    }
+                    for row in historical_order_matches
+                ],
+                "query_mode": "historical=true; indexed historical records only",
+                "page_size": historical_page_size,
+                "max_pages": max_historical_pages,
+                "history_complete": historical_history_complete,
+                "pagination_capped": not historical_history_complete,
+            }
+        except Exception as exc:
+            evidence["historical_order_snapshot"] = {
+                "query_succeeded": False,
+                "verified": False,
+                "history_complete": False,
+            }
+            evidence["read_errors"].append({"source": "historical_order_history", "error": type(exc).__name__})
+
+        for order_row in historical_order_matches[:10]:
+            order_id = str(order_row.get("order_id", "")).strip()
+            if not order_id:
+                continue
+            try:
+                order_trades = deribit.get_user_trades_by_order(
+                    order_id, historical=True, strict=True
+                )
+                if not isinstance(order_trades, list) or any(not isinstance(row, dict) for row in order_trades):
+                    raise ValueError("Malformed historical trades-by-order response")
+                historical_trade_query_succeeded_ids.add(order_id)
+                historical_trade_matches.extend(
+                    row for row in order_trades
+                    if str(row.get("instrument_name", "")) == str(instrument)
+                    and str(row.get("order_id", "")) == order_id
+                    and str(row.get("label", client_label)) in ("", client_label)
+                )
+            except Exception as exc:
+                historical_trade_query_failed_ids.add(order_id)
+                evidence["read_errors"].append({
+                    "source": "historical_trades_by_order",
+                    "order_id": order_id,
+                    "error": type(exc).__name__,
+                })
+
+        trade_lookup_coverage_complete = (
+            len(historical_order_matches) <= 10
+            and len(historical_trade_query_succeeded_ids) == len(historical_order_matches)
+            and not historical_trade_query_failed_ids
+        )
+        historical_trade_queries_complete = (
+            historical_order_query_succeeded
+            and historical_history_complete
+            and trade_lookup_coverage_complete
+        )
+        evidence["historical_trade_snapshot"] = {
+            "query_succeeded": historical_order_query_succeeded and not historical_trade_query_failed_ids,
+            "verified": historical_trade_queries_complete,
+            "history_complete": historical_history_complete,
+            "order_trade_lookups_complete": trade_lookup_coverage_complete,
+            "historical_order_count": len(historical_order_matches),
+            "historical_order_lookup_limit": 10,
+            "order_ids_queried": sorted(historical_trade_query_succeeded_ids),
+            "order_ids_failed": sorted(historical_trade_query_failed_ids),
+            "matching_trade_count": len(historical_trade_matches),
+            "matching_trade_ids": [
+                str(row.get("trade_id", "")) for row in historical_trade_matches if row.get("trade_id")
+            ],
+            "matching_order_ids": sorted({
+                str(row.get("order_id", "")) for row in historical_trade_matches if row.get("order_id")
+            }),
+            "query_mode": "historical=true by exact historical order ID",
+        }
+        historical_order_ids = {
+            str(row.get("order_id", "")).strip()
+            for row in historical_order_matches
+            if str(row.get("order_id", "")).strip()
+        }
+        historical_trade_order_ids = {
+            str(row.get("order_id", "")).strip()
+            for row in historical_trade_matches
+            if str(row.get("order_id", "")).strip()
+        }
+        evidence["historical_order_matches_count"] = len(historical_order_matches)
+        evidence["historical_trade_matches_count"] = len(historical_trade_matches)
+        evidence["historical_reconciliation_note"] = (
+            "Historical APIs are indexed separately and may not immediately contain recent activity. "
+            "Empty historical results do not prove rejection or no fill."
+        )
+
+    evidence["matched_order_ids"] = sorted({
+        str(row.get("order_id", ""))
+        for row in state_matches + open_matches
+        if str(row.get("order_id", "")).strip()
+    } | trade_order_ids | historical_order_ids | historical_trade_order_ids)
+    return evidence
+
+
+
+def _resume_pending_entry_attempt_read_only(deribit, sig: dict) -> bool:
+    """Resume reconciliation of the same persisted attempt without any mutation.
+
+    A durable SUBMITTING marker may survive a process crash either before or
+    after the network request. The next scan must not infer which happened and
+    must never create a replacement order. It reuses the persisted attempt ID
+    and client label for read-only reconciliation, then leaves the attempt
+    UNKNOWN for operator disposition regardless of whether a match is found.
+
+    Returns True when this signal belongs to an unresolved persisted attempt
+    (including malformed identity/state that must fail closed), meaning the
+    caller must stop before all entry-preparation and exchange-mutation paths.
+    """
+    if not isinstance(sig, dict):
+        return False
+    symbol = str(sig.get("symbol", "")).strip().upper()
+    signal = str(sig.get("signal", "")).strip().upper()
+    if not symbol or signal not in {"BUY", "SELL"}:
+        return False
+    try:
+        logical_id = _logical_entry_intent_id(sig, symbol, signal)
+    except (TypeError, ValueError):
+        return False
+
+    try:
+        trades = load_trades()
+    except Exception as exc:
+        log.critical(
+            "  %s: cannot load persisted lifecycle state before entry; fail-closed (%s)",
+            symbol,
+            type(exc).__name__,
+        )
+        return True
+    if not isinstance(trades, dict):
+        log.critical("  %s: persisted lifecycle root is not an object; fail-closed", symbol)
+        return True
+
+    previous = trades.get(symbol)
+    if not isinstance(previous, dict):
+        return False
+
+    try:
+        history = _copy_entry_attempt_history(previous)
+    except EntryIntentReplayBlocked as exc:
+        same_top_level = str(previous.get("logical_intent_id", "")) == logical_id
+        same_prediction = (
+            previous.get("pred_id") not in (None, "")
+            and sig.get("pred_id") not in (None, "")
+            and str(previous.get("pred_id")) == str(sig.get("pred_id"))
+        )
+        if same_top_level or same_prediction:
+            log.critical(
+                "  %s: matching persisted entry history is malformed; no exchange read or submit (%s)",
+                symbol,
+                exc,
+            )
+            return True
+        return False
+
+    matching = [
+        item for item in history
+        if str(item.get("logical_intent_id", "")) == logical_id
+    ]
+    if not matching:
+        if str(previous.get("logical_intent_id", "")) == logical_id:
+            log.critical(
+                "  %s: persisted logical intent has no corresponding attempt history; fail-closed",
+                symbol,
+            )
+            return True
+        return False
+
+    unresolved_states = {"SUBMITTING", "ACKNOWLEDGED", "UNKNOWN", "SUBMISSION_UNKNOWN"}
+    unresolved = [
+        item for item in matching
+        if str(item.get("submission_state", "")).strip().upper() in unresolved_states
+    ]
+    if not unresolved:
+        return False
+
+    def attempt_number(item):
+        value = item.get("attempt_number")
+        if isinstance(value, bool):
+            raise ValueError("boolean attempt number")
+        return int(value)
+
+    try:
+        latest = max(matching, key=attempt_number)
+        if len(unresolved) != 1 or unresolved[0].get("attempt_id") != latest.get("attempt_id"):
+            raise ValueError("multiple or non-latest unresolved attempts")
+        attempt_id = str(latest.get("attempt_id", "")).strip()
+        expected_label = _entry_attempt_client_label(logical_id, attempt_id)
+        if (
+            not attempt_id
+            or str(latest.get("client_label", "")) != expected_label
+            or str(previous.get("logical_intent_id", "")) != logical_id
+            or str(previous.get("entry_attempt_id", "")) != attempt_id
+            or not isinstance(previous.get("entry_attempt"), dict)
+            or str(previous["entry_attempt"].get("attempt_id", "")) != attempt_id
+            or str(previous["entry_attempt"].get("client_label", "")) != expected_label
+        ):
+            raise ValueError("persisted attempt ID or client-label identity mismatch")
+        stored_order_ids = previous.get("order_ids")
+        stored_labels = previous.get("order_client_labels")
+        if (
+            not isinstance(stored_order_ids, dict)
+            or str(stored_order_ids.get("entry_label", "")) != expected_label
+            or not isinstance(stored_labels, dict)
+            or str(stored_labels.get("entry", "")) != expected_label
+        ):
+            raise ValueError("persisted order-label identity mismatch")
+        contract = previous.get("entry_order_contract")
+        if not isinstance(contract, dict) or str(contract.get("label", "")) != expected_label:
+            raise ValueError("persisted entry order contract does not match attempt label")
+    except Exception as exc:
+        log.critical(
+            "  %s: unresolved entry attempt identity is inconsistent; no exchange read or submit (%s)",
+            symbol,
+            type(exc).__name__,
+        )
+        return True
+
+    # The helper is explicitly read-only. Any exception or malformed result is
+    # recorded as an incomplete reconciliation and remains UNKNOWN.
+    try:
+        evidence = _reconcile_unknown_entry_by_label_read_only(
+            deribit, symbol, expected_label
+        )
+        if not isinstance(evidence, dict) or evidence.get("read_only") is not True:
+            raise ValueError("read-only reconciliation returned malformed evidence")
+    except Exception as exc:
+        evidence = {
+            "read_only": True,
+            "client_label": expected_label,
+            "symbol": symbol,
+            "read_errors": [{"source": "resume_reconciliation", "error": type(exc).__name__}],
+            "matched_order_ids": [],
+            "complete": False,
+        }
+
+    checked_at = datetime.now(timezone.utc).isoformat()
+    matched_ids = evidence.get("matched_order_ids", [])
+    if not isinstance(matched_ids, list):
+        matched_ids = []
+    matched_ids = sorted({str(value).strip() for value in matched_ids if str(value).strip()})
+
+    record = dict(previous)
+    record["entry_attempt_history"] = history
+    record["order_ids"] = dict(stored_order_ids)
+    if len(matched_ids) == 1:
+        record["order_ids"]["entry"] = matched_ids[0]
+        record["order_ids"].pop("entry_label_matches", None)
+    elif matched_ids:
+        record["order_ids"]["entry_label_matches"] = matched_ids
+    record["order_ids"]["entry_label"] = expected_label
+
+    _update_entry_attempt_history(
+        record,
+        attempt_id,
+        submission_state="UNKNOWN",
+        reconciliation_read_only=True,
+        reconciliation_checked_at=checked_at,
+        reconciliation_matched_order_ids=matched_ids,
+        reconciliation_evidence=evidence,
+    )
+    record["entry_submission_state"] = "UNKNOWN"
+    submission_states = record.get("order_submission_states")
+    if not isinstance(submission_states, dict):
+        submission_states = {}
+    else:
+        submission_states = dict(submission_states)
+    submission_states["entry"] = "UNKNOWN"
+    record["order_submission_states"] = submission_states
+    record["manual_reconciliation_required"] = True
+    record["protection_reconciliation_required"] = True
+    record["protection_reconciliation_reason"] = (
+        "persisted entry attempt resumed after restart; read-only evidence recorded; operator disposition required"
+    )
+    record["entry_reconciliation_evidence"] = evidence
+    record["entry_reconciliation_read_only"] = True
+    record["entry_reconciliation_checked_at"] = checked_at
+    record["entry_reconciliation_matched_order_ids"] = matched_ids
+
+    if not _persist_trade_snapshot(symbol, record):
+        log.critical(
+            "  %s: resumed read-only reconciliation could not be persisted; attempt remains blocked",
+            symbol,
+        )
+    else:
+        log.critical(
+            "  %s: resumed persisted attempt %s using existing label; matches=%d; remains UNKNOWN; no submit/cancel",
+            symbol,
+            attempt_id,
+            len(matched_ids),
+        )
+    return True
+
+def _confirm_terminal_entry_order(deribit, order_result: dict, requested_qty: float, expected_contract: dict = None) -> dict:
+    """Resolve one IOC entry to a verified terminal exchange state.
+
+    An open/partial IOC is cancelled once and then fetched once more. A missing
+    order ID, unreadable state, or non-terminal post-cancel state is UNKNOWN;
+    no order is submitted again.
+    """
+    if not isinstance(order_result, dict):
+        raise OrderOutcomeUnknown("entry submission returned no structured response")
+    immediate = order_result.get("order", order_result)
+    if not isinstance(immediate, dict):
+        raise OrderOutcomeUnknown("entry submission returned no order object")
+    order_id = str(immediate.get("order_id", "")).strip()
+    if not order_id:
+        raise OrderOutcomeUnknown("entry acknowledgement has no exchange order ID")
+
+    try:
+        observed = deribit.get_order(order_id)
+    except Exception:
+        raise OrderOutcomeUnknown("entry order state could not be read after submission") from None
+    if not isinstance(observed, dict) or str(observed.get("order_id", "")) != order_id:
+        raise OrderOutcomeUnknown("entry order state identity mismatch")
+    if expected_contract is not None:
+        if not isinstance(expected_contract, dict):
+            raise OrderOutcomeUnknown("entry expected contract is malformed")
+        _assert_entry_order_contract(immediate, observed, expected_contract)
+
+    state = str(observed.get("order_state", "")).strip().lower()
+    terminal_states = {"filled", "cancelled", "canceled", "rejected", "closed", "expired"}
+    if state not in terminal_states:
+        # A live or partially-filled IOC must be cancelled before protection
+        # sizing. Never treat a requested quantity as an executed quantity.
+        try:
+            deribit.cancel_order(order_id)
+        except Exception:
+            # The cancel response may itself be ambiguous; perform only a read.
+            pass
+        try:
+            observed = deribit.get_order(order_id)
+        except Exception:
+            raise OrderOutcomeUnknown("entry cancel outcome could not be reconciled") from None
+        if not isinstance(observed, dict) or str(observed.get("order_id", "")) != order_id:
+            raise OrderOutcomeUnknown("entry post-cancel order state identity mismatch")
+        if expected_contract is not None:
+            _assert_entry_order_contract(immediate, observed, expected_contract)
+        state = str(observed.get("order_state", "")).strip().lower()
+        if state not in terminal_states:
+            raise OrderOutcomeUnknown("entry order remains non-terminal after one cancel/reconcile cycle")
+
+    raw_filled = observed.get("filled_amount")
+    if raw_filled is None or isinstance(raw_filled, bool):
+        raise OrderOutcomeUnknown("terminal entry order has no confirmed filled_amount")
+    try:
+        filled = float(raw_filled)
+        requested = float(requested_qty)
+    except (TypeError, ValueError, OverflowError):
+        raise OrderOutcomeUnknown("terminal entry order quantity is invalid") from None
+    if not math.isfinite(filled) or not math.isfinite(requested) or filled < 0 or requested <= 0:
+        raise OrderOutcomeUnknown("terminal entry order quantity is non-finite or negative")
+    if filled > requested + max(1e-12, requested * 1e-8):
+        raise OrderOutcomeUnknown("terminal entry filled quantity exceeds requested quantity")
+    if state == "rejected" and filled > 0:
+        raise OrderOutcomeUnknown("rejected entry order unexpectedly reports a non-zero fill")
+    return observed
+
+
 def execute_trade(deribit: DeribitClient, sig: dict, risk_mult: float, balance: float, vol_state: str = "NORMAL", base_min_conf: float = None) -> bool:
-    if not _execution_allows_new_entries():
+    # Read-only recovery is intentionally ahead of all new-entry gates. It must
+    # remain available after a restart even in predict/manage-only modes, and it
+    # must stop this signal before any new order can be considered.
+    if _resume_pending_entry_attempt_read_only(deribit, sig):
+        return False
+    if not _deribit_testnet_mutations_enabled() or not _execution_allows_new_entries():
         log.warning(
             f"  [EXECUTION_MODE:{get_execution_mode()}] "
             f"New entry blocked for {sig.get('symbol', 'UNKNOWN')}"
@@ -1705,6 +3049,44 @@ def execute_trade(deribit: DeribitClient, sig: dict, risk_mult: float, balance: 
         return False
     if base_min_conf is None:
         raise ValueError("execute_trade() requires base_min_conf — no implicit default allowed.")
+    # Require the validated account snapshot created by save_balance(). The
+    # configured Deribit instrument map is USDC-settled; USD is never assumed
+    # interchangeable with USDC.
+    risk_snapshot = getattr(deribit, "_last_risk_capital_snapshot", None)
+    try:
+        risk_equity = float(balance)
+    except (TypeError, ValueError, OverflowError):
+        risk_equity = 0.0
+    from deribit_client import SYMBOL_MAP
+    requested_symbol = str(sig.get("symbol", "")).upper()
+    settlement_currency = str(SYMBOL_MAP.get(requested_symbol, {}).get("currency", "")).upper()
+    if (
+        not isinstance(risk_snapshot, dict)
+        or risk_snapshot.get("entry_enabled") is not True
+        or str(risk_snapshot.get("risk_currency", "")).upper() != "USDC"
+        or str(risk_snapshot.get("margin_mode", "")).lower() != "segregated"
+        or settlement_currency != "USDC"
+        or not math.isfinite(risk_equity)
+        or risk_equity <= 0
+    ):
+        log.warning("  [SKIP] New entry blocked: validated segregated USDC risk capital unavailable or currency mismatch.")
+        return False
+    try:
+        snapshot_equity = float(risk_snapshot.get("risk_equity"))
+        available_funds = float(risk_snapshot.get("available_funds"))
+    except (TypeError, ValueError, OverflowError):
+        log.warning("  [SKIP] New entry blocked: risk snapshot amounts are invalid.")
+        return False
+    if (
+        not math.isfinite(snapshot_equity)
+        or not math.isfinite(available_funds)
+        or snapshot_equity <= 0
+        or available_funds <= 0
+        or not math.isclose(risk_equity, snapshot_equity, rel_tol=1e-9, abs_tol=1e-7)
+    ):
+        log.warning("  [SKIP] New entry blocked: balance and available-margin snapshot are invalid or inconsistent.")
+        return False
+    balance = risk_equity
 
     symbol = sig["symbol"]
     signal = sig["signal"]
@@ -1717,10 +3099,30 @@ def execute_trade(deribit: DeribitClient, sig: dict, risk_mult: float, balance: 
     if "atr_stop_mult_override" in sym_overrides:
         effective_stop_mult = ATR_STOP_MULT * sym_overrides["atr_stop_mult_override"].get("multiplier", 1.0)
         log.info(f"  🧪 {symbol}: applying approved stop-mult override — {ATR_STOP_MULT} → {effective_stop_mult:.2f}")
-    
-    trades     = load_trades()
+
+    trades = load_trades()
+    unresolved = [
+        name for name, item in trades.items()
+        if isinstance(item, dict) and (
+            (
+                not item.get("closed", False)
+                and (
+                    item.get("emergency_recovery_required")
+                    or item.get("manual_reconciliation_required")
+                    or item.get("protection_reconciliation_required")
+                )
+            )
+            or _has_unresolved_entry_attempt(item)
+        )
+    ]
+    if unresolved:
+        log.critical(
+            "  [HALT] New entries blocked by unresolved execution reconciliation: %s",
+            ", ".join(sorted(map(str, unresolved))),
+        )
+        return False
     open_count = len([t for t in trades.values() if not t.get("closed", False)])
-    
+
     max_open_trades = int(getattr(config, "MAX_OPEN_TRADES", 8))
     max_same_dir    = int(getattr(config, "MAX_SAME_DIRECTION", 4))
 
@@ -1741,6 +3143,25 @@ def execute_trade(deribit: DeribitClient, sig: dict, risk_mult: float, balance: 
         log.info(f"  {symbol}: already open in trades.json — skip")
         return False
 
+    # Reject a replay of the same prediction even when its previous trade is
+    # closed. Any retry must pass the attempt-scoped authorization gate below.
+    try:
+        logical_entry_id = _logical_entry_intent_id(sig, symbol, signal)
+    except ValueError as identity_error:
+        log.critical("  %s: entry identity unavailable (%s); no submission", symbol, identity_error)
+        return False
+    prior_symbol_trade = trades.get(symbol, {})
+    if _legacy_entry_intent_matches(
+        prior_symbol_trade, sig, symbol, signal, logical_entry_id
+    ):
+        prior_history = _copy_entry_attempt_history(prior_symbol_trade)
+        if not any(item.get("logical_intent_id") == logical_entry_id for item in prior_history):
+            log.critical(
+                "  %s: matching legacy prediction record has no verified attempt disposition; refusing replay",
+                symbol,
+            )
+            return False
+
     min_lot = float(deribit.get_min_trade_amount(symbol))
     if not math.isfinite(min_lot) or min_lot <= 0:
         log.critical(f"  🚨 {symbol}: invalid exchange minimum lot {min_lot!r} — FAIL-CLOSED")
@@ -1748,7 +3169,10 @@ def execute_trade(deribit: DeribitClient, sig: dict, risk_mult: float, balance: 
 
     # ── DUST GUARD: Sub-lot remnants (< min_lot) will NOT block valid setups ──
     try:
-        real_pos = abs(deribit.get_position_size(symbol))
+        pre_entry_signed_position = float(deribit.get_position_size(symbol))
+        if not math.isfinite(pre_entry_signed_position):
+            raise ValueError("pre-entry position is non-finite")
+        real_pos = abs(pre_entry_signed_position)
     except Exception as e:
         log.critical(
             "  %s: real position check failed (%s) — FAIL-CLOSED, skip entry",
@@ -1775,7 +3199,7 @@ def execute_trade(deribit: DeribitClient, sig: dict, risk_mult: float, balance: 
         return False
     if _is_unreliable(symbol, signal_conf=sig.get("confidence", 0.0), current_baseline_conf=base_min_conf):
         return False
-    
+
     funding_mult = _check_funding_rate(deribit, symbol, signal)
     if funding_mult <= 0:
         return False
@@ -1785,7 +3209,7 @@ def execute_trade(deribit: DeribitClient, sig: dict, risk_mult: float, balance: 
     if spread_info.get("spread_pct", 999) > ENTRY_MAX_SPREAD_PCT:
         log.warning(f"  🚫 {symbol}: entry spread {spread_info.get('spread_pct', 0)*100:.2f}% > ceiling — skip entry")
         return False
-    
+
     if risk_mult <= 0:
         log.info(f"  🛑 Risk multiplier is {risk_mult} — skip {symbol}")
         return False
@@ -1846,35 +3270,66 @@ def execute_trade(deribit: DeribitClient, sig: dict, risk_mult: float, balance: 
         risk_boost = 1.5 if sig.get("conf_tier") == "high" else 1.0
         final_risk_mult = risk_mult * risk_boost * vol_scalar
 
-    total_q = deribit.calc_contracts(symbol, balance, entry, stop, final_risk_mult)
-
-    if total_q < min_lot and sig.get("fg_override", False):
-        min_lot_risk = abs(entry - stop) * min_lot
-        max_allowed_normal_risk = balance * RISK_PER_TRADE * 1.0
-        if min_lot_risk <= max_allowed_normal_risk:
-            total_q = min_lot
-        else:
-            return False
-
-    if total_q < min_lot or total_q <= 0 or not math.isfinite(float(total_q)):
-        log.warning(f"  [SKIP] Sizing below/invalid min lot. symbol={symbol} target_qty={total_q} min_lot={min_lot}")
+    try:
+        size_result, instrument_spec, taker_fee_rate, effective_risk_fraction = _calculate_deribit_decimal_size(
+            deribit,
+            symbol,
+            risk_snapshot,
+            entry_price=entry,
+            stop_price=stop,
+            risk_multiplier=final_risk_mult,
+        )
+    except Exception as sizing_error:
+        log.warning(
+            "  [SKIP] Decimal risk sizing rejected %s (%s): %s",
+            symbol,
+            type(sizing_error).__name__,
+            sizing_error,
+        )
         return False
 
-    budget_risk_usd = round(balance * RISK_PER_TRADE * final_risk_mult, 2)
-    pretrade_risk_usd = abs(entry - stop) * float(total_q)
-    if not math.isfinite(pretrade_risk_usd) or pretrade_risk_usd <= 0 or pretrade_risk_usd > budget_risk_usd * 1.001:
+    if not size_result.accepted:
+        log.warning(
+            "  [SKIP] Decimal sizing says no trade: symbol=%s reason=%s",
+            symbol,
+            size_result.reason,
+        )
+        return False
+
+    total_q = float(size_result.quantity)
+    budget_risk_usd = float(Decimal(str(balance)) * effective_risk_fraction)
+    pretrade_risk_usd = float(size_result.stop_risk)
+    pretrade_total_risk_usd = float(size_result.total_risk)
+    if (
+        not all(math.isfinite(value) for value in (total_q, budget_risk_usd, pretrade_risk_usd, pretrade_total_risk_usd))
+        or total_q < min_lot
+        or pretrade_risk_usd <= 0
+        or pretrade_total_risk_usd <= 0
+        or pretrade_total_risk_usd > budget_risk_usd * 1.000001
+    ):
         log.critical(
-            f"  🚨 {symbol}: PRE-TRADE RISK INVARIANT FAILED | "
-            f"risk=${pretrade_risk_usd:.4f} budget=${budget_risk_usd:.4f} qty={total_q} — skip"
+            "  %s: Decimal pre-trade risk invariant failed | stop_risk=%.8f "
+            "fees=%.8f total=%.8f budget=%.8f USDC qty=%.12g",
+            symbol,
+            pretrade_risk_usd,
+            float(size_result.estimated_round_trip_fees),
+            pretrade_total_risk_usd,
+            budget_risk_usd,
+            total_q,
         )
         return False
 
     qty_tp1, qty_tp2 = deribit.split_amount(symbol, total_q)
     exit_mode = "DUAL_TP" if qty_tp2 > 0 else "SINGLE_TP"
     
-    actual_risk_usd = round(abs(entry - stop) * total_q, 2)
+    actual_risk_usd = round(pretrade_risk_usd, 8)
+    estimated_round_trip_fees = float(size_result.estimated_round_trip_fees)
+    total_risk_with_fees = float(size_result.total_risk)
 
-    log.info(f"  {signal} {symbol} Total={total_q} (TP1={qty_tp1}, TP2={qty_tp2} | Mode={exit_mode}) | Real Risk=${actual_risk_usd:.2f}")
+    log.info(
+        f"  {signal} {symbol} Total={total_q} (TP1={qty_tp1}, TP2={qty_tp2} | Mode={exit_mode}) "
+        f"| Stop Risk={actual_risk_usd:.4f} USDC | Estimated Fees={estimated_round_trip_fees:.4f} USDC"
+    )
     log.info(f"  SL={stop:.{dec}f} TP1={tp1:.{dec}f} TP2={tp2:.{dec}f}")
 
     order_ids = {}
@@ -1888,53 +3343,477 @@ def execute_trade(deribit: DeribitClient, sig: dict, risk_mult: float, balance: 
             except Exception as lev_e:
                 log.debug(f"  Leverage setup skipped: {lev_e}")
 
-        er = deribit.place_market_order(symbol, side, total_q)
-        if not er:
-            log.warning(f"  {symbol}: entry order aborted — skip")
+        try:
+            attempt_identity = _prepare_entry_attempt(
+                sig, symbol, signal, total_q, previous_trade=trades.get(symbol)
+            )
+        except EntryIntentReplayBlocked as replay_error:
+            log.critical("  %s: entry replay blocked (%s); no new order attempt", symbol, replay_error)
             return False
-        eo = er.get("order", er)
-        order_ids["entry"] = str(eo.get("order_id", ""))
-        actual_entry = float(deribit.get_fill_price(er, 0.0) or 0.0)
-        if actual_entry <= 0:
-            try:
-                refreshed = deribit.get_order(order_ids["entry"]) if order_ids.get("entry") else {}
-                actual_entry = float(deribit.get_fill_price(refreshed, 0.0) or 0.0)
-            except Exception as fill_e:
-                log.warning(f"  ⚠️ {symbol}: authoritative fill refresh failed: {fill_e}")
-        if actual_entry <= 0:
-            log.critical(f"  🚨 {symbol}: NO AUTHORITATIVE ENTRY FILL — refusing fabricated P&L/risk state")
-            _emergency_close_and_verify(
-                deribit, trades, sig, symbol, signal, entry,
-                abs(float(eo.get("filled_amount", 0) or total_q)), order_ids,
-                "authoritative entry fill unavailable",
+        client_label = attempt_identity["client_label"]
+        attempt_id = attempt_identity["attempt_id"]
+        order_ids["entry_label"] = client_label
+        entry_contract = {
+            "instrument_name": str(deribit.get_instrument_name(symbol)),
+            "direction": str(side).lower(),
+            "amount": float(total_q),
+            "order_type": "limit",
+            "time_in_force": "immediate_or_cancel",
+            "reduce_only": False,
+            "label": client_label,
+        }
+        # Every attempt retains its own immutable pre-submit order contract;
+        # later attempts never overwrite the evidence for an earlier one.
+        attempt_identity["attempt"]["order_contract"] = dict(entry_contract)
+        attempt_identity["history"][-1]["order_contract"] = dict(entry_contract)
+        entry_intent_record = _build_entry_submission_intent(
+            sig, symbol, signal, model_entry, entry, total_q, client_label,
+            attempt=attempt_identity["attempt"],
+            attempt_history=attempt_identity["history"],
+        )
+        entry_intent_record["entry_order_contract"] = dict(entry_contract)
+        trades[symbol] = entry_intent_record
+        if not _persist_trade_snapshot(symbol, entry_intent_record):
+            log.critical(
+                "  %s: entry intent could not be persisted; no entry order submitted",
+                symbol,
             )
             return False
-        
-        o_state = eo.get("order_state", "").lower()
-        filled  = float(eo.get("filled_amount", 0) or 0)
-        
-        if o_state == "cancelled" and filled == 0:
+
+        try:
+            er = deribit.place_market_order(
+                symbol, side, total_q, client_label=client_label
+            )
+            if getattr(deribit, "require_execution_gateway", False):
+                if not _attach_durable_execution_ledger_link(deribit, entry_intent_record, client_label):
+                    raise OrderOutcomeUnknown("durable execution ledger acknowledgement could not be linked to the local attempt")
+            if not isinstance(er, dict):
+                raise OrderOutcomeUnknown("entry submission returned no structured response")
+        except DeribitRPCError as rpc_error:
+            if getattr(deribit, "require_execution_gateway", False) and not _attach_durable_execution_ledger_link(deribit, entry_intent_record, client_label):
+                _update_entry_attempt_history(
+                    entry_intent_record, attempt_id, submission_state="UNKNOWN",
+                    exchange_rejection={"method": rpc_error.method, "code": rpc_error.code},
+                    durable_ledger_link_status="MISSING_AFTER_EXPLICIT_REJECTION",
+                )
+                entry_intent_record["order_submission_states"]["entry"] = "UNKNOWN"
+                entry_intent_record["entry_submission_state"] = "UNKNOWN"
+                entry_intent_record["manual_reconciliation_required"] = True
+                entry_intent_record["protection_reconciliation_required"] = True
+                entry_intent_record["protection_reconciliation_reason"] = "durable rejection could not be linked"
+                _persist_trade_snapshot(symbol, entry_intent_record)
+                _retain_emergency_recovery_record(
+                    trades, sig, symbol, signal, entry, 0.0, order_ids,
+                    "explicit rejection could not be linked to canonical ledger; operator reconciliation required",
+                    exchange_quantity_verified=False,
+                )
+                return False
+            try:
+                position_evidence = _verify_entry_position_unchanged(
+                    deribit, symbol, pre_entry_signed_position
+                )
+            except OrderOutcomeUnknown as position_error:
+                _update_entry_attempt_history(
+                    entry_intent_record, attempt_id,
+                    submission_state="UNKNOWN",
+                    exchange_rejection={"method": rpc_error.method, "code": rpc_error.code},
+                    position_check_error=str(position_error),
+                )
+                entry_intent_record["order_submission_states"]["entry"] = "UNKNOWN"
+                entry_intent_record["entry_submission_state"] = "UNKNOWN"
+                entry_intent_record["manual_reconciliation_required"] = True
+                entry_intent_record["protection_reconciliation_required"] = True
+                entry_intent_record["protection_reconciliation_reason"] = "RPC rejection followed by an unverified position snapshot"
+                _persist_trade_snapshot(symbol, entry_intent_record)
+                _retain_emergency_recovery_record(
+                    trades, sig, symbol, signal, entry, 0.0, order_ids,
+                    "RPC rejection but post-rejection position could not be verified",
+                    exchange_quantity_verified=False,
+                    reconciliation_evidence={"position_check_error": str(position_error)},
+                )
+                return False
+            _update_entry_attempt_history(
+                entry_intent_record, attempt_id,
+                submission_state="EXCHANGE_REJECTED_ZERO_FILL",
+                exchange_rejection={"method": rpc_error.method, "code": rpc_error.code},
+                zero_fill_position_unchanged=True,
+                zero_fill_position_evidence=position_evidence,
+                resolved_at=datetime.now(timezone.utc).isoformat(),
+            )
+            entry_intent_record["order_submission_states"]["entry"] = "REJECTED"
+            entry_intent_record["entry_submission_state"] = "REJECTED"
+            entry_intent_record["entry_rejection"] = {"method": rpc_error.method, "code": rpc_error.code}
+            entry_intent_record["entry_zero_fill_position_check"] = position_evidence
+            entry_intent_record["closed"] = True
+            entry_intent_record["manual_reconciliation_required"] = False
+            entry_intent_record["protection_reconciliation_required"] = False
+            entry_intent_record["protection_reconciliation_reason"] = None
+            if not _persist_trade_snapshot(symbol, entry_intent_record):
+                log.critical("  %s: confirmed RPC rejection disposition could not be persisted", symbol)
+            else:
+                log.warning("  %s: Deribit explicitly rejected entry (%s/%s); no retry", symbol, rpc_error.method, rpc_error.code)
             return False
-            
-        if o_state == "open" and filled == 0:
-            try: deribit.cancel_order(order_ids["entry"])
-            except Exception: pass
+        except PermissionError as preflight_error:
+            try:
+                position_evidence = _verify_entry_position_unchanged(
+                    deribit, symbol, pre_entry_signed_position
+                )
+            except OrderOutcomeUnknown as position_error:
+                _update_entry_attempt_history(
+                    entry_intent_record, attempt_id,
+                    submission_state="UNKNOWN",
+                    preflight_error=type(preflight_error).__name__,
+                    position_check_error=str(position_error),
+                )
+                entry_intent_record["order_submission_states"]["entry"] = "UNKNOWN"
+                entry_intent_record["entry_submission_state"] = "UNKNOWN"
+                entry_intent_record["manual_reconciliation_required"] = True
+                entry_intent_record["protection_reconciliation_required"] = True
+                entry_intent_record["protection_reconciliation_reason"] = "preflight block followed by an unverified position snapshot"
+                _persist_trade_snapshot(symbol, entry_intent_record)
+                _retain_emergency_recovery_record(
+                    trades, sig, symbol, signal, entry, 0.0, order_ids,
+                    "preflight block but post-check position could not be verified",
+                    exchange_quantity_verified=False,
+                    reconciliation_evidence={"position_check_error": str(position_error)},
+                )
+                return False
+            _update_entry_attempt_history(
+                entry_intent_record, attempt_id,
+                submission_state="PREFLIGHT_BLOCKED",
+                preflight_error=type(preflight_error).__name__,
+                zero_fill_position_unchanged=True,
+                zero_fill_position_evidence=position_evidence,
+                resolved_at=datetime.now(timezone.utc).isoformat(),
+            )
+            entry_intent_record["order_submission_states"]["entry"] = "PREFLIGHT_BLOCKED"
+            entry_intent_record["entry_submission_state"] = "PREFLIGHT_BLOCKED"
+            entry_intent_record["entry_zero_fill_position_check"] = position_evidence
+            entry_intent_record["closed"] = True
+            entry_intent_record["manual_reconciliation_required"] = False
+            entry_intent_record["protection_reconciliation_required"] = False
+            entry_intent_record["protection_reconciliation_reason"] = None
+            if not _persist_trade_snapshot(symbol, entry_intent_record):
+                log.critical("  %s: preflight block disposition could not be persisted", symbol)
+            else:
+                log.warning("  %s: entry blocked before submission (%s); no order was sent", symbol, type(preflight_error).__name__)
+            return False
+        except OrderOutcomeUnknown as unknown_error:
+            if getattr(deribit, "require_execution_gateway", False):
+                linked = _attach_durable_execution_ledger_link(deribit, entry_intent_record, client_label)
+                if not linked:
+                    entry_intent_record["execution_ledger_link_status"] = "UNAVAILABLE_AFTER_UNKNOWN"
+            _update_entry_attempt_history(
+                entry_intent_record, attempt_id,
+                submission_state="UNKNOWN",
+                unknown_error=type(unknown_error).__name__,
+            )
+            entry_intent_record["order_submission_states"]["entry"] = "UNKNOWN"
+            entry_intent_record["entry_submission_state"] = "UNKNOWN"
+            entry_intent_record["manual_reconciliation_required"] = True
+            entry_intent_record["protection_reconciliation_required"] = True
+            entry_intent_record["protection_reconciliation_reason"] = "entry submission outcome unknown"
+            _persist_trade_snapshot(symbol, entry_intent_record)
+            reconciliation = _reconcile_unknown_entry_by_label_read_only(
+                deribit, symbol, client_label
+            )
+            order_ids["entry_label"] = client_label
+            matched_ids = reconciliation.get("matched_order_ids", [])
+            if len(matched_ids) == 1:
+                order_ids["entry"] = matched_ids[0]
+            elif matched_ids:
+                order_ids["entry_label_matches"] = matched_ids
+            _update_entry_attempt_history(
+                entry_intent_record, attempt_id,
+                reconciliation_matched_order_ids=list(matched_ids),
+                reconciliation_read_only=True,
+            )
+            _persist_trade_snapshot(symbol, entry_intent_record)
+            log.critical(
+                "  %s: entry outcome UNKNOWN (%s); read-only label/position/trade reconciliation completed; no resubmit",
+                symbol,
+                type(unknown_error).__name__,
+            )
+            _retain_emergency_recovery_record(
+                trades, sig, symbol, signal, entry, 0.0, order_ids,
+                "entry outcome unknown; read-only reconciliation recorded; operator acknowledgement required",
+                exchange_quantity_verified=False,
+                reconciliation_evidence=reconciliation,
+            )
+            return False
+        if not er:
+            try:
+                position_evidence = _verify_entry_position_unchanged(
+                    deribit, symbol, pre_entry_signed_position
+                )
+            except OrderOutcomeUnknown as position_error:
+                _update_entry_attempt_history(
+                    entry_intent_record, attempt_id,
+                    submission_state="UNKNOWN",
+                    preflight_result="empty_response",
+                    position_check_error=str(position_error),
+                )
+                entry_intent_record["order_submission_states"]["entry"] = "UNKNOWN"
+                entry_intent_record["entry_submission_state"] = "UNKNOWN"
+                entry_intent_record["manual_reconciliation_required"] = True
+                entry_intent_record["protection_reconciliation_required"] = True
+                entry_intent_record["protection_reconciliation_reason"] = "empty preflight response followed by an unverified position snapshot"
+                _persist_trade_snapshot(symbol, entry_intent_record)
+                _retain_emergency_recovery_record(
+                    trades, sig, symbol, signal, entry, 0.0, order_ids,
+                    "empty entry preflight response but position change/read failure detected",
+                    exchange_quantity_verified=False,
+                    reconciliation_evidence={"position_check_error": str(position_error)},
+                )
+                return False
+            _update_entry_attempt_history(
+                entry_intent_record, attempt_id,
+                submission_state="PREFLIGHT_BLOCKED",
+                preflight_result="empty_response",
+                zero_fill_position_unchanged=True,
+                zero_fill_position_evidence=position_evidence,
+                resolved_at=datetime.now(timezone.utc).isoformat(),
+            )
+            log.warning(f"  {symbol}: local entry preflight blocked the request; no exchange order was sent")
+            entry_intent_record["order_submission_states"]["entry"] = "PREFLIGHT_BLOCKED"
+            entry_intent_record["entry_submission_state"] = "PREFLIGHT_BLOCKED"
+            entry_intent_record["entry_zero_fill_position_check"] = position_evidence
+            entry_intent_record["closed"] = True
+            entry_intent_record["manual_reconciliation_required"] = False
+            entry_intent_record["protection_reconciliation_required"] = False
+            entry_intent_record["protection_reconciliation_reason"] = None
+            _persist_trade_snapshot(symbol, entry_intent_record)
             return False
 
-        log.info(f"  ✅ Entry @ {actual_entry:.{dec}f}")
+        immediate_order = er.get("order", er) if isinstance(er, dict) else {}
+        immediate_order_id = str(immediate_order.get("order_id", "")).strip() if isinstance(immediate_order, dict) else ""
+        if immediate_order_id:
+            order_ids["entry"] = immediate_order_id
+        entry_contract["price"] = immediate_order.get("price") if isinstance(immediate_order, dict) else None
+        entry_intent_record["entry_order_contract"] = dict(entry_contract)
+        entry_intent_record["order_ids"] = dict(order_ids)
+        _update_entry_attempt_history(
+            entry_intent_record, attempt_id,
+            submission_state="ACKNOWLEDGED",
+            exchange_order_id=immediate_order_id or None,
+            order_contract=dict(entry_contract),
+            acknowledged_at=datetime.now(timezone.utc).isoformat(),
+        )
+        entry_intent_record["order_submission_states"]["entry"] = "ACKNOWLEDGED"
+        entry_intent_record["entry_submission_state"] = "ACKNOWLEDGED"
+        if not _persist_trade_snapshot(symbol, entry_intent_record):
+            _update_entry_attempt_history(
+                entry_intent_record, attempt_id,
+                submission_state="UNKNOWN",
+                unknown_error="acknowledgement_persistence_failed",
+            )
+            entry_intent_record["order_submission_states"]["entry"] = "UNKNOWN"
+            entry_intent_record["entry_submission_state"] = "UNKNOWN"
+            entry_intent_record["manual_reconciliation_required"] = True
+            entry_intent_record["protection_reconciliation_required"] = True
+            _retain_emergency_recovery_record(
+                trades, sig, symbol, signal, entry, 0.0, order_ids,
+                "entry acknowledgement could not be persisted; read-only reconciliation required",
+                exchange_quantity_verified=False,
+            )
+            return False
+
+        try:
+            eo = _confirm_terminal_entry_order(
+                deribit, er, total_q, expected_contract=entry_contract
+            )
+        except OrderOutcomeUnknown as unknown_error:
+            immediate = er.get("order", er) if isinstance(er, dict) else {}
+            if isinstance(immediate, dict) and immediate.get("order_id"):
+                order_ids["entry"] = str(immediate.get("order_id"))
+            entry_intent_record["order_ids"] = dict(order_ids)
+            _update_entry_attempt_history(
+                entry_intent_record, attempt_id,
+                submission_state="UNKNOWN",
+                unknown_error=type(unknown_error).__name__,
+            )
+            entry_intent_record["order_submission_states"]["entry"] = "UNKNOWN"
+            entry_intent_record["entry_submission_state"] = "UNKNOWN"
+            entry_intent_record["manual_reconciliation_required"] = True
+            entry_intent_record["protection_reconciliation_required"] = True
+            entry_intent_record["protection_reconciliation_reason"] = "entry terminal state could not be verified"
+            _persist_trade_snapshot(symbol, entry_intent_record)
+            log.critical(
+                "  %s: entry order remains UNKNOWN after read/cancel/reconcile (%s); no resubmit",
+                symbol,
+                type(unknown_error).__name__,
+            )
+            _retain_emergency_recovery_record(
+                trades, sig, symbol, signal, entry, 0.0, order_ids,
+                "entry state remains unknown; manual read-only reconciliation required",
+                exchange_quantity_verified=False,
+            )
+            return False
+
+        order_ids["entry"] = str(eo.get("order_id", ""))
+        filled = float(eo.get("filled_amount", 0.0))
+        o_state = str(eo.get("order_state", "")).lower()
+        has_confirmed_fill = _entry_terminal_has_confirmed_fill(eo)
+        if not has_confirmed_fill:
+            try:
+                position_evidence = _verify_entry_position_unchanged(
+                    deribit, symbol, pre_entry_signed_position
+                )
+            except OrderOutcomeUnknown as position_error:
+                _update_entry_attempt_history(
+                    entry_intent_record, attempt_id,
+                    submission_state="UNKNOWN",
+                    terminal_state=o_state,
+                    filled_qty=filled,
+                    position_check_error=str(position_error),
+                )
+                entry_intent_record["order_submission_states"]["entry"] = "UNKNOWN"
+                entry_intent_record["entry_submission_state"] = "UNKNOWN"
+                entry_intent_record["manual_reconciliation_required"] = True
+                entry_intent_record["protection_reconciliation_required"] = True
+                entry_intent_record["protection_reconciliation_reason"] = "terminal zero-fill order but unchanged position could not be verified"
+                _persist_trade_snapshot(symbol, entry_intent_record)
+                _retain_emergency_recovery_record(
+                    trades, sig, symbol, signal, entry, 0.0, order_ids,
+                    "terminal zero-fill entry but signed position was changed or unreadable",
+                    exchange_quantity_verified=False,
+                    reconciliation_evidence={"position_check_error": str(position_error)},
+                )
+                return False
+            _update_entry_attempt_history(
+                entry_intent_record, attempt_id,
+                submission_state="ZERO_FILL_VERIFIED",
+                terminal_state=o_state,
+                filled_qty=0.0,
+                zero_fill_position_unchanged=True,
+                zero_fill_position_evidence=position_evidence,
+                resolved_at=datetime.now(timezone.utc).isoformat(),
+            )
+            entry_intent_record["entry_zero_fill_position_check"] = position_evidence
+            log.warning("  %s: terminal entry state=%s filled=%.12g; unchanged position verified", symbol, o_state, filled)
+            entry_intent_record["order_submission_states"]["entry"] = o_state.upper() or "CANCELLED"
+            entry_intent_record["entry_submission_state"] = o_state.upper() or "CANCELLED"
+            entry_intent_record["closed"] = True
+            entry_intent_record["manual_reconciliation_required"] = False
+            entry_intent_record["protection_reconciliation_required"] = False
+            entry_intent_record["protection_reconciliation_reason"] = None
+            _persist_trade_snapshot(symbol, entry_intent_record)
+            return False
+
+        entry_intent_record["order_submission_states"]["entry"] = (
+            "FILLED" if o_state == "filled" else "PARTIALLY_FILLED_TERMINAL"
+        )
+        entry_intent_record["entry_submission_state"] = entry_intent_record["order_submission_states"]["entry"]
+        entry_intent_record["filled_qty"] = filled
+        entry_intent_record["order_ids"] = dict(order_ids)
+        _update_entry_attempt_history(
+            entry_intent_record, attempt_id,
+            submission_state="FILLED" if o_state == "filled" else "PARTIALLY_FILLED_TERMINAL",
+            terminal_state=o_state,
+            filled_qty=filled,
+            exchange_order_id=order_ids.get("entry"),
+            resolved_at=datetime.now(timezone.utc).isoformat(),
+        )
+        if not _persist_trade_snapshot(symbol, entry_intent_record):
+            _retain_emergency_recovery_record(
+                trades, sig, symbol, signal, entry, 0.0, order_ids,
+                "terminal entry fill could not be persisted; exchange position reconciliation required",
+                exchange_quantity_verified=False,
+            )
+            return False
+
+        actual_entry = float(deribit.get_order_fill_price(eo, 0.0) or 0.0)
+        if actual_entry <= 0:
+            actual_entry = float(deribit.get_fill_price(er, 0.0) or 0.0)
+        if actual_entry > 0:
+            entry_intent_record["entry"] = actual_entry
+            entry_intent_record["actual_entry"] = actual_entry
+            entry_intent_record["entry_fill_price"] = actual_entry
+            if not _persist_trade_snapshot(symbol, entry_intent_record):
+                _retain_emergency_recovery_record(
+                    trades, sig, symbol, signal, entry, 0.0, order_ids,
+                    "verified entry fill price could not be persisted; exchange position reconciliation required",
+                    exchange_quantity_verified=False,
+                )
+                return False
+
+        if actual_entry <= 0:
+            log.critical(f"  🚨 {symbol}: NO AUTHORITATIVE ENTRY FILL — preserving unknown exposure without guessed size")
+            _retain_emergency_recovery_record(
+                trades, sig, symbol, signal, entry, 0.0, order_ids,
+                "terminal entry fill has no authoritative average price",
+                exchange_quantity_verified=False,
+            )
+            return False
+
+        log.info(f"  ✅ Terminal entry @ {actual_entry:.{dec}f}; confirmed filled={filled}")
         
         position_confirmed = _wait_for_position(deribit, symbol, side, order_ids.get("entry", ""))
         if not position_confirmed:
             log.critical(
-                "  %s: filled entry lacks a verified position snapshot; "
-                "refusing bracket deployment and attempting reduce-only recovery",
+                "  %s: filled entry lacks a verified side-correct position snapshot; "
+                "retaining recovery state",
                 symbol,
             )
-            _emergency_close_and_verify(
-                deribit, trades, sig, symbol, signal, actual_entry,
-                abs(float(eo.get("filled_amount", 0) or total_q)), order_ids,
+            _retain_emergency_recovery_record(
+                trades, sig, symbol, signal, actual_entry, 0.0, order_ids,
                 "post-entry position could not be verified",
+                exchange_quantity_verified=False,
             )
+            return False
+
+        position_below_minimum = False
+        try:
+            signed_position_after_entry = float(deribit.get_position_size(symbol))
+            if not math.isfinite(signed_position_after_entry):
+                raise ValueError("post-entry position is non-finite")
+            expected_delta_sign = 1 if signal == "BUY" else -1
+            signed_delta = signed_position_after_entry - pre_entry_signed_position
+            if signed_delta * expected_delta_sign <= 0:
+                raise ValueError("post-entry position delta does not match signal direction")
+            if abs(abs(signed_delta) - filled) > max(min_lot, filled * 0.02):
+                raise ValueError("post-entry position delta does not reconcile to confirmed order fill")
+            actual_pos_size = abs(signed_position_after_entry)
+            position_below_minimum = actual_pos_size < min_lot
+        except Exception as position_error:
+            log.critical(
+                "  %s: post-entry fill/position reconciliation failed (%s); preserving recovery state",
+                symbol,
+                type(position_error).__name__,
+            )
+            _retain_emergency_recovery_record(
+                trades, sig, symbol, signal, actual_entry, 0.0, order_ids,
+                "post-entry position quantity did not reconcile to terminal fill",
+                exchange_quantity_verified=False,
+            )
+            return False
+
+        if position_below_minimum:
+            # The order fill and the side-correct exchange position were both
+            # confirmed, but the net exposure is below the instrument's minimum
+            # lot. Do not continue into bracket sizing. Attempt the common
+            # verified recovery path; it re-reads the position and order book and
+            # refuses a guessed or unroundable close quantity.
+            log.critical(
+                "  %s: post-fill position below minimum lot (%.12g < %.12g); "
+                "attempting verified recovery",
+                symbol, actual_pos_size, min_lot,
+            )
+            recovery_verified = _emergency_close_and_verify(
+                deribit, trades, sig, symbol, signal, actual_entry,
+                actual_pos_size, order_ids, "post-fill position below minimum lot",
+            )
+            if recovery_verified:
+                # Do not invent PnL for a dust recovery. Record only the verified
+                # flat/clear outcome so this rejected entry cannot block later
+                # scans as an open trade.
+                entry_intent_record["closed"] = True
+                entry_intent_record["emergency_recovery_required"] = False
+                entry_intent_record["manual_reconciliation_required"] = False
+                entry_intent_record["protection_reconciliation_required"] = False
+                entry_intent_record["protection_reconciliation_reason"] = None
+                entry_intent_record["emergency_recovery_status"] = "VERIFIED_FLAT_AND_ORDERS_CLEARED"
+                _persist_trade_snapshot(symbol, entry_intent_record)
             return False
 
         if signal == "BUY":
@@ -1963,11 +3842,27 @@ def execute_trade(deribit: DeribitClient, sig: dict, risk_mult: float, balance: 
         stop = recomputed_stop
         tp1  = recomputed_tp1
         tp2  = recomputed_tp2
-        actual_risk_usd = round(abs(actual_entry - stop) * total_q, 2)
-        if actual_risk_usd <= 0 or actual_risk_usd > budget_risk_usd * 1.001:
+        # The exchange's verified net position is authoritative after a
+        # terminal entry order. Protect only this confirmed quantity, not the
+        # originally requested amount.
+        total_q = actual_pos_size
+        qty_tp1, qty_tp2 = deribit.split_amount(symbol, total_q)
+        sl_qty = total_q
+        actual_risk_usd = round(abs(actual_entry - stop) * total_q, 8)
+        estimated_round_trip_fees = round(
+            (actual_entry * total_q * float(taker_fee_rate) * 2.0), 8
+        )
+        total_risk_with_fees = actual_risk_usd + estimated_round_trip_fees
+        if (
+            not all(math.isfinite(value) for value in (actual_risk_usd, estimated_round_trip_fees, total_risk_with_fees))
+            or actual_risk_usd <= 0
+            or total_risk_with_fees > budget_risk_usd * 1.000001
+        ):
             log.critical(
-                f"  🚨 {symbol}: POST-FILL RISK INVARIANT FAILED | "
-                f"actual=${actual_risk_usd:.4f} budget=${budget_risk_usd:.4f} — refusing bracket deployment"
+                "  %s: POST-FILL RISK INVARIANT FAILED | stop_risk=%.8f fees=%.8f "
+                "total=%.8f budget=%.8f USDC qty=%.12g",
+                symbol, actual_risk_usd, estimated_round_trip_fees,
+                total_risk_with_fees, budget_risk_usd, total_q,
             )
             _emergency_close_and_verify(
                 deribit, trades, sig, symbol, signal, actual_entry,
@@ -1975,85 +3870,220 @@ def execute_trade(deribit: DeribitClient, sig: dict, risk_mult: float, balance: 
             )
             return False
 
-        tick = deribit.get_tick_size(symbol)
-        sl_limit = deribit.round_price(symbol, stop - (tick * 3) if signal == "BUY" else stop + (tick * 3))
+        # Persist the filled exposure and every deterministic protection label
+        # before the first protective mutation. A runner crash after this point
+        # leaves enough intent for read-only label reconciliation on restart.
+        stop_label = _deterministic_order_label(sig, symbol, "STOP")
+        tp_labels = {
+            "tp1": _deterministic_order_label(sig, symbol, "TP1"),
+            "tp2": _deterministic_order_label(sig, symbol, "TP2"),
+        }
+        tp_plan = [("TP1", qty_tp1, tp1, "tp1")]
+        if qty_tp2 > 0:
+            tp_plan.append(("TP2", qty_tp2, tp2, "tp2"))
+        order_ids["stop_loss_label"] = stop_label
+        order_submission_states = {
+            "entry": "FILLED" if o_state == "filled" else "PARTIALLY_FILLED_TERMINAL",
+            **{
+                key: ("NOT_REQUIRED" if qty <= 0 else "NOT_SUBMITTED")
+                for _, qty, _, key in tp_plan
+            },
+        }
+        order_client_labels = {
+            "entry": client_label,
+            **{key: tp_labels[key] for _, qty, _, key in tp_plan if qty > 0},
+        }
+        lifecycle_record = {
+            **_candidate_identity_fields(),
+            "symbol": symbol, "signal": signal,
+            "entry": actual_entry, "model_entry": model_entry,
+            "execution_entry_ref": entry, "actual_entry": actual_entry,
+            "stop": stop, "tp1": tp1, "tp2": tp2,
+            "qty": total_q, "qty_tp1": qty_tp1, "qty_tp2": qty_tp2,
+            "risk_usd": actual_risk_usd, "initial_risk_usd": actual_risk_usd,
+            "budget_risk_usd": budget_risk_usd, "balance_at_open": balance,
+            "risk_amount": actual_risk_usd, "risk_currency": "USDC",
+            "initial_risk_amount": actual_risk_usd, "budget_risk_amount": budget_risk_usd,
+            "budget_risk_currency": "USDC", "balance_at_open_currency": "USDC",
+            "estimated_round_trip_fees": estimated_round_trip_fees,
+            "estimated_fees_currency": "USDC",
+            "total_risk_with_fees": total_risk_with_fees,
+            "total_risk_currency": "USDC",
+            "quantity_source": "terminal_exchange_fill_and_verified_position",
+            "instrument_id": instrument_spec.instrument_id,
+            "risk_mult": final_risk_mult, "exit_mode": exit_mode,
+            "order_ids": order_ids,
+            "order_submission_states": order_submission_states,
+            "order_client_labels": order_client_labels,
+            "stop_loss_submission_state": "SUBMITTING",
+            "opened_at": datetime.now(timezone.utc).isoformat(),
+            "tp1_hit": False, "tp2_hit": False, "closed": False,
+            "confidence": sig["confidence"], "score": sig["score"],
+            "reasons": sig.get("reasons", []), "tier": get_tier(symbol),
+            "fg_override": sig.get("fg_override", False),
+            "exchange": "deribit_testnet", "pnl_currency": "USDC",
+            "pred_id": sig.get("pred_id"), "snapshot": sig.get("snapshot", {}),
+            "logical_intent_id": entry_intent_record.get("logical_intent_id"),
+            "entry_attempt_id": entry_intent_record.get("entry_attempt_id"),
+            "entry_attempt_number": entry_intent_record.get("entry_attempt_number"),
+            "entry_attempt": dict(entry_intent_record.get("entry_attempt", {})),
+            "entry_attempt_history": [
+                dict(item) for item in entry_intent_record.get("entry_attempt_history", [])
+            ],
+            "entry_order_contract": dict(entry_intent_record.get("entry_order_contract", {})),
+            "stop_mult_used": effective_stop_mult,
+            "manual_reconciliation_required": True,
+            "protection_reconciliation_required": True,
+            "protection_reconciliation_reason": "initial protection sequence in progress",
+        }
+        trades[symbol] = lifecycle_record
+        if not _persist_trade_snapshot(symbol, lifecycle_record):
+            log.critical("  %s: filled exposure could not be persisted before stop placement; attempting verified emergency close", symbol)
+            _emergency_close_and_verify(
+                deribit, trades, sig, symbol, signal, actual_entry,
+                actual_pos_size, order_ids, "initial protection intent persistence failed",
+            )
+            return False
 
-        # ── POST-FILL POSITION SIZING (Dust-Inclusive & Partial Fill Safe) ──
-        sl_qty = total_q
+        # Stop protection is placed first as one reduce-only stop-market and
+        # independently verified at the exchange. It is never blindly retried.
         try:
-            actual_pos_size = abs(deribit.get_position_size(symbol))
-            if actual_pos_size < min_lot:
-                log.critical(
-                    "  %s: verified post-fill position %.8f is below minimum lot %.8f; refusing bracket deployment",
-                    symbol,
-                    actual_pos_size,
-                    min_lot,
+            stop_result = deribit.place_stop_loss(
+                symbol, sl_side, sl_qty, stop, client_label=stop_label
+            )
+            stop_order = stop_result.get("order", stop_result) if isinstance(stop_result, dict) else {}
+            stop_id = str(stop_order.get("order_id", "")).strip() if isinstance(stop_order, dict) else ""
+            if not stop_id:
+                raise OrderOutcomeUnknown("verified stop response omitted exchange order ID")
+            order_ids["stop_loss"] = stop_id
+            if getattr(deribit, "require_execution_gateway", False) is True:
+                _confirm_execution_gateway_stop(
+                    deribit, lifecycle_record,
+                    stop_client_label=stop_label,
+                    stop_order_id=stop_id,
+                    protected_quantity=sl_qty,
+                    evidence={"verification_source": "initial_stop_placement"},
                 )
+            lifecycle_record["stop_loss_submission_state"] = "ACKNOWLEDGED"
+            lifecycle_record["manual_reconciliation_required"] = False
+            lifecycle_record["protection_reconciliation_required"] = False
+            lifecycle_record.pop("protection_reconciliation_reason", None)
+            if not _persist_trade_snapshot(symbol, lifecycle_record):
+                log.critical("  %s: verified stop could not be persisted locally; attempting verified emergency close", symbol)
                 _emergency_close_and_verify(
                     deribit, trades, sig, symbol, signal, actual_entry,
-                    total_q, order_ids, "post-fill position below minimum lot",
+                    actual_pos_size, order_ids, "verified stop acknowledgement persistence failed",
                 )
                 return False
-            sl_qty = actual_pos_size
-            if actual_pos_size < total_q:
-                qty_tp1 = min(qty_tp1, actual_pos_size)
-                qty_tp2 = min(qty_tp2, max(0.0, actual_pos_size - qty_tp1))
-                qty_tp1 = deribit.round_amount(symbol, qty_tp1)
-                qty_tp2 = deribit.round_amount(symbol, qty_tp2)
-        except Exception as pos_e:
+            log.info("  ✓ Verified reduce-only stop-market %s qty=%s id=%s", symbol, sl_qty, stop_id)
+        except OrderOutcomeUnknown as unknown_error:
+            evidence = _reconcile_unknown_entry_by_label_read_only(
+                deribit, symbol, stop_label
+            )
+            order_ids["stop_loss_label"] = stop_label
+            matched_ids = evidence.get("matched_order_ids", [])
+            if len(matched_ids) == 1:
+                order_ids["stop_loss"] = matched_ids[0]
+            elif matched_ids:
+                order_ids["stop_loss_label_matches"] = matched_ids
             log.critical(
-                "  %s: post-fill position read failed (%s); refusing bracket deployment and attempting reduce-only recovery",
-                symbol,
-                type(pos_e).__name__,
+                "  %s: stop submission outcome UNKNOWN (%s); no second stop or flatten mutation permitted",
+                symbol, type(unknown_error).__name__,
+            )
+            lifecycle_record["stop_loss_submission_state"] = "UNKNOWN"
+            lifecycle_record["manual_reconciliation_required"] = True
+            lifecycle_record["protection_reconciliation_required"] = True
+            lifecycle_record["protection_reconciliation_reason"] = "initial stop outcome unknown"
+            _persist_trade_snapshot(symbol, lifecycle_record)
+            _retain_emergency_recovery_record(
+                trades, sig, symbol, signal, actual_entry, actual_pos_size, order_ids,
+                "stop-loss outcome unknown; read-only reconciliation and operator acknowledgement required",
+                exchange_quantity_verified=True,
+                reconciliation_evidence=evidence,
+            )
+            return False
+        except Exception as stop_error:
+            log.critical(
+                "  %s: stop-market placement/verification failed (%s); attempting only verified emergency recovery",
+                symbol, type(stop_error).__name__,
             )
             _emergency_close_and_verify(
                 deribit, trades, sig, symbol, signal, actual_entry,
-                total_q, order_ids, "post-fill position read failed",
+                actual_pos_size, order_ids, "stop-loss placement or verification failed",
             )
             return False
 
-        order_plan = [("SL", sl_qty, sl_limit, stop, "stop_loss"), ("TP1", qty_tp1, tp1, None, "tp1")]
-        if qty_tp2 > 0:
-            order_plan.append(("TP2", qty_tp2, tp2, None, "tp2"))
-
-        for label, qty, price, sl_p, key in order_plan:
-            if qty <= 0: continue
+        tp_reconciliation_required = False
+        for label, qty, price, key in tp_plan:
+            if qty <= 0:
+                continue
+            lifecycle_record["order_submission_states"][key] = "SUBMITTING"
+            lifecycle_record["manual_reconciliation_required"] = True
+            lifecycle_record["protection_reconciliation_required"] = True
+            lifecycle_record["protection_reconciliation_reason"] = f"{label} submission in progress"
+            if not _persist_trade_snapshot(symbol, lifecycle_record):
+                tp_reconciliation_required = True
+                lifecycle_record["order_submission_states"][key] = "NOT_SUBMITTED"
+                lifecycle_record["protection_reconciliation_reason"] = f"{label} pre-submit intent persistence failed; order not sent"
+                log.critical("  %s: %s intent persistence failed; keeping verified stop, no TP request sent", symbol, label)
+                break
             try:
-                res = deribit.place_limit_order(
-                    symbol, sl_side if label == "SL" else tp_side,
-                    qty, price, stop_price=sl_p, use_reduce_only=True
+                result = deribit.place_limit_order(
+                    symbol, tp_side, qty, price, use_reduce_only=True,
+                    client_label=tp_labels[key],
                 )
-                o   = res.get("order", res)
-                oid = str(o.get("order_id", ""))
-                if oid: order_ids[key] = oid
-                log.info(f"  ✅ {label} @ {price:.{dec}f} × {qty} id:{oid or 'MISSING'}")
-            except Exception as e:
-                log.warning(f"  {label} placement error: {e}")
-
-        if not order_ids.get("stop_loss"):
-            log.critical(f"  🚨 {symbol}: Stop-Loss order failed — immediate retry")
-            try:
-                res = deribit.place_limit_order(symbol, sl_side, sl_qty, sl_limit, stop_price=stop, use_reduce_only=True)
-                o   = res.get("order", res)
-                oid = str(o.get("order_id", ""))
-                if oid:
-                    order_ids["stop_loss"] = oid
-                    log.info(f"  ✅ Fallback SL placed successfully id:{oid}")
-            except Exception as fe:
-                log.critical(f"  🚨 {symbol}: Emergency SL retry failed: {fe}")
-
-        if not order_ids.get("stop_loss"):
-            _emergency_close_and_verify(
-                deribit, trades, sig, symbol, signal, actual_entry,
-                sl_qty, order_ids, "stop-loss order placement failed",
-            )
-            return False
+                verified_tp = _verify_reduce_only_limit_ack(
+                    deribit, symbol, tp_side, qty, price, result, tp_labels[key]
+                )
+                order_id = str(verified_tp.get("order_id", "")).strip()
+                order_ids[key] = order_id
+                order_ids[f"{key}_label"] = tp_labels[key]
+                lifecycle_record["order_submission_states"][key] = "ACKNOWLEDGED"
+                all_targets_resolved = all(
+                    status in {"ACKNOWLEDGED", "NOT_REQUIRED", "NOT_SUBMITTED"}
+                    for status in lifecycle_record["order_submission_states"].values()
+                )
+                if all_targets_resolved:
+                    lifecycle_record["manual_reconciliation_required"] = False
+                    lifecycle_record["protection_reconciliation_required"] = False
+                    lifecycle_record.pop("protection_reconciliation_reason", None)
+                if not _persist_trade_snapshot(symbol, lifecycle_record):
+                    lifecycle_record["order_submission_states"][key] = "UNKNOWN"
+                    tp_reconciliation_required = True
+                    log.critical("  %s: %s acknowledged but local persistence failed; no retry", symbol, label)
+                    break
+                log.info("  ✓ %s reduce-only limit @ %s × %s id:%s", label, price, qty, order_id)
+            except OrderOutcomeUnknown as unknown_error:
+                tp_reconciliation_required = True
+                order_ids[f"{key}_label"] = tp_labels[key]
+                lifecycle_record["order_submission_states"][key] = "UNKNOWN"
+                lifecycle_record["protection_reconciliation_reason"] = f"{label} outcome unknown"
+                _persist_trade_snapshot(symbol, lifecycle_record)
+                log.critical(
+                    "  %s: %s order outcome UNKNOWN (%s); stop remains verified; no TP retry",
+                    symbol, label, type(unknown_error).__name__,
+                )
+                break
+            except Exception as tp_error:
+                # Explicit rejection or preflight failure is not retried with
+                # identical parameters. The already-verified stop remains.
+                tp_reconciliation_required = True
+                order_ids[f"{key}_label"] = tp_labels[key]
+                lifecycle_record["order_submission_states"][key] = "REJECTED"
+                lifecycle_record["protection_reconciliation_reason"] = f"{label} submission failed ({type(tp_error).__name__})"
+                _persist_trade_snapshot(symbol, lifecycle_record)
+                log.error(
+                    "  %s: %s placement failed (%s); retaining verified stop and requiring manual TP review",
+                    symbol, label, type(tp_error).__name__,
+                )
+                break
 
     except Exception as e:
         log.error(f"  Trade error {symbol}: {e}")
         return False
 
     record = {
+        **lifecycle_record,
         **_candidate_identity_fields(),
         "symbol": symbol, "signal": signal,
         "entry": actual_entry,
@@ -2062,19 +4092,38 @@ def execute_trade(deribit: DeribitClient, sig: dict, risk_mult: float, balance: 
         "actual_entry": actual_entry,
         "stop": stop, "tp1": tp1, "tp2": tp2,
         "qty": total_q, "qty_tp1": qty_tp1, "qty_tp2": qty_tp2,
+        # Legacy numeric keys retained for dashboard/backward compatibility;
+        # the explicit currency fields below define their denomination.
         "risk_usd": actual_risk_usd, "initial_risk_usd": actual_risk_usd,
         "budget_risk_usd": budget_risk_usd, "balance_at_open": balance,
+        "risk_amount": actual_risk_usd, "risk_currency": "USDC",
+        "initial_risk_amount": actual_risk_usd, "budget_risk_amount": budget_risk_usd,
+        "budget_risk_currency": "USDC", "balance_at_open_currency": "USDC",
+        "estimated_round_trip_fees": estimated_round_trip_fees,
+        "estimated_fees_currency": "USDC",
+        "total_risk_with_fees": total_risk_with_fees,
+        "total_risk_currency": "USDC",
+        "quantity_source": "terminal_exchange_fill_and_verified_position",
+        "instrument_id": instrument_spec.instrument_id,
         "risk_mult": final_risk_mult, "exit_mode": exit_mode,
         "order_ids": order_ids,
-        "opened_at": datetime.now(timezone.utc).isoformat(),
+        "order_submission_states": lifecycle_record.get("order_submission_states", {}),
+        "order_client_labels": lifecycle_record.get("order_client_labels", {}),
+        "stop_loss_submission_state": lifecycle_record.get("stop_loss_submission_state", "ACKNOWLEDGED"),
+        "opened_at": lifecycle_record.get("opened_at") or datetime.now(timezone.utc).isoformat(),
         "tp1_hit": False, "tp2_hit": False, "closed": False,
         "confidence": sig["confidence"], "score": sig["score"],
         "reasons": sig.get("reasons", []), "tier": get_tier(symbol),
         "fg_override": sig.get("fg_override", False),
         "exchange": "deribit_testnet",
+        "risk_currency": "USDC",
+        "pnl_currency": "USDC",
         "pred_id": sig.get("pred_id"),
         "snapshot": sig.get("snapshot", {}),
         "stop_mult_used": effective_stop_mult,
+        "protection_reconciliation_required": bool(tp_reconciliation_required),
+        "manual_reconciliation_required": bool(tp_reconciliation_required),
+        "protection_reconciliation_reason": lifecycle_record.get("protection_reconciliation_reason") if tp_reconciliation_required else None,
     }
     trades[symbol] = record
     save_trades(trades)
@@ -2087,9 +4136,240 @@ def execute_trade(deribit: DeribitClient, sig: dict, risk_mult: float, balance: 
     return True
 
 def _safe_get_order(deribit, oid_str):
-    if not oid_str or oid_str in ("", "None"): return {}
-    try: return deribit.get_order(oid_str)
-    except Exception: return {}
+    if not oid_str or oid_str in ("", "None"):
+        raise ValueError("Tracked exchange order ID is missing")
+    # Unknown order state must propagate to the enclosing management guard;
+    # an unavailable read is not equivalent to a closed/empty order.
+    return deribit.get_order(oid_str)
+
+def _persist_stop_submission_intent(symbol: str, trade: dict, client_label: str) -> bool:
+    """Persist a deterministic stop label before the exchange mutation."""
+    trade.setdefault("order_ids", {})["stop_loss_label"] = str(client_label)
+    trade["stop_loss_submission_state"] = "SUBMITTING"
+    return _persist_trade_snapshot(symbol, trade)
+
+
+
+def _confirm_execution_gateway_stop(
+    deribit, trade: dict, *, stop_client_label: str, stop_order_id: str,
+    protected_quantity: float, evidence: dict = None,
+) -> None:
+    """Confirm a resting stop only through the explicitly bound execution gateway."""
+    if not getattr(deribit, "require_execution_gateway", False):
+        return
+    order_ids = trade.get("order_ids", {}) if isinstance(trade, dict) else {}
+    entry_attempt = trade.get("entry_attempt", {}) if isinstance(trade, dict) else {}
+    entry_label = str(order_ids.get("entry_label") or "").strip() if isinstance(order_ids, dict) else ""
+    if not entry_label and isinstance(entry_attempt, dict):
+        entry_label = str(entry_attempt.get("client_label") or "").strip()
+    if not entry_label:
+        raise ProtectiveOrderVerificationError("Durable entry client label is required to link stop protection")
+    deribit.confirm_execution_protection(
+        symbol=str(trade.get("symbol") or ""),
+        entry_client_order_id=entry_label,
+        stop_client_order_id=str(stop_client_label),
+        protective_order_id=str(stop_order_id),
+        protected_quantity=protected_quantity,
+        evidence=evidence or {"verification_source": "trade_executor_stop_readback"},
+    )
+
+
+def _venue_allows_order_mutations(deribit, currency: str = "USDC") -> bool:
+    """Fail closed if Deribit reports a venue-wide or currency lock."""
+    checker = getattr(deribit, "is_venue_locked", None)
+    if not callable(checker):
+        return True
+    try:
+        locked = checker(currency)
+    except Exception:
+        return False
+    return locked is False
+
+
+def _persist_stop_edit_intent(
+    symbol: str, trade: dict, *, order_id: str, client_label: str,
+    previous_trigger: float, target_trigger: float, reason: str,
+    signed_position_before: float,
+) -> bool:
+    """Persist a one-shot in-place edit intent before calling Deribit."""
+    trade["stop_loss_edit_state"] = "SUBMITTING"
+    trade["pending_stop_edit"] = {
+        "order_id": str(order_id),
+        "client_label": str(client_label),
+        "previous_trigger_price": float(previous_trigger),
+        "target_trigger_price": float(target_trigger),
+        "signed_position_before": float(signed_position_before),
+        "reason": str(reason),
+    }
+    trade["manual_reconciliation_required"] = True
+    trade["protection_reconciliation_required"] = True
+    return _persist_trade_snapshot(symbol, trade)
+
+
+def _stop_order_remaining(order: dict) -> float:
+    if not isinstance(order, dict):
+        raise ProtectiveOrderVerificationError("Stop edit readback is malformed")
+    try:
+        amount = float(order.get("amount"))
+        filled = float(order.get("filled_amount", 0) or 0)
+    except (TypeError, ValueError, OverflowError):
+        raise ProtectiveOrderVerificationError("Stop edit quantity is unavailable") from None
+    if not math.isfinite(amount) or not math.isfinite(filled) or amount <= 0 or filled < 0 or filled >= amount:
+        raise ProtectiveOrderVerificationError("Stop edit has no valid remaining protective quantity")
+    return amount - filled
+
+
+def _restore_old_stop_after_edit_rejection(
+    deribit, trade: dict, symbol: str, signal: str, *, order_id: str,
+    client_label: str, previous_trigger: float, signed_position_before: float,
+) -> bool:
+    """Read-only verification of the prior stop after an explicit edit rejection."""
+    try:
+        state = deribit.get_order(str(order_id))
+        expected_side = "SELL" if signal == "BUY" else "BUY"
+        instrument = deribit.get_instrument_name(symbol)
+        if (
+            not isinstance(state, dict)
+            or str(state.get("order_id") or "") != str(order_id)
+            or str(state.get("instrument_name") or "") != instrument
+            or str(state.get("order_type") or "").lower() != "stop_market"
+            or str(state.get("direction") or "").lower() != expected_side.lower()
+            or str(state.get("trigger") or "").lower() != "mark_price"
+            or state.get("reduce_only") is not True
+            or str(state.get("label") or "") != str(client_label)
+            or str(state.get("order_state") or "").lower() not in {"open", "untriggered"}
+        ):
+            return False
+        actual_trigger = float(state.get("trigger_price"))
+        current_position = float(deribit.get_position_size(symbol))
+        if not math.isfinite(current_position) or current_position == 0:
+            return False
+        if (current_position > 0) != (signal == "BUY"):
+            return False
+        if not math.isclose(current_position, signed_position_before, rel_tol=1e-8, abs_tol=1e-12):
+            return False
+        if not math.isclose(
+            actual_trigger, float(deribit.round_price(symbol, previous_trigger)),
+            rel_tol=1e-8, abs_tol=1e-10,
+        ):
+            return False
+        remaining = _stop_order_remaining(state)
+        _confirm_execution_gateway_stop(
+            deribit, trade, stop_client_label=client_label,
+            stop_order_id=str(order_id), protected_quantity=remaining,
+            evidence={"verification_source": "unchanged_stop_after_explicit_edit_rejection"},
+        )
+        trade["stop_loss_edit_state"] = "REJECTED_OLD_STOP_REVERIFIED"
+        trade.pop("pending_stop_edit", None)
+        trade["stop"] = actual_trigger
+        trade["qty"] = abs(current_position)
+        trade["stop_adjustment_last"] = "EDIT_REJECTED_OLD_STOP_REVERIFIED"
+        trade.pop("manual_reconciliation_required", None)
+        trade.pop("protection_reconciliation_required", None)
+        trade.pop("emergency_recovery_required", None)
+        trade.pop("protection_reconciliation_reason", None)
+        return _persist_trade_snapshot(symbol, trade)
+    except Exception as exc:
+        log.warning("  %s: original stop could not be re-verified after edit rejection (%s)", symbol, type(exc).__name__)
+        return False
+
+
+def _execute_in_place_stop_edit(
+    deribit, trade: dict, symbol: str, signal: str, *, target_trigger: float,
+    reason: str,
+) -> dict:
+    """Edit only the trigger of the existing protective order; never cancel/recreate."""
+    order_ids = trade.get("order_ids", {})
+    order_id = str(order_ids.get("stop_loss") or "").strip()
+    client_label = str(order_ids.get("stop_loss_label") or "").strip()
+    if not order_id or not client_label:
+        raise ProtectiveOrderVerificationError("Existing stop ID and deterministic label are required")
+    expected_close_side = "SELL" if signal == "BUY" else "BUY"
+    signed_before = float(deribit.get_position_size(symbol))
+    if not math.isfinite(signed_before) or signed_before == 0:
+        raise ProtectiveOrderVerificationError("Live signed position is unavailable or zero")
+    if (signed_before > 0) != (signal == "BUY"):
+        raise ProtectiveOrderVerificationError("Live signed position direction mismatch")
+    previous_trigger = float(trade.get("stop") or 0)
+    if not math.isfinite(previous_trigger) or previous_trigger <= 0:
+        raise ProtectiveOrderVerificationError("Persisted prior stop trigger is invalid")
+    if not _persist_stop_edit_intent(
+        symbol, trade, order_id=order_id, client_label=client_label,
+        previous_trigger=previous_trigger, target_trigger=target_trigger, reason=reason,
+        signed_position_before=signed_before,
+    ):
+        raise OrderOutcomeUnknown("Stop edit intent could not be persisted; no edit request sent")
+    # Exactly one edit call is permitted. Any ambiguous response is surfaced as
+    # UNKNOWN and is never retried or converted into cancel-and-replace.
+    result = deribit.edit_stop_loss_trigger(
+        symbol, order_id, expected_close_side, target_trigger,
+        client_label=client_label, expected_current_stop_price=previous_trigger,
+    )
+    order = result.get("order", result) if isinstance(result, dict) else None
+    if not isinstance(order, dict) or str(order.get("order_id") or "") != order_id:
+        raise OrderOutcomeUnknown("In-place stop edit did not preserve the original order identity")
+    after_position = float(deribit.get_position_size(symbol))
+    if not math.isfinite(after_position) or after_position == 0:
+        raise OrderOutcomeUnknown("Live position became unavailable during stop edit")
+    if (after_position > 0) != (signed_before > 0) or not math.isclose(
+        after_position, signed_before, rel_tol=1e-8, abs_tol=1e-12
+    ):
+        raise OrderOutcomeUnknown("Live position changed during stop edit; exit allocation reconciliation required")
+    remaining = _stop_order_remaining(order)
+    _confirm_execution_gateway_stop(
+        deribit, trade, stop_client_label=client_label,
+        stop_order_id=order_id, protected_quantity=remaining,
+        evidence={"verification_source": "in_place_stop_edit_exchange_readback", "reason": reason},
+    )
+    try:
+        updated_trigger = float(order.get("trigger_price"))
+    except (TypeError, ValueError, OverflowError):
+        raise OrderOutcomeUnknown("Edited stop trigger readback is invalid") from None
+    if not math.isfinite(updated_trigger) or not math.isclose(
+        updated_trigger, float(deribit.round_price(symbol, target_trigger)), rel_tol=1e-8, abs_tol=1e-10
+    ):
+        raise OrderOutcomeUnknown("Edited stop trigger readback differs from requested trigger")
+    trade["stop"] = updated_trigger
+    trade["qty"] = abs(after_position)
+    trade["stop_loss_edit_state"] = "ACKNOWLEDGED"
+    trade.pop("pending_stop_edit", None)
+    trade.pop("manual_reconciliation_required", None)
+    trade.pop("emergency_recovery_required", None)
+    trade.pop("protection_reconciliation_required", None)
+    trade.pop("protection_reconciliation_reason", None)
+    trade["stop_adjustment_last"] = str(reason)
+    if not _persist_trade_snapshot(symbol, trade):
+        trade["manual_reconciliation_required"] = True
+        trade["emergency_recovery_required"] = True
+        trade["emergency_recovery_reason"] = "edited stop verified but local lifecycle persistence failed"
+        trade["stop_loss_edit_state"] = "UNKNOWN"
+        raise OrderOutcomeUnknown("Verified in-place stop edit could not be persisted locally")
+    return order
+
+
+def _cancel_order_and_verify(deribit, symbol: str, order_id: str) -> bool:
+    """Cancel once, then require an independent open-order snapshot without that ID."""
+    oid = str(order_id or "").strip()
+    if not oid:
+        return False
+    try:
+        deribit.cancel_order(oid)
+    except Exception as exc:
+        log.warning("  %s: cancel request for %s returned %s; checking exchange state", symbol, oid, type(exc).__name__)
+    try:
+        remaining = deribit.get_open_orders(symbol)
+    except Exception as exc:
+        log.critical("  %s: cannot verify cancellation of %s (%s)", symbol, oid, type(exc).__name__)
+        return False
+    if not isinstance(remaining, list):
+        log.critical("  %s: malformed open-order snapshot while verifying cancellation of %s", symbol, oid)
+        return False
+    still_open = [row for row in remaining if isinstance(row, dict) and str(row.get("order_id", "")) == oid]
+    if still_open:
+        log.critical("  %s: order %s remains open after cancellation", symbol, oid)
+        return False
+    return True
+
 
 def fp(o, fb):
     p = float(o.get("average_price") or o.get("last_price") or o.get("price") or 0)
@@ -2101,8 +4381,14 @@ def _pnl(t, cp, ct):
     return round(diff * qty, 4)
 
 def _close_record(t, cp, pnl, reason):
-    append_history({**t, "close_price": cp, "pnl": pnl,
-        "closed_at": datetime.now(timezone.utc).isoformat(), "close_reason": reason})
+    append_history({
+        **t,
+        "close_price": cp,
+        "pnl": pnl,
+        "pnl_currency": t.get("pnl_currency"),
+        "closed_at": datetime.now(timezone.utc).isoformat(),
+        "close_reason": reason,
+    })
 
 
 def _retain_emergency_recovery_record(
@@ -2114,8 +4400,11 @@ def _retain_emergency_recovery_record(
     fallback_qty: float,
     order_ids: dict,
     reason: str,
+    *,
+    exchange_quantity_verified: bool = True,
+    reconciliation_evidence: dict = None,
 ) -> None:
-    """Persist an explicitly unresolved position instead of losing trade tracking."""
+    """Persist unresolved exposure without presenting requested size as a fill."""
     try:
         tracked_entry = float(entry_price)
     except (TypeError, ValueError, OverflowError):
@@ -2153,6 +4442,8 @@ def _retain_emergency_recovery_record(
         "qty_tp2": 0.0,
         "risk_usd": 0.0,
         "initial_risk_usd": 0.0,
+        "risk_currency": "USDC",
+        "pnl_currency": "USDC",
         "budget_risk_usd": 0.0,
         "balance_at_open": 0.0,
         "risk_mult": 0.0,
@@ -2172,14 +4463,32 @@ def _retain_emergency_recovery_record(
         "stop_mult_used": ATR_STOP_MULT,
         "emergency_recovery_required": True,
         "emergency_recovery_reason": reason,
+        "exchange_quantity_verified": bool(exchange_quantity_verified),
+        "quantity_source": "verified_exchange_position" if exchange_quantity_verified else "unknown_unreconciled",
+        "reconciliation_evidence": reconciliation_evidence if isinstance(reconciliation_evidence, dict) else {},
+        "manual_reconciliation_required": True,
     })
+    if not exchange_quantity_verified:
+        # Do not make requested quantity look like actual exposure. The
+        # deterministic prediction/order IDs and exchange order IDs remain for
+        # read-only reconciliation; qty stays zero until verified.
+        record["qty"] = 0.0
+        record["qty_tp1"] = 0.0
+        record["qty_tp2"] = 0.0
     trades[symbol] = record
-    save_trades(trades)
+    expected_record = None
     try:
-        persisted = load_trades().get(symbol)
-    except Exception:
+        write_json_mirrors(_trade_state_mirror_paths(), trades)
+        persisted_state = read_json_mirrors(_trade_state_mirror_paths(), default=None)
+        persisted = persisted_state.get(symbol) if isinstance(persisted_state, dict) else None
+        expected_record = json.loads(canonical_json_bytes(record).decode("utf-8"))
+    except Exception as persistence_error:
         persisted = None
-    if not isinstance(persisted, dict) or not persisted.get("emergency_recovery_required"):
+        log.critical(
+            "  %s: emergency recovery snapshot persistence failed (%s)",
+            symbol, type(persistence_error).__name__,
+        )
+    if not isinstance(persisted, dict) or persisted != expected_record:
         log.critical(
             "  %s: emergency recovery tracking persistence could not be verified",
             symbol,
@@ -2206,38 +4515,86 @@ def _emergency_close_and_verify(
     order_ids: dict,
     reason: str,
 ) -> bool:
-    """Attempt reduce-only recovery, verify flatness and order cleanup, retain state on uncertainty."""
-    _cancel_all_open_orders_for_symbol(deribit, symbol)
+    """Flatten only a freshly verified exchange position; never guess quantity.
 
-    close_side = "SELL" if signal == "BUY" else "BUY"
-    close_qty = 0.0
+    If the position or open-order snapshots are unavailable, preserve an
+    unresolved recovery record and perform no mutation. A caller-supplied
+    fallback quantity is metadata only and is never submitted to the exchange.
+    """
     try:
         signed_position = float(deribit.get_position_size(symbol))
         if not math.isfinite(signed_position):
             raise ValueError("position quantity is non-finite")
-        if abs(signed_position) > 1e-8:
-            close_side = "SELL" if signed_position > 0 else "BUY"
-            close_qty = float(deribit.round_amount(symbol, abs(signed_position)))
     except Exception as exc:
         log.critical(
-            "  %s: emergency position read unavailable (%s); using the entry quantity as a reduce-only recovery attempt",
+            "  %s: emergency position read unavailable (%s); refusing guessed-size flatten",
             symbol,
             type(exc).__name__,
         )
-        try:
-            close_qty = float(deribit.round_amount(symbol, abs(float(fallback_qty or 0))))
-        except Exception:
-            try:
-                close_qty = abs(float(fallback_qty or 0))
-            except (TypeError, ValueError, OverflowError):
-                close_qty = 0.0
+        _retain_emergency_recovery_record(
+            trades, sig, symbol, signal, entry_price, 0.0, order_ids,
+            f"{reason}; position snapshot unavailable",
+            exchange_quantity_verified=False,
+        )
+        return False
 
-    if math.isfinite(close_qty) and close_qty > 0:
+    # Cancel first and verify the order book before deriving the final close
+    # quantity. This avoids racing a resting TP/SL or unfilled entry order.
+    if not _cancel_all_open_orders_for_symbol(deribit, symbol):
+        log.critical("  %s: open-order cleanup is unverified; refusing emergency mutation", symbol)
+        _retain_emergency_recovery_record(
+            trades, sig, symbol, signal, entry_price, abs(signed_position), order_ids,
+            f"{reason}; open-order cleanup unverified",
+            exchange_quantity_verified=True,
+        )
+        return False
+
+    # Re-read after cancellations; only this quantity may be used for flatten.
+    try:
+        signed_position = float(deribit.get_position_size(symbol))
+        if not math.isfinite(signed_position):
+            raise ValueError("position quantity is non-finite")
+    except Exception as exc:
+        log.critical(
+            "  %s: post-cancel position read unavailable (%s); no market order sent",
+            symbol,
+            type(exc).__name__,
+        )
+        _retain_emergency_recovery_record(
+            trades, sig, symbol, signal, entry_price, 0.0, order_ids,
+            f"{reason}; post-cancel position snapshot unavailable",
+            exchange_quantity_verified=False,
+        )
+        return False
+
+    if abs(signed_position) > 1e-8:
+        close_side = "SELL" if signed_position > 0 else "BUY"
         try:
-            deribit.place_market_order(symbol, close_side, close_qty, reduce_only=True)
+            close_qty = float(deribit.round_amount(symbol, abs(signed_position)))
+        except Exception as exc:
+            log.critical("  %s: position quantity rounding failed (%s); no flatten sent", symbol, type(exc).__name__)
+            _retain_emergency_recovery_record(
+                trades, sig, symbol, signal, entry_price, abs(signed_position), order_ids,
+                f"{reason}; verified position could not be rounded",
+                exchange_quantity_verified=True,
+            )
+            return False
+        if not math.isfinite(close_qty) or close_qty <= 0 or close_qty > abs(signed_position) + 1e-10:
+            log.critical("  %s: rounded emergency quantity is invalid; no flatten sent", symbol)
+            _retain_emergency_recovery_record(
+                trades, sig, symbol, signal, entry_price, abs(signed_position), order_ids,
+                f"{reason}; invalid rounded close quantity",
+                exchange_quantity_verified=True,
+            )
+            return False
+        try:
+            deribit.place_reduce_only_market_order(
+                symbol, close_side, close_qty,
+                client_label=_deterministic_order_label(sig, symbol, "EMERGENCY_FLATTEN"),
+            )
         except Exception as exc:
             log.critical(
-                "  %s: emergency reduce-only order failed (%s); verifying exchange state anyway",
+                "  %s: one-shot reduce-only market flatten failed/unknown (%s); read-only verification only",
                 symbol,
                 type(exc).__name__,
             )
@@ -2256,12 +4613,40 @@ def _emergency_close_and_verify(
         )
         return True
 
+    try:
+        remaining = abs(float(deribit.get_position_size(symbol)))
+        quantity_verified = math.isfinite(remaining)
+    except Exception:
+        remaining = 0.0
+        quantity_verified = False
     _retain_emergency_recovery_record(
-        trades, sig, symbol, signal, entry_price, fallback_qty, order_ids, reason
+        trades, sig, symbol, signal, entry_price,
+        remaining if quantity_verified else 0.0,
+        order_ids,
+        reason,
+        exchange_quantity_verified=quantity_verified,
     )
     return False
 
+
 def _replace_missing_orders(deribit: DeribitClient, symbol: str, trade: dict) -> bool:
+    submission_states = trade.get("order_submission_states", {})
+    if not isinstance(submission_states, dict):
+        submission_states = {}
+    unresolved_stop = trade.get("stop_loss_submission_state") in {"SUBMITTING", "UNKNOWN"}
+    unresolved_targets = any(
+        submission_states.get(key) in {"SUBMITTING", "UNKNOWN", "REJECTED"}
+        for key in ("tp1", "tp2")
+    )
+    has_reconciliation_flags = bool(
+        trade.get("manual_reconciliation_required")
+        or trade.get("emergency_recovery_required")
+        or trade.get("protection_reconciliation_required")
+    )
+    read_only_reconciliation = has_reconciliation_flags and (unresolved_stop or unresolved_targets)
+    if has_reconciliation_flags and not read_only_reconciliation:
+        log.critical("  %s: bracket repair blocked until manual reconciliation is acknowledged", symbol)
+        return False
     # ── GUARD: Do not attempt to replace brackets if exchange position is flat ──
     try:
         actual_pos = abs(deribit.get_position_size(symbol))
@@ -2287,7 +4672,7 @@ def _replace_missing_orders(deribit: DeribitClient, symbol: str, trade: dict) ->
     sl_oid  = str(oids.get("stop_loss", ""))
     has_sl  = bool(sl_oid and sl_oid not in ("", "None"))
 
-    if not has_sl and not trade.get("closed") and qty > 0:
+    if not has_sl and not trade.get("closed") and qty > 0 and not (read_only_reconciliation and not unresolved_stop):
         if stop <= 0:
             try:
                 live_p = deribit.get_live_price(symbol)
@@ -2301,48 +4686,101 @@ def _replace_missing_orders(deribit: DeribitClient, symbol: str, trade: dict) ->
                 log.error(f"  Failed to heal stop for {symbol}: {heale}")
 
         if stop > 0:
+            stop_label = str(oids.get("stop_loss_label") or _deterministic_order_label(trade, symbol, "STOP_REPAIR"))
+            trade.setdefault("order_ids", {})["stop_loss_label"] = stop_label
             try:
-                tick     = deribit.get_tick_size(symbol)
-                sl_limit = deribit.round_price(
-                    symbol, stop - (tick * 3) if sl_side == "SELL" else stop + (tick * 3)
-                )
-                res = deribit.place_limit_order(
-                    symbol, sl_side, qty, sl_limit,
-                    stop_price=stop, use_reduce_only=True
-                )
-                o   = res.get("order", res)
-                oid = str(o.get("order_id", ""))
-                if oid:
-                    trade["order_ids"]["stop_loss"] = oid
-                    log.info(f"  🛠 Re-placed missing SL {symbol} @ {sl_limit:.{dec}f} trigger={stop:.{dec}f} id:{oid}")
-                    changed = True
-            except Exception as e:
-                err = str(e).lower()
-                log.warning(f"  SL re-place {symbol}: {e}")
-                if any(x in err for x in ("trigger_price_too_low", "trigger_price_too_high", "10035", "10036")):
-                    try:
-                        _cancel_all_open_orders_for_symbol(deribit, symbol)
-                        close_side, close_qty = _get_safe_close_info(deribit, symbol, trade)
-                        if close_qty > 0:
-                            deribit.place_market_order(symbol, close_side, close_qty, reduce_only=True)
-                        live = deribit.get_live_price(symbol)
-                        pnl = _pnl(trade, live if live > 0 else stop, "sl")
-                        flat_verified = _verify_actually_closed(deribit, symbol)
-                        orders_cleared = _cancel_all_open_orders_for_symbol(deribit, symbol)
-                        if flat_verified and orders_cleared:
-                            _close_record(trade, live if live > 0 else stop, pnl, "SL missed — market close")
-                            if pnl < 0:
-                                _add_cooldown(symbol, f"SL missed close pnl={pnl:+.4f}")
-                                _record_outcome(symbol, won=False)
-                            trade["closed"] = True
+                previous_state = trade.get("stop_loss_submission_state")
+                if previous_state in {"SUBMITTING", "UNKNOWN"}:
+                    matches = _order_label_matches(deribit, symbol, stop_label)
+                    if len(matches) == 1:
+                        oid = str(matches[0].get("order_id", "")).strip()
+                        state = str(matches[0].get("order_state", "")).lower()
+                        expected_stop_amount = float(matches[0].get("amount", 0) or 0)
+                        expected_trigger = float(matches[0].get("trigger_price", 0) or 0)
+                        verified_match = (
+                            oid
+                            and state in {"open", "untriggered"}
+                            and str(matches[0].get("order_type", "")).lower() == "stop_market"
+                            and str(matches[0].get("trigger", "")).lower() == "mark_price"
+                            and matches[0].get("reduce_only") is True
+                            and str(matches[0].get("direction", "")).lower() == sl_side.lower()
+                            and math.isclose(expected_stop_amount, actual_pos, rel_tol=1e-8, abs_tol=max(1e-12, actual_pos * 1e-8))
+                            and math.isclose(expected_trigger, stop, rel_tol=1e-8, abs_tol=1e-10)
+                        )
+                        if verified_match:
+                            trade["order_ids"]["stop_loss"] = oid
+                            trade["stop_loss_submission_state"] = "RECONCILED"
+                            states_map = trade.get("order_submission_states", {})
+                            if not any(value in {"SUBMITTING", "UNKNOWN", "REJECTED"} for value in states_map.values()):
+                                trade.pop("manual_reconciliation_required", None)
+                                trade.pop("emergency_recovery_required", None)
+                                trade.pop("protection_reconciliation_required", None)
                             changed = True
                         else:
-                            log.critical(
-                                "  %s: missed-SL recovery is not fully verified; retaining trade tracking",
-                                symbol,
-                            )
-                    except Exception as me:
-                        log.error(f"  Emergency SL close {symbol}: {me}")
+                            raise OrderOutcomeUnknown("label matched a stop that is not resting")
+                    else:
+                        raise OrderOutcomeUnknown("previous stop submission not uniquely reconciled by label")
+                elif previous_state == "REJECTED":
+                    raise ProtectiveOrderVerificationError("previous stop submission was rejected; do not resend same parameters")
+                else:
+                    trade["stop_loss_submission_state"] = "SUBMITTING"
+                    if not _persist_trade_snapshot(symbol, trade):
+                        raise OrderOutcomeUnknown("stop pre-submit intent could not be persisted")
+                    result = deribit.place_stop_loss(
+                        symbol, sl_side, qty, stop, client_label=stop_label
+                    )
+                    order = result.get("order", result) if isinstance(result, dict) else {}
+                    oid = str(order.get("order_id", "")).strip() if isinstance(order, dict) else ""
+                    if not oid:
+                        raise OrderOutcomeUnknown("stop acknowledgement omitted exchange order ID")
+                    trade["order_ids"]["stop_loss"] = oid
+                    if getattr(deribit, "require_execution_gateway", False) is True:
+                        _confirm_execution_gateway_stop(
+                            deribit, trade,
+                            stop_client_label=stop_label,
+                            stop_order_id=oid,
+                            protected_quantity=qty,
+                            evidence={"verification_source": "missing_stop_repair"},
+                        )
+                    trade["stop_loss_submission_state"] = "ACKNOWLEDGED"
+                    changed = True
+            except OrderOutcomeUnknown as exc:
+                trade["stop_loss_submission_state"] = "UNKNOWN"
+                trade["manual_reconciliation_required"] = True
+                trade["emergency_recovery_required"] = True
+                trade["emergency_recovery_reason"] = f"stop repair outcome unknown ({type(exc).__name__})"
+                trade["reconciliation_evidence"] = {"client_label": stop_label, "read_only_required": True}
+                _persist_trade_snapshot(symbol, trade)
+                log.critical("  %s: stop repair UNKNOWN; no second stop or flatten request", symbol)
+                return True
+            except Exception as exc:
+                # A confirmed rejection or a verified-but-invalid stop is a
+                # protection failure. Attempt emergency handling only from a
+                # fresh exchange position snapshot. Unknown outcomes took the
+                # separate no-mutation/manual-reconciliation path above.
+                recovery_trades = load_trades()
+                recovery_trades[symbol] = trade
+                emergency_result = _emergency_close_and_verify(
+                    deribit,
+                    recovery_trades,
+                    trade,
+                    symbol,
+                    signal,
+                    entry,
+                    actual_pos,
+                    dict(oids),
+                    f"stop repair failed ({type(exc).__name__})",
+                )
+                trade["manual_reconciliation_required"] = True
+                trade["emergency_recovery_required"] = True
+                trade["emergency_recovery_reason"] = f"stop repair failed ({type(exc).__name__})"
+                trade["emergency_flat_verified"] = bool(emergency_result)
+                _persist_trade_snapshot(symbol, trade)
+                log.critical("  %s: stop repair failed; same stop will not be retried (%s)", symbol, type(exc).__name__)
+                return True
+
+    if not has_sl and read_only_reconciliation and not unresolved_stop:
+        log.critical("  %s: unresolved TP intent permits label reads only; stop submission remains blocked", symbol)
 
     tp1_oid  = str(oids.get("tp1", ""))
     tp2_oid  = str(oids.get("tp2", ""))
@@ -2365,18 +4803,26 @@ def _replace_missing_orders(deribit: DeribitClient, symbol: str, trade: dict) ->
             log.error(f"  Failed to heal TP targets for {symbol}: {heale}")
 
     need_tp1 = (not tp1_oid or tp1_oid in ("", "None")) and tp1 > 0 and qty_t1 > 0
-    if need_tp1 and not trade.get("tp1_hit") and not trade.get("closed"):
-        oid = _place_tp_with_fallback(deribit, symbol, tp_side, qty_t1, tp1, "TP1", trade, "tp1", dec)
-        if oid:
-            trade["order_ids"]["tp1"] = oid
-            changed = True
+    reconcile_tp1 = submission_states.get("tp1") in {"SUBMITTING", "UNKNOWN", "REJECTED"}
+    if (need_tp1 or reconcile_tp1) and not trade.get("tp1_hit") and not trade.get("closed"):
+        if read_only_reconciliation and not reconcile_tp1:
+            log.critical("  %s: unresolved state permits TP1 label reconciliation only; no new submission", symbol)
+        else:
+            oid = _place_tp_with_fallback(deribit, symbol, tp_side, qty_t1, tp1, "TP1", trade, "tp1", dec)
+            if oid:
+                trade.setdefault("order_ids", {})["tp1"] = oid
+                changed = True
 
     need_tp2 = (not tp2_oid or tp2_oid in ("", "None")) and tp2 > 0 and qty_t2 > 0
-    if need_tp2 and not trade.get("tp2_hit") and not trade.get("closed"):
-        oid = _place_tp_with_fallback(deribit, symbol, tp_side, qty_t2, tp2, "TP2", trade, "tp2", dec)
-        if oid:
-            trade["order_ids"]["tp2"] = oid
-            changed = True
+    reconcile_tp2 = submission_states.get("tp2") in {"SUBMITTING", "UNKNOWN", "REJECTED"}
+    if (need_tp2 or reconcile_tp2) and not trade.get("tp2_hit") and not trade.get("closed"):
+        if read_only_reconciliation and not reconcile_tp2:
+            log.critical("  %s: unresolved state permits TP2 label reconciliation only; no new submission", symbol)
+        else:
+            oid = _place_tp_with_fallback(deribit, symbol, tp_side, qty_t2, tp2, "TP2", trade, "tp2", dec)
+            if oid:
+                trade.setdefault("order_ids", {})["tp2"] = oid
+                changed = True
 
     still_broken = (not trade.get("closed")) and (
         float(trade.get("stop", 0)) <= 0 or
@@ -2393,6 +4839,7 @@ def _replace_missing_orders(deribit: DeribitClient, symbol: str, trade: dict) ->
         setattr(_replace_missing_orders, heal_attr, 0)
 
     return changed
+
 
 def check_open_trades(deribit: DeribitClient):
     trades = load_trades()
@@ -2431,6 +4878,28 @@ def check_open_trades(deribit: DeribitClient):
         if trade.get("closed"):
             to_remove.append(symbol)
             continue
+        submission_states = trade.get("order_submission_states", {})
+        if not isinstance(submission_states, dict):
+            submission_states = {}
+        has_reconciliation_flags = bool(
+            trade.get("emergency_recovery_required")
+            or trade.get("manual_reconciliation_required")
+            or trade.get("protection_reconciliation_required")
+        )
+        has_unresolved_intent = (
+            trade.get("stop_loss_submission_state") in {"SUBMITTING", "UNKNOWN"}
+            or trade.get("stop_loss_edit_state") in {"SUBMITTING", "UNKNOWN"}
+            or any(submission_states.get(key) in {"SUBMITTING", "UNKNOWN", "REJECTED"} for key in ("tp1", "tp2"))
+        )
+        if trade.get("stop_loss_edit_state") in {"SUBMITTING", "UNKNOWN"}:
+            log.critical("  %s: in-place stop edit is unresolved; read-only reconciliation only, no automatic replacement", symbol)
+            continue
+        if has_reconciliation_flags and not has_unresolved_intent:
+            log.critical(
+                "  %s: automatic management/replacement paused; manual exchange reconciliation is required",
+                symbol,
+            )
+            continue
 
         entry  = float(trade["entry"])
         stop   = float(trade.get("stop", 0))
@@ -2445,7 +4914,18 @@ def check_open_trades(deribit: DeribitClient):
             log.warning(f"  {symbol}: no live position found — ghost cleaner will handle")
             continue
 
+        reconciliation_was_pending = has_reconciliation_flags
         if _replace_missing_orders(deribit, symbol, trade): save_trades(trades)
+        if reconciliation_was_pending:
+            log.info("  %s: reconciliation pass completed or remains pending; normal management resumes on the next scan", symbol)
+            continue
+        if (
+            trade.get("emergency_recovery_required")
+            or trade.get("manual_reconciliation_required")
+            or trade.get("protection_reconciliation_required")
+        ):
+            log.critical("  %s: management paused until the persisted order outcome is reconciled", symbol)
+            continue
 
         if trade.get("closed"):
             to_remove.append(symbol)
@@ -2538,52 +5018,111 @@ def check_open_trades(deribit: DeribitClient):
                         continue
 
                     if oids.get("stop_loss") and float(trade.get("qty_tp2", 0)) > 0:
-                        try: deribit.cancel_order(oids["stop_loss"])
-                        except Exception: pass
-
+                        old_stop_id = str(oids.get("stop_loss") or "")
+                        old_stop_label = str(oids.get("stop_loss_label") or "")
+                        old_stop_price = float(trade.get("stop", 0) or 0)
                         try:
-                            sl_s = "SELL" if signal == "BUY" else "BUY"
-                            tick = deribit.get_tick_size(symbol)
-                            be_limit = entry + tick if sl_s == "BUY" else entry - tick
-
-                            be   = deribit.place_limit_order(
-                                symbol, sl_s, float(trade["qty_tp2"]),
-                                be_limit, stop_price=entry, use_reduce_only=True
+                            _execute_in_place_stop_edit(
+                                deribit, trade, symbol, signal,
+                                target_trigger=entry, reason="BREAK_EVEN_AFTER_TP1",
                             )
-                            be_o = be.get("order", be)
-                            nid  = str(be_o.get("order_id", ""))
-                            if nid:
-                                trade["order_ids"]["stop_loss"] = nid
-                                trade["stop"] = entry
                             _send(f"🛡️ *{symbol} RISK-FREE* SL→entry `{entry:.{dec}f}`")
-                        except Exception as be_e:
-                            log.warning(f"  BE SL {symbol}: {be_e}")
+                        except DeribitRPCError:
+                            signed_before = float((trade.get("pending_stop_edit") or {}).get("signed_position_before", 0) or 0)
+                            if _restore_old_stop_after_edit_rejection(
+                                deribit, trade, symbol, signal, order_id=old_stop_id,
+                                client_label=old_stop_label, previous_trigger=old_stop_price,
+                                signed_position_before=signed_before,
+                            ):
+                                log.warning("  %s: break-even edit rejected; original stop remains verified; no retry", symbol)
+                                continue
+                            trade["stop_loss_edit_state"] = "UNKNOWN"
+                            trade["manual_reconciliation_required"] = True
+                            trade["emergency_recovery_required"] = True
+                            trade["emergency_recovery_reason"] = "break-even edit rejected and original stop readback failed"
+                            _emergency_close_and_verify(
+                                deribit, trades, trade, symbol, signal, entry, 0.0,
+                                dict(trade.get("order_ids", {})), "original stop not verifiable after rejected break-even edit",
+                            )
+                            save_trades(trades)
+                            continue
+                        except OrderOutcomeUnknown as be_unknown:
+                            trade["stop_loss_edit_state"] = "UNKNOWN"
+                            trade["manual_reconciliation_required"] = True
+                            trade["emergency_recovery_required"] = True
+                            trade["emergency_recovery_reason"] = "break-even in-place stop edit outcome unknown"
+                            save_trades(trades)
+                            log.critical("  %s: break-even edit UNKNOWN; same order ID requires read-only reconciliation; no retry (%s)", symbol, type(be_unknown).__name__)
+                            continue
+                        except Exception as be_error:
+                            log.critical("  %s: break-even stop edit failed; attempting verified emergency close (%s)", symbol, type(be_error).__name__)
+                            _emergency_close_and_verify(
+                                deribit, trades, trade, symbol, signal, entry, 0.0,
+                                dict(trade.get("order_ids", {})), "break-even stop edit failed",
+                            )
+                            trade["stop_loss_edit_state"] = "UNKNOWN"
+                            trade["manual_reconciliation_required"] = True
+                            trade["emergency_recovery_required"] = True
+                            trade["emergency_recovery_reason"] = "break-even stop edit failed"
+                            save_trades(trades)
+                            continue
 
             if trade.get("tp1_hit") and not trade.get("tp2_hit") and oids.get("stop_loss"):
                 halfway = (entry + tp2_p) / 2
-                at_half = ((signal == "BUY"  and live >= halfway) or (signal == "SELL" and live <= halfway))
+                at_half = ((signal == "BUY" and live >= halfway) or (signal == "SELL" and live <= halfway))
                 sl_at_be = abs(float(trade.get("stop", 0)) - entry) < entry * 0.001
-                if at_half and sl_at_be and float(trade.get("qty_tp2", 0)) > 0:
+                if (
+                    at_half and sl_at_be and float(trade.get("qty_tp2", 0)) > 0
+                    and trade.get("stop_adjustment_last") != "EDIT_REJECTED_OLD_STOP_REVERIFIED"
+                ):
+                    old_stop_id = str(oids.get("stop_loss") or "")
+                    old_stop_label = str(oids.get("stop_loss_label") or "")
+                    old_stop_price = float(trade.get("stop", 0) or 0)
                     try:
-                        try: deribit.cancel_order(oids["stop_loss"])
-                        except Exception: pass
-
-                        sl_s = "SELL" if signal == "BUY" else "BUY"
-                        tick = deribit.get_tick_size(symbol)
-                        sl_lim = tp1_p + tick if sl_s == "BUY" else tp1_p - tick
-
-                        sl_r = deribit.place_limit_order(
-                            symbol, sl_s, float(trade["qty_tp2"]),
-                            sl_lim, stop_price=tp1_p, use_reduce_only=True
+                        _execute_in_place_stop_edit(
+                            deribit, trade, symbol, signal,
+                            target_trigger=tp1_p, reason="TRAIL_AFTER_TP1",
                         )
-                        sl_o = sl_r.get("order", sl_r)
-                        nid  = str(sl_o.get("order_id", ""))
-                        if nid:
-                            trade["order_ids"]["stop_loss"] = nid
-                            trade["stop"] = tp1_p
                         _send(f"🚀 *{symbol}* Trail SL→TP1 `{tp1_p:.{dec}f}` locked!")
-                    except Exception as e:
-                        log.warning(f"  Trail SL {symbol}: {e}")
+                    except DeribitRPCError:
+                        signed_before = float((trade.get("pending_stop_edit") or {}).get("signed_position_before", 0) or 0)
+                        if _restore_old_stop_after_edit_rejection(
+                            deribit, trade, symbol, signal, order_id=old_stop_id,
+                            client_label=old_stop_label, previous_trigger=old_stop_price,
+                            signed_position_before=signed_before,
+                        ):
+                            log.warning("  %s: trailing edit rejected; original stop remains verified; no retry", symbol)
+                            continue
+                        trade["stop_loss_edit_state"] = "UNKNOWN"
+                        trade["manual_reconciliation_required"] = True
+                        trade["emergency_recovery_required"] = True
+                        trade["emergency_recovery_reason"] = "trailing edit rejected and original stop readback failed"
+                        _emergency_close_and_verify(
+                            deribit, trades, trade, symbol, signal, entry, 0.0,
+                            dict(trade.get("order_ids", {})), "original stop not verifiable after rejected trailing edit",
+                        )
+                        save_trades(trades)
+                        continue
+                    except OrderOutcomeUnknown as unknown:
+                        trade["stop_loss_edit_state"] = "UNKNOWN"
+                        trade["manual_reconciliation_required"] = True
+                        trade["emergency_recovery_required"] = True
+                        trade["emergency_recovery_reason"] = "trailing in-place stop edit outcome unknown"
+                        save_trades(trades)
+                        log.critical("  %s: trailing edit UNKNOWN; same order ID requires read-only reconciliation; no retry (%s)", symbol, type(unknown).__name__)
+                        continue
+                    except Exception as exc:
+                        log.critical("  %s: trailing stop edit failed; attempting verified emergency close (%s)", symbol, type(exc).__name__)
+                        _emergency_close_and_verify(
+                            deribit, trades, trade, symbol, signal, entry, 0.0,
+                            dict(trade.get("order_ids", {})), "trailing stop edit failed",
+                        )
+                        trade["stop_loss_edit_state"] = "UNKNOWN"
+                        trade["manual_reconciliation_required"] = True
+                        trade["emergency_recovery_required"] = True
+                        trade["emergency_recovery_reason"] = "trailing stop edit failed"
+                        save_trades(trades)
+                        continue
 
             if not trade.get("tp2_hit") and float(trade.get("qty_tp2", 0)) > 0:
                 o      = _safe_get_order(deribit, str(oids.get("tp2", "")))
@@ -2620,7 +5159,10 @@ def check_open_trades(deribit: DeribitClient):
                                 remaining_real = abs(deribit.get_position_size(symbol))
                                 leftover_qty = deribit.round_amount(symbol, min(qty_t1, remaining_real)) if remaining_real > 0 else 0
                                 if leftover_qty > 0:
-                                    deribit.place_market_order(symbol, close_side_leftover, leftover_qty, reduce_only=True)
+                                    deribit.place_market_order(
+                                        symbol, close_side_leftover, leftover_qty, reduce_only=True,
+                                        client_label=_deterministic_order_label(trade, symbol, "TP1_LEFTOVER"),
+                                    )
                                     tp1_leftover_pnl = _pnl(trade, fill2, "tp1")
                             except Exception as le:
                                 log.error(f"  🚨 {symbol}: leftover TP1 close failed: {le}")
@@ -2863,6 +5405,14 @@ def clean_ghost_trades(deribit: DeribitClient):
                 actual = abs(deribit.get_position_size(symbol))
                 if actual > 0:
                     _replace_missing_orders(deribit, symbol, trade)
+                    if (
+                        trade.get("emergency_recovery_required")
+                        or trade.get("manual_reconciliation_required")
+                        or trade.get("protection_reconciliation_required")
+                    ):
+                        log.critical("  %s: corrupted-state recovery requires manual reconciliation; no further mutation", symbol)
+                        save_trades(trades)
+                        continue
                     if float(trade.get("stop", 0)) == 0:
                         _cancel_all_open_orders_for_symbol(deribit, symbol)
                         close_side = "SELL" if trade.get("signal") == "BUY" else "BUY"
@@ -2937,44 +5487,41 @@ def clean_ghost_trades(deribit: DeribitClient):
             continue
             
         if symbol not in live_pos:
-            log.warning(f"  🕵️ {symbol}: no position — recovering PnL...")
-            real_pnl = None; real_close = None; reason = "Closed on exchange"
+            log.warning("  %s: position absent from verified snapshot; close PnL reconciliation required", symbol)
             try:
-                fills = deribit.get_trade_history_for_instrument(symbol, count=20)
-                entry = float(trade["entry"]); entry_dir = trade["signal"]
-                close_fills = [f for f in fills
-                    if (entry_dir == "BUY" and f.get("direction") == "sell") or
-                       (entry_dir == "SELL" and f.get("direction") == "buy")]
-                if close_fills:
-                    latest = close_fills[0]; real_close = float(latest.get("price", 0) or 0)
-                    qty = float(trade.get("qty", 0))
-                    if real_close > 0 and qty > 0:
-                        diff = (real_close - entry) if entry_dir == "BUY" else (entry - real_close)
-                        real_pnl = round(diff * qty, 4)
-                        tp1_p = float(trade.get("tp1", 0)); tp2_p = float(trade.get("tp2", 0))
-                        
-                        if entry_dir == "BUY":
-                            if real_close >= tp2_p * 0.998: reason = "TP2 hit"
-                            elif real_close >= tp1_p * 0.998: reason = "TP1 hit"
-                            elif real_pnl > 0: reason = "Manual close (Profit)"
-                            else: reason = "SL hit"
-                        else:
-                            if real_close <= tp2_p * 1.002: reason = "TP2 hit"
-                            elif real_close <= tp1_p * 1.002: reason = "TP1 hit"
-                            elif real_pnl > 0: reason = "Manual close (Profit)"
-                            else: reason = "SL hit"
-                        log.info(f"  ✅ Recovered {symbol}: close={real_close:.4f} pnl={real_pnl:+.4f} ({reason})")
-            except Exception as e:
-                log.warning(f"  PnL recovery {symbol}: {e}")
+                fills = deribit.get_trade_history_for_instrument(
+                    symbol, count=20, strict=True
+                )
+                if not isinstance(fills, list):
+                    raise ValueError("Malformed exchange fill history")
+            except Exception as exc:
+                trade["reconciliation_status"] = "PENDING"
+                trade["reconciliation_reason"] = "TRADE_HISTORY_UNAVAILABLE"
+                trade["reconciliation_error_type"] = type(exc).__name__
+                trade["last_reconciliation_at"] = datetime.now(timezone.utc).isoformat()
+                save_trades(trades)
+                log.warning(
+                    "  %s: close reconciliation held; trade-history unavailable (%s)",
+                    symbol, type(exc).__name__,
+                )
+                continue
 
-            if real_pnl is not None and real_close is not None:
-                _close_record(trade, real_close, real_pnl, reason)
-                _send(f"{'✅' if real_pnl > 0 else '❌'} *{reason} — {symbol}*\nPnL:`{real_pnl:+.4f}`")
-            else:
-                _close_record(trade, float(trade.get("entry", 0)), 0.0, "Ghost — PnL unrecoverable")
-                _record_ghost(symbol)
-                _add_cooldown(symbol, "Ghost trade — position unrecoverable")
-            to_remove.append(symbol)
+            # A recent-fill page alone is not enough to prove that all close
+            # quantity, fees and cashflows for this local record are present.
+            # Keep the record open for a dedicated transaction-ledger matcher;
+            # never fabricate a zero-PnL close from an empty/partial page.
+            trade["reconciliation_status"] = "PENDING"
+            trade["reconciliation_reason"] = (
+                "AUTHORITATIVE_CLOSE_QUANTITY_AND_FEE_MATCH_REQUIRED"
+                if fills else "NO_RECENT_FILLS_RETURNED"
+            )
+            trade["last_reconciliation_at"] = datetime.now(timezone.utc).isoformat()
+            save_trades(trades)
+            log.warning(
+                "  %s: local record retained; %s; no PnL was inferred",
+                symbol, trade["reconciliation_reason"],
+            )
+            continue
 
     if to_remove:
         for sym in to_remove: trades.pop(sym, None)
@@ -3018,7 +5565,7 @@ def _send_open_alert(sym,sig,conf,score,entry,stop,tp1,tp2,qty,q1,q2,risk,bal):
           f"🛑 SL:    `{stop:.{d}f}` (-{sp:.1f}%)\n"
           f"🎯 TP1:   `{tp1:.{d}f}` (+{t1:.1f}%) × {q1}\n"
           f"🎯 TP2:   `{tp2:.{d}f}` (+{t2:.1f}%) × {q2}\n"
-          f"📦 {qty} contracts · Real Risk: ${risk:.2f} · Bal: ${bal:.2f}\n"
+          f"📦 {qty} contracts · Real Risk: {risk:.2f} USDC · Risk Equity: {bal:.2f} USDC\n"
           f"━━━━━━━━━━━━━━━━━━━━")
 
 VALID_EXECUTION_MODES = {
@@ -3106,15 +5653,34 @@ def get_execution_mode() -> str:
     )
 
 
+# Enabled after durable DeribitExecutionGateway + WriterFence integration.
+# Environment, credential, acknowledgement, and PostgreSQL lease guards
+# remain fail-closed unless explicitly configured for Deribit Testnet.
+ORDER_LIFECYCLE_COORDINATOR_INTEGRATED = True
+
+
+def _deribit_testnet_mutations_enabled() -> bool:
+    """Fail-closed code, workflow, host, credential and acknowledgement gate."""
+    requested = os.getenv("DERIBIT_TESTNET_MUTATIONS_ENABLED", "false").strip().lower() == "true"
+    if not requested or not ORDER_LIFECYCLE_COORDINATOR_INTEGRATED:
+        return False
+    try:
+        validate_deribit_testnet_mutation_environment()
+    except EnvironmentGuardError as exc:
+        log.error("Deribit Testnet mutation environment rejected (%s)", str(exc))
+        return False
+    return True
+
+
 def _execution_allows_new_entries() -> bool:
-    return get_execution_mode() == "FULL"
+    return get_execution_mode() == "FULL" and _deribit_testnet_mutations_enabled()
 
 
 def _execution_allows_management() -> bool:
-    return get_execution_mode() in {
-        "MANAGE_ONLY",
-        "FULL",
-    }
+    return (
+        get_execution_mode() in {"MANAGE_ONLY", "FULL"}
+        and _deribit_testnet_mutations_enabled()
+    )
 
 
 def run_execution_scan():
@@ -3152,8 +5718,26 @@ def _run_execution_scan_locked():
     })
 
     # MANAGE_ONLY is intentionally independent of prediction scheduler gates.
-    # Existing-position protection/management must not be suppressed by
-    # quiet-hours, drawdown, or other new-entry scan decisions.
+    # But this release keeps all legacy exchange mutation paths blocked until
+    # the persistent order coordinator is wired into submit/recovery/protection.
+    if execution_mode == "MANAGE_ONLY" and not _deribit_testnet_mutations_enabled():
+        reason = "DERIBIT_ORDER_COORDINATOR_NOT_INTEGRATED"
+        _SCAN_LIVENESS["skip_reason"] = reason
+        save_json(SCAN_STATUS_FILE, {
+            "phase": "completed",
+            "started_at": scan_started_at,
+            "completed_at": datetime.now(timezone.utc).isoformat(),
+            "scan_ran": False,
+            "symbols_attempted": 0,
+            "symbols_scored": 0,
+            "predictions_saved": 0,
+            "execution_mode": execution_mode,
+            "skip_reason": reason,
+            "management_ran": False,
+            "exchange_mutations_enabled": False,
+        })
+        return
+
     if execution_mode == "MANAGE_ONLY":
         run = True
         mode = {"label": "MANAGE_ONLY"}
@@ -3189,19 +5773,21 @@ def _run_execution_scan_locked():
     deribit = None
 
     if _execution_allows_management():
-        client_id = os.getenv("DERIBIT_CLIENT_ID", "")
-        client_secret = os.getenv("DERIBIT_CLIENT_SECRET", "")
-
-        if not client_id or not client_secret:
-            raise RuntimeError(
-                f"EXECUTION_MODE={execution_mode} requires "
-                "DERIBIT_CLIENT_ID and DERIBIT_CLIENT_SECRET"
-            )
-
+        # A second validation occurs inside DeribitClient.__init__. The first
+        # keeps credential lookup and error reporting explicit at the runner.
+        mutation_credentials = validate_deribit_testnet_mutation_environment()
         deribit = DeribitClient(
-            client_id,
-            client_secret,
+            mutation_credentials.client_id,
+            mutation_credentials.client_secret,
+            testnet=True,
+            auth_scope="trade:read_write account:read",
+            allow_mutations=True,
         )
+        # This block remains unreachable while ORDER_LIFECYCLE_COORDINATOR_INTEGRATED
+        # is False. If a later reviewed release enables the gate, the shared
+        # PostgreSQL fenced gateway is mandatory before any exchange operation.
+        from execution_runtime import bind_durable_testnet_gateway
+        bind_durable_testnet_gateway(deribit)
         deribit.test_connection()
 
     _SCAN_LIVENESS["scan_ran"] = True
@@ -3353,7 +5939,7 @@ def _run_execution_scan_locked():
                     orphan_tracker.pop(tracked_cand, None)
             save_json(ORPHAN_TRACKER_FILE, orphan_tracker)
         
-        save_balance(deribit)
+        balance = save_balance(deribit)
 
     if execution_mode == "MANAGE_ONLY":
         save_json(
@@ -3408,7 +5994,7 @@ def _run_execution_scan_locked():
 
     log.info(
         f"\n{'═'*56}\nDONE — {found} signal(s) | "
-        f"mode={execution_mode} | balance=${balance:.2f}"
+        f"mode={execution_mode} | risk_equity={balance:.2f} USDC"
         f"\n{'═'*56}"
     )
 

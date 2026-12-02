@@ -1,0 +1,1351 @@
+"""Persist-first, single-owner Deribit Testnet mutation gateway.
+
+All private mutation RPCs are routed through this boundary when required by
+DeribitClient. It does not switch the execution gate on and does not retry
+unknown outcomes.
+"""
+from __future__ import annotations
+
+import atexit
+import hashlib
+import json
+import os
+import re
+import uuid
+import threading
+from decimal import Decimal, InvalidOperation
+from typing import Any, Callable, Mapping, Optional
+
+from execution_coordinator import ExecutionCoordinator
+from exchange_reliability import CircuitBreaker, OrderState
+from fill_lifecycle import FillSnapshotError, normalize_trade_snapshot, summarize_trade_snapshot
+
+
+class ExecutionGatewayError(RuntimeError):
+    pass
+
+
+class ExecutionGatewayBlocked(ExecutionGatewayError):
+    """Mutation blocked before the exchange call."""
+
+
+class ExecutionGatewayOutcomeUnknown(ExecutionGatewayError):
+    """Exchange may have processed the mutation; reconcile and never retry blindly."""
+
+
+class DuplicateExecutionIntent(ExecutionGatewayBlocked):
+    pass
+
+
+_ORDER_MUTATIONS = {"/private/buy", "/private/sell"}
+_CONTROL_MUTATIONS = {"/private/cancel", "/private/cancel_all", "/private/edit", "/private/set_leverage"}
+_CURRENCY_RE = re.compile(r"_([A-Z]{3,5})-PERPETUAL$")
+
+
+def _decimal(value: Any, name: str, *, zero_ok: bool = False) -> Decimal:
+    if isinstance(value, bool) or value is None:
+        raise ValueError(f"{name} is missing or invalid")
+    try:
+        result = Decimal(str(value))
+    except (InvalidOperation, TypeError, ValueError):
+        raise ValueError(f"{name} is invalid") from None
+    if not result.is_finite() or result < 0 or (not zero_ok and result <= 0):
+        raise ValueError(f"{name} must be finite and {'non-negative' if zero_ok else 'positive'}")
+    return result
+
+
+def _signed_decimal(value: Any, name: str, *, zero_ok: bool = False) -> Decimal:
+    """Parse a finite signed position without weakening non-negative order fields."""
+    if isinstance(value, bool) or value is None:
+        raise ValueError(f"{name} is missing or invalid")
+    try:
+        result = Decimal(str(value))
+    except (InvalidOperation, TypeError, ValueError):
+        raise ValueError(f"{name} is invalid") from None
+    if not result.is_finite() or (result == 0 and not zero_ok):
+        raise ValueError(f"{name} must be finite and {'any signed value' if zero_ok else 'non-zero'}")
+    return result
+
+
+def _currency(instrument: str) -> str:
+    m = _CURRENCY_RE.search(str(instrument or "").strip().upper())
+    if not m or m.group(1) != "USDC":
+        raise ExecutionGatewayBlocked("Gateway currently permits only explicitly classified USDC perpetuals")
+    return m.group(1)
+
+
+def _avg_price(order: Mapping[str, Any], response: Mapping[str, Any]) -> Optional[Decimal]:
+    for key in ("average_price", "average_fill_price"):
+        if order.get(key) is not None:
+            try:
+                return _decimal(order[key], key)
+            except ValueError:
+                return None
+    trades = response.get("trades")
+    if isinstance(trades, list) and trades:
+        total_qty = Decimal("0")
+        total_value = Decimal("0")
+        for row in trades:
+            if not isinstance(row, Mapping):
+                return None
+            try:
+                qty = _decimal(row.get("amount"), "trade.amount")
+                price = _decimal(row.get("price"), "trade.price")
+            except ValueError:
+                return None
+            total_qty += qty
+            total_value += qty * price
+        return total_value / total_qty if total_qty > 0 else None
+    return None
+
+
+def _response_id(response: Any) -> Optional[str]:
+    if isinstance(response, Mapping):
+        order = response.get("order", response)
+        if isinstance(order, Mapping):
+            value = order.get("order_id")
+            return str(value).strip() if value is not None and str(value).strip() else None
+    return None
+
+
+class DeribitExecutionGateway:
+    def __init__(
+        self,
+        coordinator: ExecutionCoordinator,
+        *,
+        lease_renew: Optional[Callable[[], bool]] = None,
+        lease_release: Optional[Callable[[], bool]] = None,
+        ledger_close: Optional[Callable[[], None]] = None,
+        register_atexit: bool = False,
+    ) -> None:
+        if not isinstance(coordinator, ExecutionCoordinator):
+            raise TypeError("A configured ExecutionCoordinator is required")
+        self.coordinator = coordinator
+        self.ledger = coordinator.ledger
+        self.exchange = coordinator.exchange
+        self.environment = coordinator.environment
+        self.account_id = coordinator.account_id
+        self._renew_cb = lease_renew
+        self._release_cb = lease_release
+        self._close_cb = ledger_close
+        self._closed = False
+        self._mutation_lock = threading.RLock()
+        self._exchange_client = None
+        if coordinator.writer_fence is None:
+            raise ExecutionGatewayBlocked("A current WriterFence generation is required")
+        if str(self.exchange).upper() != "DERIBIT" or str(self.environment).lower() != "testnet":
+            raise ExecutionGatewayBlocked("Execution gateway is restricted to Deribit Testnet")
+        if register_atexit:
+            atexit.register(self.close)
+
+    def bind_exchange_client(self, client: Any) -> None:
+        """Attach the already gateway-bound Testnet client for read-only fill lookups."""
+        if getattr(client, "allow_mutations", False) is not True:
+            raise ExecutionGatewayBlocked("Fill lookup client must be the explicitly write-enabled Testnet client")
+        if not callable(getattr(client, "get_user_trades_by_order", None)):
+            raise ExecutionGatewayBlocked("Client lacks the exact-order read-only trade history API")
+        if str(getattr(client, "base", "")) != "https://test.deribit.com/api/v2":
+            raise ExecutionGatewayBlocked("Fill lookup client must be scoped to Deribit Testnet")
+        if self._exchange_client is not None and self._exchange_client is not client:
+            raise ExecutionGatewayBlocked("A different exchange client is already bound to this gateway")
+        self._exchange_client = client
+
+    def _fill_snapshot(self, intent: Mapping[str, Any], order_id: str, cumulative: Decimal, *, client: Any = None) -> Optional[list[dict[str, Any]]]:
+        if cumulative <= 0:
+            return None
+        source = client or self._exchange_client
+        if source is None:
+            return None
+        getter = getattr(source, "get_user_trades_by_order", None)
+        if not callable(getter):
+            raise ExecutionGatewayOutcomeUnknown("Exact-order trade history is unavailable; fill detail cannot be verified")
+        try:
+            # Deribit separates recent trades (historical=False; the last 24h)
+            # from indexed historical trades (historical=True; older records and
+            # not the recent window). First accept a complete recent-only snapshot.
+            # If that valid snapshot is short, merge recent + historical rows and
+            # deduplicate by trade_id. This is required for orders whose fills span
+            # the 24-hour boundary. Historical indexing may lag, so an incomplete
+            # merged result fails closed rather than inventing missing fills/fees.
+            recent_rows = getter(str(order_id), historical=False, strict=True)
+            if recent_rows:
+                try:
+                    return normalize_trade_snapshot(
+                        recent_rows, expected_order_id=str(order_id),
+                        expected_instrument_id=str(intent.get("instrument_id") or ""),
+                        expected_side=str(intent.get("side") or ""),
+                        expected_cumulative_quantity=str(cumulative),
+                    )
+                except ValueError as recent_exc:
+                    if "do not exactly equal" not in str(recent_exc):
+                        raise
+                    historical_rows = getter(str(order_id), historical=True, strict=True)
+                    rows = list(recent_rows) + list(historical_rows or [])
+            else:
+                rows = getter(str(order_id), historical=True, strict=True)
+            normalized = normalize_trade_snapshot(
+                rows, expected_order_id=str(order_id),
+                expected_instrument_id=str(intent.get("instrument_id") or ""),
+                expected_side=str(intent.get("side") or ""),
+                expected_cumulative_quantity=str(cumulative),
+            )
+            return normalized
+        except Exception as exc:
+            current = self.ledger.get_intent(str(intent["intent_id"]))
+            if current and current.get("state") not in {OrderState.UNKNOWN.value, OrderState.REJECTED.value, OrderState.CANCELLED.value, OrderState.FILLED.value}:
+                try:
+                    self.coordinator.mark_unknown(str(intent["intent_id"]), reason=f"fill_trade_snapshot_unverified:{type(exc).__name__}")
+                except Exception:
+                    self.coordinator.breaker.record_failure(order_path=True)
+            else:
+                self.coordinator.breaker.record_failure(order_path=True)
+            raise ExecutionGatewayOutcomeUnknown(
+                f"Complete order-scoped fill/fee evidence could not be verified ({type(exc).__name__}); reconcile before further mutations"
+            ) from None
+
+    def _persist_fill_snapshot(self, intent_id: str, trades: Optional[list[dict[str, Any]]]) -> None:
+        if not trades:
+            return
+        recorder = getattr(self.ledger, "record_fill_details", None)
+        if not callable(recorder):
+            self.coordinator.breaker.record_failure(order_path=True)
+            raise ExecutionGatewayOutcomeUnknown("Ledger does not support idempotent trade-detail persistence")
+        try:
+            recorder(intent_id, trades, complete_snapshot=True, **self._lease_kwargs())
+        except Exception as exc:
+            current = self.ledger.get_intent(intent_id)
+            if current and current.get("state") not in {OrderState.UNKNOWN.value, OrderState.REJECTED.value, OrderState.CANCELLED.value, OrderState.FILLED.value}:
+                try:
+                    self.coordinator.mark_unknown(intent_id, reason=f"fill_trade_persist_failed:{type(exc).__name__}")
+                except Exception:
+                    self.coordinator.breaker.record_failure(order_path=True)
+            else:
+                self.coordinator.breaker.record_failure(order_path=True)
+            raise ExecutionGatewayOutcomeUnknown(
+                f"Verified fill details could not be durably recorded ({type(exc).__name__}); account remains held"
+            ) from None
+
+    def _lease_kwargs(self) -> dict:
+        return self.coordinator._lease_kwargs()
+
+    def _renew(self) -> None:
+        if self._closed:
+            raise ExecutionGatewayBlocked("Execution gateway is closed")
+        if self._renew_cb is not None:
+            try:
+                valid = bool(self._renew_cb())
+            except Exception:
+                valid = False
+            if not valid:
+                raise ExecutionGatewayBlocked("Execution ownership lease is lost or expired")
+
+    @staticmethod
+    def _label(value: Any) -> str:
+        label = str(value or "").strip()
+        if not label or len(label) > 64 or any(ord(c) < 33 or ord(c) > 126 for c in label):
+            raise ExecutionGatewayBlocked("A stable valid Deribit client label is required")
+        return label
+
+    def dispatch_mutation(self, path: str, body: Mapping[str, Any], submit: Callable[[], Any]) -> Any:
+        """Single mutation boundary used by DeribitClient._post."""
+        if path in _ORDER_MUTATIONS:
+            return self.submit_order(path, body, submit)
+        if path in _CONTROL_MUTATIONS:
+            return self.execute_control_mutation(path, body, submit)
+        raise ExecutionGatewayBlocked("Deribit mutation endpoint is not classified by the execution gateway")
+
+    def reverify_protective_stop_after_edit(self, client: Any, order: Mapping[str, Any]) -> None:
+        """Restore parent protection only after exact stop readback and a complete live-position snapshot."""
+        order_id = str(order.get("order_id") or "").strip()
+        stop = self.ledger.get_intent_by_exchange_order_id(order_id)
+        if stop is None:
+            raise ExecutionGatewayBlocked("Edited stop is absent from the durable execution ledger")
+        parents = self.ledger.active_protection_parent_ids(stop["intent_id"])
+        if not parents:
+            return
+        positions = client.get_positions()
+        if not isinstance(positions, list):
+            raise ExecutionGatewayBlocked("Complete live-position snapshot is required after protective-stop edit")
+        for parent_id in parents:
+            parent = self.ledger.get_intent(parent_id)
+            rows = [row for row in positions if str(row.get("instrument_name") or "") == str(parent.get("instrument_id"))]
+            if len(rows) != 1:
+                raise ExecutionGatewayBlocked("Edited protective stop position readback is missing or ambiguous")
+            signed = client.position_size_from_record(rows[0])
+            if not signed:
+                raise ExecutionGatewayBlocked("Edited stop has no matching non-zero live position")
+            remaining = _decimal(order.get("amount"), "edited_stop_amount") - _decimal(order.get("filled_amount", "0"), "edited_stop_filled", zero_ok=True)
+            self.confirm_protection(
+                entry_client_order_id=str(parent["client_order_id"]),
+                stop_client_order_id=str(stop["client_order_id"]),
+                protective_order_id=order_id,
+                protected_quantity=remaining,
+                live_signed_position=signed,
+                evidence={"source": "in_place_stop_edit_readback", "order_id": order_id},
+            )
+
+    def submit_order(self, path: str, body: Mapping[str, Any], submit: Callable[[], Any]) -> Any:
+        if path not in _ORDER_MUTATIONS or not isinstance(body, Mapping):
+            raise ExecutionGatewayBlocked("Invalid order mutation request")
+        try:
+            label = self._label(body.get("label"))
+            instrument = str(body.get("instrument_name") or "").strip()
+            settlement = _currency(instrument)
+            side = "BUY" if path == "/private/buy" else "SELL"
+            quantity = _decimal(body.get("amount"), "amount")
+            reduce_only = body.get("reduce_only", False)
+            if isinstance(reduce_only, str):
+                token = reduce_only.strip().lower()
+                if token not in {"true", "false", "1", "0"}:
+                    raise ValueError("reduce_only must be a strict boolean")
+                reduce_only = token in {"true", "1"}
+            elif isinstance(reduce_only, int) and not isinstance(reduce_only, bool):
+                if reduce_only not in {0, 1}:
+                    raise ValueError("reduce_only must be a strict boolean")
+                reduce_only = bool(reduce_only)
+            elif not isinstance(reduce_only, bool):
+                raise ValueError("reduce_only must be a strict boolean")
+            order_type = str(body.get("type") or "").strip().lower()
+            trigger = str(body.get("trigger") or "").strip().lower()
+            if reduce_only and order_type == "stop_market" and trigger != "mark_price":
+                raise ValueError("Reduce-only protective stops must use mark_price trigger")
+        except (TypeError, ValueError) as exc:
+            raise ExecutionGatewayBlocked(str(exc)) from None
+
+        self._renew()
+        existing = self.ledger.get_intent_by_client_order_id(
+            exchange=self.exchange, environment=self.environment,
+            account_id=self.account_id, client_order_id=label,
+        )
+        if existing is not None:
+            raise DuplicateExecutionIntent("Client label already exists in execution ledger; reconcile before another submit")
+
+        # Resolve reduce-only parent identity before creating a child intent, so
+        # an ambiguous/missing parent cannot leave a permanently unresolved row.
+        parent_intent = None
+        if reduce_only:
+            parent_side = "SELL" if side == "BUY" else "BUY"
+            parents = self.ledger.find_parent_intents_for_instrument(
+                exchange=self.exchange, environment=self.environment,
+                account_id=self.account_id, instrument_id=instrument, side=parent_side,
+            )
+            if len(parents) != 1:
+                raise ExecutionGatewayBlocked(
+                    "Reduce-only order requires exactly one durable filled parent with opposite side"
+                )
+            parent_intent = parents[0]
+
+        intent = None
+        try:
+            intent = self.coordinator.create_intent(
+                client_order_id=label,
+                instrument_id=instrument,
+                side=side,
+                quantity=quantity,
+                settlement_currency=settlement,
+                reduce_only=reduce_only,
+                payload={
+                    "rpc_method": path,
+                    "order_type": order_type,
+                    "price": body.get("price"),
+                    "trigger_price": body.get("trigger_price"),
+                    "trigger": body.get("trigger"),
+                    "time_in_force": body.get("time_in_force"),
+                    "label": label,
+                },
+            )
+            if parent_intent is not None:
+                self.ledger.link_exit_order(
+                    parent_intent["intent_id"], intent["intent_id"],
+                    payload={"client_order_id": label, "instrument_id": instrument,
+                             "protective_stop": order_type == "stop_market"},
+                    **self._lease_kwargs(),
+                )
+            self._renew()
+            if not self.coordinator.claim_submission(intent["intent_id"]):
+                raise DuplicateExecutionIntent("Order intent was already claimed; no second request sent")
+        except ExecutionGatewayError:
+            if intent is not None:
+                try:
+                    current = self.ledger.get_intent(intent["intent_id"])
+                    if current.get("state") == OrderState.INTENT_CREATED.value:
+                        self.ledger.transition(
+                            intent["intent_id"], OrderState.CANCELLED,
+                            event_type="LOCAL_ADMISSION_REJECTED",
+                            payload={"reason": "local_admission_rejected_before_exchange_dispatch"},
+                            **self._lease_kwargs(),
+                        )
+                except Exception:
+                    self.coordinator.breaker.record_failure(order_path=True)
+            raise
+        except Exception as exc:
+            if intent is not None:
+                try:
+                    current = self.ledger.get_intent(intent["intent_id"])
+                    if current.get("state") == OrderState.INTENT_CREATED.value:
+                        self.ledger.transition(
+                            intent["intent_id"], OrderState.CANCELLED,
+                            event_type="LOCAL_ADMISSION_REJECTED",
+                            payload={"reason": f"local_admission_failed:{type(exc).__name__}"},
+                            **self._lease_kwargs(),
+                        )
+                except Exception:
+                    self.coordinator.breaker.record_failure(order_path=True)
+            raise ExecutionGatewayBlocked(
+                f"Intent persistence/admission failed ({type(exc).__name__}); no exchange request sent"
+            ) from None
+
+        try:
+            response = submit()
+        except Exception as exc:
+            if type(exc).__name__ == "DeribitRPCError":
+                try:
+                    self.coordinator.record_rejected(
+                        intent["intent_id"], reason=f"DeribitRPCError:{getattr(exc, 'code', 'unknown')}"
+                    )
+                except Exception:
+                    self.coordinator.breaker.record_failure(order_path=True)
+                    raise ExecutionGatewayOutcomeUnknown("Known rejection could not be durably recorded") from None
+                raise
+            try:
+                self.coordinator.mark_unknown(
+                    intent["intent_id"], reason=f"{type(exc).__name__}:transport_or_response_ambiguous"
+                )
+            except Exception:
+                self.coordinator.breaker.record_failure(order_path=True)
+            raise ExecutionGatewayOutcomeUnknown(
+                "Order outcome unknown; reconcile exact label, instrument, orders, trades and positions; never retry blindly"
+            ) from None
+
+        try:
+            self._renew()
+            self._record_order_response(
+                intent["intent_id"], response, quantity,
+                require_terminal=str(body.get("time_in_force") or "").lower() == "immediate_or_cancel",
+            )
+        except ExecutionGatewayOutcomeUnknown:
+            raise
+        except Exception as exc:
+            try:
+                current = self.ledger.get_intent(intent["intent_id"])
+                if current.get("state") not in {OrderState.UNKNOWN.value, OrderState.REJECTED.value}:
+                    self.coordinator.mark_unknown(
+                        intent["intent_id"], reason=f"acknowledgement_commit_failed:{type(exc).__name__}"
+                    )
+            except Exception:
+                self.coordinator.breaker.record_failure(order_path=True)
+            raise ExecutionGatewayOutcomeUnknown(
+                "Exchange response received but lifecycle record could not be committed; reconcile before another mutation"
+            ) from None
+        return response
+
+    def _apply_exit_fill_if_linked(self, intent_id: str) -> None:
+        """Allocate cumulative reduce-only child fills to their durable entry parent."""
+        intent = self.ledger.get_intent(intent_id)
+        if not intent or not intent.get("reduce_only"):
+            return
+        try:
+            self.ledger.apply_exit_fill(
+                intent_id,
+                intent.get("filled_quantity", "0"),
+                payload={"source": "gateway_order_observation"},
+                **self._lease_kwargs(),
+            )
+        except Exception as exc:
+            link_getter = getattr(self.ledger, "get_exit_link", None)
+            link = link_getter(intent_id) if callable(link_getter) else None
+            try:
+                if link:
+                    self.ledger.mark_unprotected(
+                        link["parent_intent_id"],
+                        payload={"reason": "exit_fill_allocation_failed",
+                                 "exit_intent_id": str(intent_id),
+                                 "error_type": type(exc).__name__},
+                        **self._lease_kwargs(),
+                    )
+            finally:
+                self.coordinator.breaker.record_failure(order_path=True)
+            raise ExecutionGatewayOutcomeUnknown(
+                f"Reduce-only fill could not be allocated to its parent ({type(exc).__name__})"
+            ) from None
+
+    def _record_order_response(
+        self, intent_id: str, response: Any, requested: Decimal, *, require_terminal: bool = False,
+    ) -> None:
+        if not isinstance(response, Mapping):
+            self.coordinator.mark_unknown(intent_id, reason="malformed_response")
+            raise ExecutionGatewayOutcomeUnknown("Malformed order response")
+        order = response.get("order", response)
+        if not isinstance(order, Mapping):
+            self.coordinator.mark_unknown(intent_id, reason="missing_order_object")
+            raise ExecutionGatewayOutcomeUnknown("Order response omitted order object")
+        order_id = str(order.get("order_id") or "").strip()
+        if not order_id:
+            self.coordinator.mark_unknown(intent_id, reason="missing_order_id")
+            raise ExecutionGatewayOutcomeUnknown("Order response omitted exchange order ID")
+        state = str(order.get("order_state") or "").strip().lower()
+        valid_states = {
+            "open", "new", "untriggered", "partially_filled", "filled",
+            "cancelled", "canceled", "expired", "closed", "rejected", "failed",
+        }
+        if state not in valid_states:
+            self.coordinator.mark_unknown(intent_id, reason=f"unrecognized_exchange_order_state:{state or 'missing'}")
+            raise ExecutionGatewayOutcomeUnknown("Order response has an unrecognized or missing state")
+        try:
+            filled = _decimal(order.get("filled_amount", "0"), "filled_amount", zero_ok=True)
+        except ValueError:
+            self.coordinator.mark_unknown(intent_id, reason="invalid_filled_amount")
+            raise ExecutionGatewayOutcomeUnknown("Invalid filled_amount") from None
+        if filled > requested:
+            self.coordinator.mark_unknown(intent_id, reason="filled_amount_exceeds_requested")
+            raise ExecutionGatewayOutcomeUnknown("Fill exceeds requested amount")
+        if state in {"rejected", "failed"} and filled > 0:
+            self.coordinator.mark_unknown(intent_id, reason="rejected_state_conflicts_with_fill")
+            raise ExecutionGatewayOutcomeUnknown("Rejected order response conflicts with a reported fill")
+        if state == "filled" and filled != requested:
+            self.coordinator.mark_unknown(intent_id, reason="filled_status_quantity_mismatch")
+            raise ExecutionGatewayOutcomeUnknown("Filled state conflicts with cumulative fill")
+        if state == "partially_filled" and not (Decimal("0") < filled < requested):
+            self.coordinator.mark_unknown(intent_id, reason="partial_status_quantity_mismatch")
+            raise ExecutionGatewayOutcomeUnknown("Partially-filled state conflicts with cumulative fill")
+        if state in {"open", "new", "untriggered"} and filled == requested:
+            self.coordinator.mark_unknown(intent_id, reason="open_state_conflicts_with_full_fill")
+            raise ExecutionGatewayOutcomeUnknown("Open order state conflicts with full cumulative fill")
+        if state in {"rejected", "failed"}:
+            self.coordinator.record_rejected(intent_id, reason=f"exchange_state:{state}", exchange_order_id=order_id)
+            return
+        if filled > 0:
+            intent = self.ledger.get_intent(intent_id)
+            trade_snapshot = self._fill_snapshot(intent, order_id, filled)
+            average = _avg_price(order, response)
+            if trade_snapshot:
+                average = Decimal(summarize_trade_snapshot(trade_snapshot)["weighted_average_price"])
+            if average is None:
+                self.coordinator.mark_unknown(intent_id, reason="fill_price_missing_or_invalid")
+                raise ExecutionGatewayOutcomeUnknown("Fill has no independently usable average price")
+            self.coordinator.record_fill(
+                intent_id, cumulative_filled_quantity=filled,
+                average_fill_price=average, exchange_order_id=order_id,
+                payload={"exchange_order_state": state, "trade_detail_snapshot": "VERIFIED" if trade_snapshot else "NOT_ATTACHED_IN_OFFLINE_ADAPTER"},
+            )
+            self._persist_fill_snapshot(intent_id, trade_snapshot)
+        else:
+            self.coordinator.record_acknowledged(
+                intent_id, exchange_order_id=order_id,
+                payload={"exchange_order_state": state},
+            )
+        if state in {"cancelled", "canceled", "expired", "closed"}:
+            self.ledger.transition(
+                intent_id, OrderState.CANCELLED, exchange_order_id=order_id,
+                event_type="TERMINAL_WITH_PARTIAL_FILL" if filled > 0 else "TERMINAL_ZERO_FILL",
+                payload={"exchange_order_state": state}, **self._lease_kwargs(),
+            )
+        if filled > 0:
+            self._apply_exit_fill_if_linked(intent_id)
+        if require_terminal and state in {"open", "new", "untriggered", "partially_filled"}:
+            # The IOC caller requires a terminal acknowledgement. Preserve any
+            # observed cumulative fill, then latch UNKNOWN because a resting or
+            # nonterminal order cannot be treated as a completed IOC disposition.
+            self.coordinator.mark_unknown(
+                intent_id, reason="immediate_or_cancel_response_was_not_terminal"
+            )
+            raise ExecutionGatewayOutcomeUnknown(
+                "IOC response was nonterminal; reconcile order and signed position before any retry"
+            )
+
+    def _invalidate_protection_before_mutation(self, path: str, body: Mapping[str, Any]) -> list[str]:
+        protective_intent = None
+        if path in {"/private/cancel", "/private/edit"}:
+            order_id = str(body.get("order_id") or "").strip()
+            if order_id:
+                protective_intent = self.ledger.get_intent_by_exchange_order_id(order_id)
+        if protective_intent is not None:
+            parents = self.ledger.active_protection_parent_ids(
+                protective_intent["intent_id"]
+            )
+        elif path == "/private/cancel_all":
+            parents = self.ledger.active_protection_parent_ids()
+        else:
+            parents = []
+        for parent_id in parents:
+            self.ledger.mark_unprotected(
+                parent_id,
+                payload={"reason": "protective_order_mutation_requested", "rpc_method": path},
+                **self._lease_kwargs(),
+            )
+        return parents
+
+    def observe_order_state(self, order: Mapping[str, Any], *, client: Any = None) -> None:
+        """Merge a verified read-only order snapshot into its durable intent."""
+        if not isinstance(order, Mapping):
+            return
+        order_id = str(order.get("order_id") or "").strip()
+        if not order_id:
+            return
+        self._renew()
+        intent = self.ledger.get_intent_by_exchange_order_id(order_id)
+        if intent is None:
+            return
+        state = str(order.get("order_state") or "").strip().lower()
+        state_map = {
+            "open": "open", "new": "open", "untriggered": "open",
+            "partially_filled": "partially_filled", "filled": "filled",
+            "cancelled": "cancelled", "canceled": "cancelled",
+            "expired": "cancelled", "closed": "cancelled",
+            "rejected": "rejected", "failed": "rejected",
+        }
+        status = state_map.get(state)
+        if status is None:
+            if intent["state"] not in {OrderState.UNKNOWN.value, OrderState.RECONCILING.value}:
+                self.coordinator.mark_unknown(intent["intent_id"], reason="unrecognized_read_only_order_state")
+            raise ExecutionGatewayOutcomeUnknown("Read-only order snapshot has an unrecognized state")
+        filled = _decimal(order.get("filled_amount", intent.get("filled_quantity", "0")), "filled_amount", zero_ok=True)
+        requested = _decimal(intent.get("quantity"), "requested_quantity")
+        if filled > requested:
+            self.coordinator.mark_unknown(intent["intent_id"], reason="observed_fill_exceeds_requested")
+            raise ExecutionGatewayOutcomeUnknown("Observed fill exceeds requested quantity")
+        if status == "filled" and filled != requested:
+            self.coordinator.mark_unknown(intent["intent_id"], reason="observed_filled_quantity_mismatch")
+            raise ExecutionGatewayOutcomeUnknown("Observed filled state conflicts with cumulative quantity")
+        if status == "partially_filled" and not (Decimal("0") < filled < requested):
+            self.coordinator.mark_unknown(intent["intent_id"], reason="observed_partial_quantity_mismatch")
+            raise ExecutionGatewayOutcomeUnknown("Observed partial state conflicts with cumulative quantity")
+        average = _avg_price(order, {"trades": order.get("trades", [])}) if filled > 0 else None
+        current_state = intent["state"]
+        trade_snapshot = self._fill_snapshot(intent, order_id, filled, client=client) if filled > 0 else None
+        if trade_snapshot:
+            average = Decimal(summarize_trade_snapshot(trade_snapshot)["weighted_average_price"])
+        if current_state == OrderState.UNKNOWN.value:
+            observed = {
+                "status": status,
+                "exchange_order_id": order_id,
+                "cumulative_filled_quantity": str(filled),
+            }
+            if average is not None:
+                observed["average_fill_price"] = str(average)
+            elif filled > 0:
+                observed["average_fill_price"] = order.get("average_price") or order.get("average_fill_price")
+            self.coordinator.reconcile_unknown(intent["intent_id"], lambda _: observed)
+            intent = self.ledger.get_intent(intent["intent_id"])
+            self._persist_fill_snapshot(intent["intent_id"], trade_snapshot)
+        else:
+            prior = _decimal(intent.get("filled_quantity", "0"), "prior_filled", zero_ok=True)
+            if filled < prior:
+                raise ExecutionGatewayBlocked("Exchange order snapshot regressed cumulative filled quantity")
+            if filled > prior:
+                if average is None:
+                    self.coordinator.mark_unknown(intent["intent_id"], reason="observed_fill_missing_average_price")
+                    raise ExecutionGatewayOutcomeUnknown("Observed fill has no verifiable average price")
+                self.coordinator.record_fill(
+                    intent["intent_id"], cumulative_filled_quantity=filled,
+                    average_fill_price=average, exchange_order_id=order_id,
+                    payload={"observed_read_only_order_state": state, "trade_detail_snapshot": "VERIFIED" if trade_snapshot else "NOT_ATTACHED_IN_OFFLINE_ADAPTER"},
+                )
+                intent = self.ledger.get_intent(intent["intent_id"])
+                self._persist_fill_snapshot(intent["intent_id"], trade_snapshot)
+            if filled > 0 and trade_snapshot and not (filled > prior):
+                self._persist_fill_snapshot(intent["intent_id"], trade_snapshot)
+            if status == "rejected" and intent["state"] not in {OrderState.REJECTED.value}:
+                if filled > 0:
+                    self.coordinator.mark_unknown(intent["intent_id"], reason="observed_rejected_state_conflicts_with_fill")
+                    raise ExecutionGatewayOutcomeUnknown("Rejected snapshot conflicts with previously observed fill")
+                self.coordinator.record_rejected(intent["intent_id"], reason="read_only_exchange_state_rejected", exchange_order_id=order_id)
+                intent = self.ledger.get_intent(intent["intent_id"])
+            if status == "cancelled" and intent["state"] in {
+                OrderState.ACKNOWLEDGED.value, OrderState.PARTIALLY_FILLED.value,
+            }:
+                self.ledger.transition(
+                    intent["intent_id"], OrderState.CANCELLED,
+                    exchange_order_id=order_id, event_type="READ_ONLY_ORDER_STATE_TERMINAL",
+                    payload={"exchange_order_state": state}, **self._lease_kwargs(),
+                )
+                intent = self.ledger.get_intent(intent["intent_id"])
+        if status in {"filled", "cancelled", "rejected"}:
+            parents = self.ledger.active_protection_parent_ids(
+                intent["intent_id"]
+            )
+            for parent_id in parents:
+                self.ledger.mark_unprotected(
+                    parent_id,
+                    payload={"reason": "protective_order_no_longer_resting", "protective_order_id": order_id, "exchange_order_state": state},
+                    **self._lease_kwargs(),
+                )
+                self.ledger.deactivate_protection_links(intent["intent_id"], **self._lease_kwargs())
+        refreshed = self.ledger.get_intent(intent["intent_id"])
+        if Decimal(str(refreshed.get("filled_quantity", "0"))) > 0:
+            self._apply_exit_fill_if_linked(intent["intent_id"])
+
+    def reconcile_order_label(
+        self, client_order_id: str, rows: list[Mapping[str, Any]], *, queries_complete: bool,
+    ) -> Optional[dict]:
+        """Reconcile a claimed order using exact-label read-only exchange results.
+
+        Empty or incomplete label windows never prove rejection. A single
+        complete, identity-matching row can resolve the durable order intent;
+        multiple or contradictory matches remain UNKNOWN.
+        """
+        self._renew()
+        label = self._label(client_order_id)
+        intent = self.ledger.get_intent_by_client_order_id(
+            exchange=self.exchange, environment=self.environment,
+            account_id=self.account_id, client_order_id=label,
+        )
+        if intent is None:
+            return None
+
+        def latch_unknown(reason: str) -> None:
+            current = self.ledger.get_intent(intent["intent_id"])
+            state_now = current.get("state")
+            if state_now in {
+                OrderState.INTENT_CREATED.value, OrderState.SUBMITTING.value,
+                OrderState.ACKNOWLEDGED.value, OrderState.PARTIALLY_FILLED.value,
+                OrderState.RECONCILING.value,
+            }:
+                self.coordinator.mark_unknown(intent["intent_id"], reason=reason)
+            else:
+                # UNKNOWN can be encountered after a process restart; terminal
+                # conflicts cannot be reopened by an ordinary transition.
+                self.coordinator.breaker.record_failure(order_path=True)
+        if not isinstance(rows, list) or any(not isinstance(row, Mapping) for row in rows):
+            if intent["state"] in {OrderState.INTENT_CREATED.value, OrderState.SUBMITTING.value}:
+                latch_unknown("malformed_label_reconciliation_snapshot")
+            raise ExecutionGatewayOutcomeUnknown("Malformed order-label reconciliation evidence")
+        if not queries_complete:
+            if intent["state"] == OrderState.SUBMITTING.value:
+                latch_unknown("label_reconciliation_incomplete")
+            return self.ledger.get_intent(intent["intent_id"])
+
+        candidates = []
+        seen = {}
+        for row in rows:
+            if str(row.get("label") or "") != label:
+                continue
+            oid = str(row.get("order_id") or "").strip()
+            if not oid:
+                continue
+            # Every field used to connect the exchange row to an intent is
+            # independently checked; a same-label row on another instrument
+            # or side is a conflict, not a match to ignore.
+            if str(row.get("instrument_name") or "") != str(intent["instrument_id"]):
+                latch_unknown("label_match_instrument_mismatch")
+                raise ExecutionGatewayOutcomeUnknown("Label match instrument differs from durable intent")
+            if str(row.get("direction") or "").upper() != str(intent["side"]).upper():
+                latch_unknown("label_match_side_mismatch")
+                raise ExecutionGatewayOutcomeUnknown("Label match side differs from durable intent")
+            try:
+                amount = _decimal(row.get("amount"), "observed_amount")
+                expected = _decimal(intent.get("quantity"), "requested_quantity")
+            except ValueError:
+                latch_unknown("label_match_amount_invalid")
+                raise ExecutionGatewayOutcomeUnknown("Label match has invalid quantity") from None
+            if amount != expected:
+                latch_unknown("label_match_amount_mismatch")
+                raise ExecutionGatewayOutcomeUnknown("Label match quantity differs from durable intent")
+            normalized = dict(row)
+            if oid in seen:
+                previous = seen[oid]
+                for key in ("instrument_name", "direction", "amount", "filled_amount", "order_state", "average_price"):
+                    if str(previous.get(key)) != str(normalized.get(key)):
+                        latch_unknown("contradictory_duplicate_label_rows")
+                        raise ExecutionGatewayOutcomeUnknown("Duplicate label rows contain conflicting exchange state")
+                continue
+            seen[oid] = normalized
+            candidates.append(normalized)
+        if len(candidates) > 1:
+            latch_unknown("multiple_exchange_orders_for_client_label")
+            raise ExecutionGatewayOutcomeUnknown("Multiple exchange orders match one durable client label")
+        if not candidates:
+            if intent["state"] == OrderState.SUBMITTING.value:
+                latch_unknown("label_lookup_no_match_or_history_window_incomplete")
+            return self.ledger.get_intent(intent["intent_id"])
+
+        row = candidates[0]
+        exchange_state = str(row.get("order_state") or "").strip().lower()
+        status_map = {
+            "open": "open", "new": "open", "untriggered": "open",
+            "partially_filled": "partially_filled", "filled": "filled",
+            "cancelled": "cancelled", "canceled": "cancelled",
+            "expired": "cancelled", "closed": "cancelled",
+            "rejected": "rejected", "failed": "rejected",
+        }
+        status = status_map.get(exchange_state)
+        if status is None:
+            latch_unknown("unrecognized_label_order_state")
+            raise ExecutionGatewayOutcomeUnknown("Label match has an unrecognized order state")
+        if intent["state"] not in {OrderState.UNKNOWN.value, OrderState.RECONCILING.value}:
+            self.coordinator.mark_unknown(intent["intent_id"], reason="reconciling_order_from_exact_label")
+        cumulative = _decimal(row.get("filled_amount", "0"), "observed_filled_amount", zero_ok=True)
+        trade_snapshot = self._fill_snapshot(intent, str(row["order_id"]), cumulative) if cumulative > 0 else None
+        observed = {
+            "status": status,
+            "exchange_order_id": str(row["order_id"]),
+            "cumulative_filled_quantity": str(cumulative),
+        }
+        avg = row.get("average_price", row.get("average_fill_price"))
+        if trade_snapshot:
+            avg = summarize_trade_snapshot(trade_snapshot)["weighted_average_price"]
+        if avg is not None:
+            observed["average_fill_price"] = avg
+        reconciled = self.coordinator.reconcile_unknown(intent["intent_id"], lambda _: observed)
+        self._persist_fill_snapshot(intent["intent_id"], trade_snapshot)
+        self._apply_exit_fill_if_linked(intent["intent_id"])
+        return reconciled
+
+    def execute_control_mutation(self, path: str, body: Mapping[str, Any], submit: Callable[[], Any]) -> Any:
+        if path not in _CONTROL_MUTATIONS or not isinstance(body, Mapping):
+            raise ExecutionGatewayBlocked("Unclassified or malformed control mutation")
+        self._renew()
+        safe_body = {
+            str(k): v for k, v in body.items()
+            if str(k).lower() not in {"client_secret", "access_token", "refresh_token", "authorization"}
+        }
+        canonical = json.dumps(safe_body, sort_keys=True, separators=(",", ":"), default=str)
+        mutation_id = str(uuid.uuid4())
+        resource_id = str(body.get("order_id") or body.get("instrument_name") or "ACCOUNT")
+        try:
+            self.ledger.begin_mutation(
+                mutation_id=mutation_id, exchange=self.exchange,
+                environment=self.environment, account_id=self.account_id,
+                operation=path.rsplit("/", 1)[-1].upper(), resource_id=resource_id,
+                request_hash=hashlib.sha256(canonical.encode("utf-8")).hexdigest(),
+                payload={"request": safe_body}, **self._lease_kwargs(),
+            )
+        except Exception as exc:
+            raise ExecutionGatewayBlocked(
+                f"Could not journal {path} ({type(exc).__name__}); no exchange request sent"
+            ) from None
+        try:
+            affected_protection_parents = self._invalidate_protection_before_mutation(path, body)
+        except Exception as exc:
+            raise ExecutionGatewayBlocked(
+                f"Could not safely invalidate linked protection before {path} ({type(exc).__name__}); no exchange request sent"
+            ) from None
+        try:
+            response = submit()
+        except Exception as exc:
+            status = "REJECTED" if type(exc).__name__ == "DeribitRPCError" else "UNKNOWN"
+            try:
+                self._renew()
+                self.ledger.finish_mutation(
+                    mutation_id, state=status, payload={"error_type": type(exc).__name__},
+                    **self._lease_kwargs(),
+                )
+            except Exception:
+                self.coordinator.breaker.record_failure(order_path=True)
+                raise ExecutionGatewayOutcomeUnknown(f"{path} outcome and journal state are unknown") from None
+            if status == "UNKNOWN":
+                self.coordinator.breaker.record_failure(order_path=True)
+                raise ExecutionGatewayOutcomeUnknown(f"{path} outcome unknown; reconcile before repeating") from None
+            raise
+        try:
+            self._renew()
+            response_id = _response_id(response)
+            self.ledger.finish_mutation(
+                mutation_id, state="ACKNOWLEDGED", response_id=response_id,
+                payload={"response_type": type(response).__name__}, **self._lease_kwargs(),
+            )
+            if path == "/private/cancel" and body.get("order_id"):
+                protective = self.ledger.get_intent_by_exchange_order_id(str(body["order_id"]))
+                if protective is not None:
+                    self.ledger.deactivate_protection_links(
+                        protective["intent_id"], **self._lease_kwargs()
+                    )
+            elif path == "/private/cancel_all":
+                self.ledger.deactivate_protection_links(**self._lease_kwargs())
+        except Exception:
+            self.coordinator.breaker.record_failure(order_path=True)
+            raise ExecutionGatewayOutcomeUnknown(
+                f"{path} response received but journal commit failed; reconcile before repeating"
+            ) from None
+        return response
+
+    def confirm_protection(
+        self, *, entry_client_order_id: str, stop_client_order_id: str,
+        protective_order_id: str, protected_quantity: Any,
+        live_signed_position: Any,
+        verified_trigger_price: Optional[Any] = None,
+        verified_order_direction: Optional[str] = None,
+        evidence: Optional[Mapping[str, Any]] = None,
+    ) -> dict:
+        """Link a resting stop only when it covers the current signed position."""
+        self._renew()
+        entry = self.ledger.get_intent_by_client_order_id(
+            exchange=self.exchange, environment=self.environment,
+            account_id=self.account_id, client_order_id=entry_client_order_id,
+        )
+        stop = self.ledger.get_intent_by_client_order_id(
+            exchange=self.exchange, environment=self.environment,
+            account_id=self.account_id, client_order_id=stop_client_order_id,
+        )
+        if not entry:
+            self.coordinator.breaker.record_failure(order_path=True)
+            raise ExecutionGatewayBlocked("Durable entry intent is missing")
+
+        def reject(reason: str) -> None:
+            try:
+                self.ledger.mark_unprotected(
+                    entry["intent_id"],
+                    payload={"reason": "protection_verification_rejected", "detail": reason},
+                    **self._lease_kwargs(),
+                )
+            finally:
+                self.coordinator.breaker.record_failure(order_path=True)
+            raise ExecutionGatewayBlocked(reason)
+
+        if not stop:
+            reject("Durable protective-stop intent is missing")
+        enriched_evidence = dict(evidence or {})
+        if verified_trigger_price is not None:
+            try:
+                trig_dec = _decimal(verified_trigger_price, "verified_trigger_price")
+            except ValueError:
+                reject("Protective stop trigger price is invalid")
+            if trig_dec <= 0:
+                reject("Protective stop trigger price must be positive")
+            enriched_evidence["verified_trigger_price"] = str(trig_dec)
+        if verified_order_direction is not None:
+            norm_dir = str(verified_order_direction or "").strip().upper()
+            expected_close = "SELL" if str(entry.get("side") or "").strip().upper() == "BUY" else "BUY"
+            if norm_dir != expected_close:
+                reject("Protective stop direction must oppose entry direction")
+            enriched_evidence["verified_order_direction"] = norm_dir
+        evidence = enriched_evidence
+        if str(stop.get("exchange_order_id") or "") != str(protective_order_id):
+            reject("Stop order ID does not match the durable stop intent")
+        if not stop.get("reduce_only") or stop.get("instrument_id") != entry.get("instrument_id"):
+            reject("Stop must be reduce-only on the entry instrument")
+        if stop.get("state") not in {OrderState.ACKNOWLEDGED.value, OrderState.PARTIALLY_FILLED.value}:
+            reject("Protective stop must be acknowledged or partially filled and still resting")
+        stop_payload = stop.get("payload") if isinstance(stop.get("payload"), Mapping) else {}
+        if str(stop_payload.get("order_type") or "").lower() != "stop_market":
+            reject("Protective order must be a stop_market intent")
+        if str(stop_payload.get("trigger") or "").lower() != "mark_price":
+            reject("Protective stop must use the verified mark_price trigger")
+
+        entry_side = str(entry.get("side") or "").upper()
+        if str(stop.get("side") or "").upper() == entry_side:
+            reject("Protective stop side must oppose the entry side")
+        try:
+            protected = _decimal(protected_quantity, "protected_quantity")
+            stop_requested = _decimal(stop.get("quantity"), "stop_quantity")
+            stop_filled = _decimal(stop.get("filled_quantity", "0"), "stop_filled", zero_ok=True)
+            stop_quantity = stop_requested - stop_filled
+            entry_filled = _decimal(entry.get("filled_quantity", "0"), "entry_filled", zero_ok=True)
+            signed_position = _signed_decimal(live_signed_position, "live_signed_position")
+        except ValueError as exc:
+            reject(str(exc))
+
+        live_quantity = abs(signed_position)
+        expected_sign = 1 if entry_side == "BUY" else -1 if entry_side == "SELL" else 0
+        if signed_position == 0 or expected_sign == 0 or (signed_position > 0) != (expected_sign > 0):
+            reject("Verified live position must be non-zero and match the durable entry side")
+        if stop_quantity <= 0 or protected != stop_quantity:
+            reject("Protected quantity must exactly match the remaining durable stop order quantity")
+
+        if entry_filled <= 0 or live_quantity > entry_filled:
+            reject("Live position exceeds durable confirmed entry fill; manual reconciliation required")
+
+        if protected < live_quantity:
+            reject("Protective stop does not cover the remaining live position")
+
+        link_payload = {
+            "protective_order_id": str(protective_order_id),
+            "protective_client_order_id": str(stop_client_order_id),
+            "live_signed_position": str(signed_position),
+            "live_position_quantity": str(live_quantity),
+            "gross_entry_fill_quantity": str(entry_filled),
+            **dict(evidence or {}),
+        }
+        try:
+            self.ledger.link_protection_order(
+                entry["intent_id"], stop["intent_id"], payload=link_payload,
+                **self._lease_kwargs(),
+            )
+        except Exception as exc:
+            try:
+                self.ledger.mark_unprotected(
+                    entry["intent_id"],
+                    payload={"reason": "protection_link_failed", "error_type": type(exc).__name__},
+                    **self._lease_kwargs(),
+                )
+            finally:
+                self.coordinator.breaker.record_failure(order_path=True)
+            raise ExecutionGatewayBlocked(
+                f"Protection link failed ({type(exc).__name__})"
+            ) from None
+        try:
+            return self.coordinator.verify_protection(
+                entry["intent_id"], protected_quantity=protected,
+                required_quantity=live_quantity,
+                payload={"protective_intent_id": stop["intent_id"], **link_payload},
+            )
+        except Exception as exc:
+            # ProtectionInvariantError is already latched by the coordinator;
+            # don't double-count the same failure. Other persistence errors
+            # must explicitly fail closed here.
+            from exchange_reliability import ProtectionInvariantError
+            if not isinstance(exc, ProtectionInvariantError):
+                try:
+                    self.ledger.mark_unprotected(
+                        entry["intent_id"],
+                        payload={"reason": "protection_verification_storage_failed",
+                                 "error_type": type(exc).__name__},
+                        **self._lease_kwargs(),
+                    )
+                finally:
+                    self.coordinator.breaker.record_failure(order_path=True)
+            raise ExecutionGatewayBlocked(
+                f"Protection verification failed ({type(exc).__name__})"
+            ) from None
+
+    def recover_account_state(self, client: Any) -> dict:
+        """Reconcile durable intents against complete read-only account snapshots.
+
+        This routine never submits, edits, cancels, or replaces an exchange
+        order. Any incomplete snapshot, orphan order, unknown intent, unmatched
+        position, ambiguous parent, or unresolved mutation keeps the account
+        blocked. A flat parent is marked flat only after a fully allocated exit
+        and complete account/child evidence.
+        """
+        self._renew()
+        blockers: list[str] = []
+        reconciled: list[str] = []
+        try:
+            if not callable(getattr(client, "get_positions", None)):
+                raise ExecutionGatewayBlocked("Client has no complete position snapshot API")
+            if not callable(getattr(client, "get_all_open_orders", None)):
+                raise ExecutionGatewayBlocked("Client has no complete account open-order snapshot API")
+            positions_rows = client.get_positions()
+            if not isinstance(positions_rows, list):
+                raise ValueError("position snapshot is malformed")
+            open_orders = client.get_all_open_orders()
+            if not isinstance(open_orders, list) or any(not isinstance(row, Mapping) for row in open_orders):
+                raise ValueError("open-order snapshot is malformed")
+        except Exception as exc:
+            reason = f"complete_exchange_snapshot_unavailable:{type(exc).__name__}"
+            self.coordinator.breaker.record_failure(order_path=True)
+            return {"ready": False, "blockers": [reason], "reconciled_intents": [],
+                    "position_count": None, "open_order_count": None}
+
+        try:
+            positions: dict[str, tuple[Decimal, Mapping[str, Any]]] = {}
+            for row in positions_rows:
+                instrument = str(row.get("instrument_name") or "").strip()
+                if not instrument or instrument in positions:
+                    raise ValueError("position instrument identity is missing or duplicated")
+                signed = Decimal(str(client.position_size_from_record(row)))
+                if not signed.is_finite():
+                    raise ValueError("position quantity is non-finite")
+                if signed != 0:
+                    positions[instrument] = (signed, row)
+
+            open_by_id: dict[str, Mapping[str, Any]] = {}
+            open_by_instrument: dict[str, list[Mapping[str, Any]]] = {}
+            for row in open_orders:
+                order_id = str(row.get("order_id") or "").strip()
+                instrument = str(row.get("instrument_name") or "").strip()
+                label = str(row.get("label") or "").strip()
+                if not order_id or not instrument or not label or order_id in open_by_id:
+                    raise ValueError("open-order identity is missing or duplicated")
+                open_by_id[order_id] = row
+                open_by_instrument.setdefault(instrument, []).append(row)
+        except Exception as exc:
+            reason = f"exchange_snapshot_identity_invalid:{type(exc).__name__}"
+            self.coordinator.breaker.record_failure(order_path=True)
+            return {"ready": False, "blockers": [reason], "reconciled_intents": [],
+                    "position_count": len(positions_rows), "open_order_count": len(open_orders)}
+
+        intents = self.ledger.account_intents(
+            exchange=self.exchange, environment=self.environment, account_id=self.account_id,
+        )
+        terminal = {OrderState.FILLED.value, OrderState.CANCELLED.value, OrderState.REJECTED.value}
+        pending = {
+            OrderState.INTENT_CREATED.value, OrderState.SUBMITTING.value,
+            OrderState.ACKNOWLEDGED.value, OrderState.PARTIALLY_FILLED.value,
+            OrderState.UNKNOWN.value, OrderState.RECONCILING.value,
+        }
+
+        # Backfill legacy durable reduce-only orders that predate parent/exit
+        # linkage. The link is created only when one exact opposite-side parent
+        # is identifiable; otherwise recovery remains blocked. Existing
+        # cumulative fills are then allocated idempotently from the ledger.
+        for child in intents:
+            if not child.get("reduce_only") or self.ledger.get_exit_link(str(child["intent_id"])):
+                continue
+            if child.get("state") in terminal and Decimal(str(child.get("filled_quantity", "0"))) == 0:
+                continue
+            instrument = str(child.get("instrument_id") or "")
+            parent_side = "SELL" if str(child.get("side") or "").upper() == "BUY" else "BUY"
+            parents = self.ledger.find_parent_intents_for_instrument(
+                exchange=self.exchange, environment=self.environment,
+                account_id=self.account_id, instrument_id=instrument, side=parent_side,
+            )
+            if len(parents) != 1:
+                blockers.append(f"legacy_reduce_only_parent_ambiguous:{child['intent_id']}:{len(parents)}")
+                continue
+            try:
+                self.ledger.link_exit_order(
+                    parents[0]["intent_id"], child["intent_id"],
+                    payload={"recovery_backfill": True, "instrument_id": instrument},
+                    **self._lease_kwargs(),
+                )
+                if Decimal(str(child.get("filled_quantity", "0"))) > 0:
+                    self.ledger.apply_exit_fill(
+                        child["intent_id"], child["filled_quantity"],
+                        payload={"source": "restart_recovery_backfill"}, **self._lease_kwargs(),
+                    )
+                reconciled.append(str(child["intent_id"]))
+            except Exception as exc:
+                blockers.append(f"legacy_reduce_only_link_failed:{child['intent_id']}:{type(exc).__name__}")
+
+        # Refresh every non-terminal durable order from its exact exchange ID;
+        # ID-less ambiguous submissions use both recent label endpoints. Empty
+        # results are never treated as proof that the request was rejected.
+        currency_by_instrument: dict[str, str] = {}
+        for intent in intents:
+            instrument = str(intent.get("instrument_id") or "")
+            try:
+                currency = _currency(instrument)
+            except ValueError:
+                blockers.append(f"unsupported_durable_instrument:{intent.get('intent_id')}")
+                continue
+            currency_by_instrument[instrument] = currency
+            if intent.get("state") not in pending:
+                continue
+            order_id = str(intent.get("exchange_order_id") or "").strip()
+            try:
+                if order_id:
+                    observed = client.get_order(order_id)
+                    if str(observed.get("order_state") or "").lower() == "not_found":
+                        blockers.append(f"order_id_not_found:{intent['intent_id']}")
+                    else:
+                        reconciled.append(str(intent["intent_id"]))
+                else:
+                    label = str(intent.get("client_order_id") or "")
+                    currency = currency_by_instrument[instrument]
+                    opens = client.get_open_orders_by_label(currency, label)
+                    recent = client.get_order_state_by_label(currency, label)
+                    self.reconcile_order_label(label, list(opens) + list(recent), queries_complete=True)
+                    reconciled.append(str(intent["intent_id"]))
+            except Exception as exc:
+                blockers.append(f"intent_reconciliation_failed:{intent['intent_id']}:{type(exc).__name__}")
+
+        intents = self.ledger.account_intents(
+            exchange=self.exchange, environment=self.environment, account_id=self.account_id,
+        )
+        intent_by_id = {str(item["intent_id"]): item for item in intents}
+        intent_by_label = {str(item["client_order_id"]): item for item in intents}
+        for order_id, order in open_by_id.items():
+            label = str(order.get("label") or "")
+            intent = intent_by_label.get(label)
+            if intent is None or (intent.get("exchange_order_id") and str(intent["exchange_order_id"]) != order_id):
+                blockers.append(f"orphan_or_conflicting_exchange_order:{order_id}")
+                continue
+            try:
+                amount = _decimal(order.get("amount"), "exchange_open_order_amount")
+                expected_amount = _decimal(intent.get("quantity"), "durable_order_quantity")
+                direction = str(order.get("direction") or "").upper()
+                raw_reduce = order.get("reduce_only")
+                if isinstance(raw_reduce, str):
+                    token = raw_reduce.strip().lower()
+                    if token not in {"true", "false", "1", "0"}:
+                        raise ValueError("invalid reduce_only")
+                    reduce_only = token in {"true", "1"}
+                elif isinstance(raw_reduce, bool):
+                    reduce_only = raw_reduce
+                else:
+                    raise ValueError("missing reduce_only")
+                observed_type = str(order.get("order_type") or order.get("type") or "").lower()
+                expected_type = str((intent.get("payload") or {}).get("order_type") or "").lower()
+                if (
+                    str(order.get("instrument_name") or "") != str(intent.get("instrument_id"))
+                    or direction != str(intent.get("side") or "").upper()
+                    or amount != expected_amount
+                    or reduce_only != bool(intent.get("reduce_only"))
+                    or not observed_type
+                    or observed_type != expected_type
+                ):
+                    raise ValueError("exchange order fields differ from durable intent")
+                expected_trigger = str((intent.get("payload") or {}).get("trigger") or "").lower()
+                if expected_trigger and str(order.get("trigger") or "").lower() != expected_trigger:
+                    raise ValueError("exchange trigger differs from durable intent")
+            except Exception as exc:
+                blockers.append(f"exchange_order_identity_mismatch:{order_id}:{type(exc).__name__}")
+
+        # Every observed live position must map to exactly one durable entry
+        # parent with matching side and an active, acknowledged reduce-only stop.
+        live_parent_ids: set[str] = set()
+        for instrument, (signed, _row) in positions.items():
+            side = "BUY" if signed > 0 else "SELL"
+            parents = self.ledger.find_parent_intents_for_instrument(
+                exchange=self.exchange, environment=self.environment,
+                account_id=self.account_id, instrument_id=instrument, side=side,
+            )
+            parents = [p for p in parents if p.get("state") in terminal and Decimal(str(p.get("filled_quantity", "0"))) > 0]
+            if len(parents) != 1:
+                blockers.append(f"live_position_parent_ambiguous:{instrument}:{len(parents)}")
+                continue
+            parent = parents[0]
+            parent_id = str(parent["intent_id"])
+            live_parent_ids.add(parent_id)
+            required = Decimal(str(parent.get("required_protection_quantity", "0")))
+            live_quantity = abs(signed)
+            if required <= 0 or abs(required - live_quantity) > Decimal("0.000000000001"):
+                blockers.append(f"live_position_quantity_mismatch:{instrument}")
+                continue
+            links = self.ledger.active_protection_links(parent_id)
+            if len(links) != 1:
+                blockers.append(f"active_protection_link_ambiguous:{instrument}:{len(links)}")
+                continue
+            stop = intent_by_id.get(str(links[0].get("protective_intent_id")))
+            if not stop or stop.get("state") not in {
+                OrderState.ACKNOWLEDGED.value, OrderState.PARTIALLY_FILLED.value,
+            }:
+                blockers.append(f"protective_stop_not_resting:{instrument}")
+                continue
+            stop_id = str(stop.get("exchange_order_id") or "")
+            exchange_stop = open_by_id.get(stop_id)
+            if not stop_id or exchange_stop is None:
+                blockers.append(f"protective_stop_not_resting:{instrument}")
+                continue
+            try:
+                self.confirm_protection(
+                    entry_client_order_id=str(parent["client_order_id"]),
+                    stop_client_order_id=str(stop["client_order_id"]),
+                    protective_order_id=stop_id,
+                    protected_quantity=str(
+                        Decimal(str(stop.get("quantity", "0")))
+                        - Decimal(str(stop.get("filled_quantity", "0")))
+                    ),
+                    live_signed_position=str(signed),
+                    evidence={"recovery_snapshot": True, "open_orders_complete": True},
+                )
+                reconciled.append(parent_id)
+            except Exception as exc:
+                blockers.append(f"protection_reverification_failed:{instrument}:{type(exc).__name__}")
+
+        # A zero position is not enough on its own: durable exit fills must have
+        # allocated the entire entry quantity and every child order must be
+        # terminal, with no open order or active protective link remaining.
+        exit_children: dict[str, list[dict]] = {}
+        for child in intents:
+            if not child.get("reduce_only"):
+                continue
+            link = self.ledger.get_exit_link(str(child["intent_id"]))
+            if link:
+                exit_children.setdefault(str(link["parent_intent_id"]), []).append(child)
+        for parent in intents:
+            if parent.get("reduce_only") or Decimal(str(parent.get("filled_quantity", "0"))) <= 0:
+                continue
+            parent_id = str(parent["intent_id"])
+            if parent_id in live_parent_ids or parent.get("protection_state") == "FLAT_VERIFIED":
+                continue
+            if parent.get("state") not in terminal:
+                continue
+            if Decimal(str(parent.get("required_protection_quantity", "0"))) != 0:
+                blockers.append(f"unattributed_or_unallocated_flat_parent:{parent_id}")
+                continue
+            instrument = str(parent.get("instrument_id") or "")
+            if open_by_instrument.get(instrument):
+                blockers.append(f"orders_remain_after_exit:{instrument}")
+                continue
+            children = exit_children.get(parent_id, [])
+            if not children or any(child.get("state") not in terminal for child in children):
+                blockers.append(f"exit_children_not_terminal:{parent_id}")
+                continue
+            if self.ledger.active_protection_links(parent_id):
+                blockers.append(f"protective_links_still_active:{parent_id}")
+                continue
+            evidence = {
+                "positions_snapshot_complete": True,
+                "open_orders_snapshot_complete": True,
+                "unresolved_order_intents_empty": True,
+                "signed_position_zero": instrument not in positions,
+                "open_order_count": 0,
+                "unresolved_child_intents_empty": True,
+                "instrument_id": instrument,
+                "exit_child_intent_ids": [str(child["intent_id"]) for child in children],
+                "recovery_snapshot": True,
+            }
+            try:
+                self.ledger.mark_flat_verified(parent_id, evidence=evidence, **self._lease_kwargs())
+                reconciled.append(parent_id)
+            except Exception as exc:
+                blockers.append(f"flat_verification_failed:{parent_id}:{type(exc).__name__}")
+
+        unresolved = self.ledger.unresolved_intents(
+            exchange=self.exchange, environment=self.environment, account_id=self.account_id,
+        )
+        mutations = self.ledger.unresolved_mutations(
+            exchange=self.exchange, environment=self.environment, account_id=self.account_id,
+        )
+        if unresolved:
+            blockers.append(f"unresolved_durable_intents:{len(unresolved)}")
+        if mutations:
+            blockers.append(f"unresolved_control_mutations:{len(mutations)}")
+        blockers = list(dict.fromkeys(blockers))
+        if blockers:
+            self.coordinator.breaker.record_failure(order_path=True)
+        return {
+            "ready": not blockers,
+            "blockers": blockers,
+            "reconciled_intents": sorted(set(reconciled)),
+            "position_count": len(positions),
+            "open_order_count": len(open_orders),
+            "unresolved_intent_count": len(unresolved),
+            "unresolved_mutation_count": len(mutations),
+        }
+
+    def resolve_control_mutation(
+        self, mutation_id: str, *, state: str, evidence: Mapping[str, Any], resolved_by: str,
+    ) -> dict:
+        """Resolve an UNKNOWN control call only from explicit read-only evidence.
+
+        The order-path circuit breaker is deliberately not reset here; callers
+        must separately acknowledge the incident after examining the evidence.
+        """
+        self._renew()
+        resolver = getattr(self.ledger, "resolve_mutation", None)
+        if not callable(resolver):
+            raise ExecutionGatewayBlocked("Execution ledger does not support audited mutation reconciliation")
+        return resolver(
+            mutation_id, state=state, evidence=evidence, resolved_by=resolved_by,
+            **self._lease_kwargs(),
+        )
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self._release_cb is not None:
+            try:
+                self._release_cb()
+            except Exception:
+                pass
+        if self._close_cb is not None:
+            try:
+                self._close_cb()
+            except Exception:
+                pass
+
+
+
+
+def create_deribit_execution_gateway(ledger, breaker: CircuitBreaker, *, account_id: str, owner_id: str, lease_key: Optional[str] = None, ttl_seconds: float = 120.0, close_ledger: bool = False) -> DeribitExecutionGateway:
+    """Acquire a monotonic WriterFence and create an explicit Testnet-only gateway.
+
+    The caller owns ledger construction and must choose the dedicated local or
+    shared backend deliberately. This factory performs no implicit DSN lookup.
+    """
+    account = str(account_id or "").strip()
+    owner = str(owner_id or "").strip()
+    key = str(lease_key or f"DERIBIT:TESTNET:{account}").strip()
+    if not account or not owner or not key:
+        raise ValueError("account_id, owner_id and lease_key are required")
+    fence = ledger.acquire_fenced_run_lease(key, owner, ttl_seconds=ttl_seconds)
+    if fence is None:
+        raise ExecutionGatewayBlocked("Another execution owner currently holds the writer lease")
+    coordinator = ExecutionCoordinator(ledger, breaker, exchange="DERIBIT", environment="testnet", account_id=account, writer_fence=fence)
+    renew = lambda: ledger.renew_fenced_run_lease(fence, ttl_seconds=ttl_seconds)
+    release = lambda: ledger.release_fenced_run_lease(fence)
+    return DeribitExecutionGateway(coordinator, lease_renew=renew, lease_release=release, ledger_close=(ledger.close if close_ledger else None))
