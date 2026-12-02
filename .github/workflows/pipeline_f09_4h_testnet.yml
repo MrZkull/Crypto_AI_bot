@@ -41,7 +41,7 @@ jobs:
       - name: Run F09 4H Testnet Adapter
         env:
           DERIBIT_ENVIRONMENT: testnet
-          DERIBIT_BASE_URL: https://test.deribit.com
+          DERIBIT_BASE_URL: https://test.deribit.com/api/v2
           DERIBIT_TESTNET_CLIENT_ID: ${{ secrets.DERIBIT_TESTNET_CLIENT_ID }}
           DERIBIT_TESTNET_CLIENT_SECRET: ${{ secrets.DERIBIT_TESTNET_CLIENT_SECRET }}
           DERIBIT_TESTNET_READONLY_CLIENT_ID: ${{ secrets.DERIBIT_TESTNET_READONLY_CLIENT_ID }}
