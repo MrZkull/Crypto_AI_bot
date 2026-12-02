@@ -57,10 +57,6 @@ input:focus { border-color: var(--blue); box-shadow: 0 0 0 3px rgba(59,130,246,0
   background: rgba(244,63,94,0.12); border: 1px solid rgba(244,63,94,0.35); color: var(--red);
   font-size: 12px; font-weight: 600;
 }
-.sec-note {
-  margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--border);
-  font-size: 11px; color: var(--text2); display: flex; justify-content: space-between;
-}
 </style>
 </head>
 <body>
@@ -70,7 +66,7 @@ input:focus { border-color: var(--blue); box-shadow: 0 0 0 3px rgba(59,130,246,0
       <div class="dot"></div>
       <div>
         <div class="title">CryptoBot AI</div>
-        <div class="sub">F09 Forward-Test &amp; Execution Console</div>
+        <div class="sub">Trading Operations Console</div>
       </div>
     </div>
     <button type="button" class="theme-btn" id="themeBtn" onclick="toggleTheme()">Theme</button>
@@ -80,25 +76,20 @@ input:focus { border-color: var(--blue); box-shadow: 0 0 0 3px rgba(59,130,246,0
 
   <form id="loginForm" onsubmit="submitLogin(event)" novalidate>
     <div class="field">
-      <label class="label" for="username">Operator Username</label>
+      <label class="label" for="username">Username</label>
       <div class="input-wrap">
-        <input id="username" name="username" type="text" autocomplete="username" maxlength="128" required placeholder="Enter operator ID">
+        <input id="username" name="username" type="text" autocomplete="username" maxlength="128" required placeholder="Enter username">
       </div>
     </div>
     <div class="field">
-      <label class="label" for="password">Access Passphrase</label>
+      <label class="label" for="password">Password</label>
       <div class="input-wrap">
-        <input id="password" name="password" type="password" autocomplete="current-password" maxlength="1024" required placeholder="Enter passphrase">
+        <input id="password" name="password" type="password" autocomplete="current-password" maxlength="1024" required placeholder="Enter password">
         <button type="button" class="toggle-pw" onclick="togglePw()">SHOW</button>
       </div>
     </div>
-    <button type="submit" class="submit-btn" id="submitBtn">Sign In to Console</button>
+    <button type="submit" class="submit-btn" id="submitBtn">Sign In</button>
   </form>
-
-  <div class="sec-note">
-    <span>HttpOnly ? SameSite=Strict</span>
-    <span>Brute-Force Protected</span>
-  </div>
 </div>
 
 <script>
