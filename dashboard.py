@@ -242,7 +242,10 @@ def enforce_dashboard_auth():
         and hmac.compare_digest(supplied_password.encode("utf-8"), expected_password.encode("utf-8"))
     )
 
-    if not (cookie_ok or basic_ok):
+    if _wants_html():
+        if not cookie_ok:
+            return _unauthorized_response()
+    elif not (cookie_ok or basic_ok):
         return _unauthorized_response()
 
     if (
