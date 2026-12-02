@@ -755,7 +755,13 @@ def main(argv: Optional[list[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     spec = load_f09_spec()
-    arch = Path(r"D:\ABHI\Ai_Crypto_Bot_brain\Deribit_Research_Archive_v1\parquet")
+    _env_arch = (os.getenv("F09_ARCHIVE_PARQUET_DIR") or os.getenv("DERIBIT_ARCHIVE_DIR") or "").strip()
+    _candidates = [
+        Path(_env_arch) if _env_arch else None,
+        Path.cwd() / "research_outputs" / "parquet",
+        Path(r"D:\ABHI\Ai_Crypto_Bot_brain\Deribit_Research_Archive_v1\parquet"),
+    ]
+    arch = next((c for c in _candidates if c is not None and c.exists()), _candidates[0] or _candidates[-1])
     c4 = pd.read_parquet(arch / "candles_4h.parquet", columns=["instrument_name", "timestamp_ms", "open", "high", "low", "close", "volume"])
     fh = pd.read_parquet(arch / "funding_hourly.parquet")
 
