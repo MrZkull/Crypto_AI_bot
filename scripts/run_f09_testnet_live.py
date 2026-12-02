@@ -761,9 +761,21 @@ def main(argv: Optional[list[str]] = None) -> int:
         Path.cwd() / "research_outputs" / "parquet",
         Path(r"D:\ABHI\Ai_Crypto_Bot_brain\Deribit_Research_Archive_v1\parquet"),
     ]
-    arch = next((c for c in _candidates if c is not None and c.exists()), _candidates[0] or _candidates[-1])
-    c4 = pd.read_parquet(arch / "candles_4h.parquet", columns=["instrument_name", "timestamp_ms", "open", "high", "low", "close", "volume"])
-    fh = pd.read_parquet(arch / "funding_hourly.parquet")
+    arch = next((c for c in _candidates if c is not None and (c / "candles_4h.parquet").exists()), None)
+    if arch is None:
+        arch = Path.cwd() / ".tmp_f09_parquet"
+        arch.mkdir(parents=True, exist_ok=True)
+    _c4_path = arch / "candles_4h.parquet"
+    _c4_cols = ["instrument_name", "timestamp_ms", "open", "high", "low", "close", "volume"]
+    if _c4_path.exists():
+        c4 = pd.read_parquet(_c4_path, columns=_c4_cols)
+    else:
+        c4 = pd.DataFrame(columns=_c4_cols)
+    _fh_path = arch / "funding_hourly.parquet"
+    if _fh_path.exists():
+        fh = pd.read_parquet(_fh_path)
+    else:
+        fh = pd.DataFrame(columns=["instrument_name", "timestamp_ms", "funding_rate"])
 
     allow_live = args.mode == "live-testnet"
     if allow_live:
