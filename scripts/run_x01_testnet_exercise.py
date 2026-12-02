@@ -368,7 +368,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             try:
                 from deribit_client import DeribitClient
-                client = DeribitClient(x01_id, x01_sec, testnet=True, auth_scope="trade:read write account:read", allow_mutations=True)
+                client = DeribitClient(x01_id, x01_sec, testnet=True, auth_scope="trade:read_write account:read", allow_mutations=True)
                 exec_res = execute_x01_live_cycle(client, planned, chaos_mode=args.chaos_mode, cycle_index=args.cycle_index)
                 result.update(exec_res)
                 result["credentials_present"] = True
