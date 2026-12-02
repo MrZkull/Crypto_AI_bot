@@ -56,6 +56,8 @@ _UNSAFE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 _READ_ONLY_ALLOWED_UNSAFE_PATHS = frozenset({
     "/api/download_report_pdf",
     "/api/download_paper_report_pdf",
+    "/api/send_report",
+    "/api/scan",
 })
 
 
@@ -1353,16 +1355,40 @@ def api_log():
 @app.route("/api/scan", methods=["POST", "OPTIONS"])
 def api_scan():
     if request.method == "OPTIONS": return jsonify({"ok": True}), 200
-    if not GH_TOKEN or not GH_REPO: return jsonify({"error": "GH_PAT_TOKEN not configured"}), 400
-    headers = {"Authorization": f"token {GH_TOKEN}", "Accept": "application/vnd.github.v3+json", "Content-Type": "application/json"}
-    for wf in ["crypto_bot.yml", "crypto_bot.yaml", "main.yml"]:
+    if not GH_TOKEN or not GH_REPO:
+        return jsonify({"ok": False, "error": "GH_PAT_TOKEN not configured on Render"}), 400
+    headers = {
+        "Authorization": f"token {GH_TOKEN}",
+        "Accept": "application/vnd.github.v3+json",
+        "Content-Type": "application/json",
+    }
+    workflows = [
+        ("pipeline_f09_4h_testnet.yml", {"ref": GH_BRANCH, "inputs": {"mode": "live-testnet"}}),
+        ("crypto_bot.yml", {"ref": GH_BRANCH}),
+        ("main.yml", {"ref": GH_BRANCH}),
+    ]
+    last_err = "Workflow dispatch failed"
+    for wf, payload in workflows:
         try:
-            r = requests.post(f"https://api.github.com/repos/{GH_REPO}/actions/workflows/{wf}/dispatches", headers=headers, json={"ref": GH_BRANCH}, timeout=10)
+            r = requests.post(
+                f"https://api.github.com/repos/{GH_REPO}/actions/workflows/{wf}/dispatches",
+                headers=headers,
+                json=payload,
+                timeout=12,
+            )
             if r.status_code in (200, 204):
-                for f in ["trades.json","balance.json","signals.json","bot.log","scan_status.json"]: bust(f)
-                return jsonify({"status": "triggered", "message": "Scan dispatched."})
-        except Exception: pass
-    return jsonify({"error": "Could not trigger workflow"}), 500
+                for f in ["trades.json", "balance.json", "signals.json", "bot.log", "scan_status.json", "f09_neon_telemetry"]:
+                    bust(f)
+                return jsonify({
+                    "ok": True,
+                    "status": "triggered",
+                    "workflow": wf,
+                    "message": f"Dispatched {wf} (live-testnet).",
+                })
+            last_err = f"{wf}: HTTP {r.status_code}"
+        except Exception as exc:
+            last_err = f"{wf}: {type(exc).__name__}"
+    return jsonify({"ok": False, "error": last_err}), 502
 
 @app.route("/api/kill_switch", methods=["POST", "OPTIONS"])
 def api_kill_switch():
@@ -1827,6 +1853,104 @@ def api_download_paper_report_pdf():
         buffer, mimetype="application/pdf",
         as_attachment=True, download_name=filename
     )
+
+
+def _query_f09_neon_telemetry() -> dict:
+    dsn = os.getenv("EXECUTION_LEDGER_DSN", "").strip()
+    sslmode = os.getenv("EXECUTION_LEDGER_SSLMODE", "verify-full").strip().lower()
+    if not dsn:
+        return {"ok": False, "reason": "EXECUTION_LEDGER_DSN_NOT_SET", "cycles": [], "decisions": []}
+    try:
+        import psycopg
+        from psycopg.rows import dict_row
+        conn_kwargs = {"sslmode": sslmode, "connect_timeout": 10, "row_factory": dict_row}
+        if sslmode in {"verify-ca", "verify-full"} and "sslrootcert=" not in dsn.lower():
+            try:
+                import certifi
+                conn_kwargs["sslrootcert"] = certifi.where()
+            except Exception:
+                pass
+        with psycopg.connect(dsn, **conn_kwargs) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT cycle_id, account_id, spec_id, commit_sha, bar_timestamp_ms,
+                           mode, status, signal_source, execution_venue, risk_equity_usdc,
+                           open_positions_count, quarantined_locked_count, candidates_count,
+                           executed_count, trailing_edits_count, is_pre_clock, created_at_utc
+                    FROM f09_forward_cycles
+                    ORDER BY created_at_utc DESC
+                    LIMIT 25
+                    """
+                )
+                cycles = [dict(r) for r in cur.fetchall()]
+                decisions = []
+                if cycles:
+                    latest_cid = cycles[0]["cycle_id"]
+                    cur.execute(
+                        """
+                        SELECT symbol, instrument_name, liq_rank, coin_age_days,
+                               mainnet_close, testnet_mark, basis_drift_pct,
+                               donchian_high, donchian_low, price_vs_ema200,
+                               btc_ema200, atr, funding_zscore_72h, decision, reason_code
+                        FROM f09_forward_symbol_decisions
+                        WHERE cycle_id = %s
+                        ORDER BY liq_rank ASC NULLS LAST, symbol ASC
+                        """,
+                        (latest_cid,),
+                    )
+                    decisions = [dict(r) for r in cur.fetchall()]
+                cur.execute("SELECT COUNT(*) AS cnt FROM f09_forward_cycles WHERE is_pre_clock = FALSE")
+                official_count = int((cur.fetchone() or {}).get("cnt") or 0)
+        return {
+            "ok": True,
+            "official_cycles": official_count,
+            "cycles": cycles,
+            "decisions": decisions,
+        }
+    except Exception as exc:
+        return {"ok": False, "reason": type(exc).__name__, "cycles": [], "decisions": []}
+
+
+@app.route("/api/f09/telemetry", methods=["GET"])
+def api_f09_telemetry():
+    now = time.time()
+    if "f09_neon_telemetry" in _cache and (now - _cache_ts.get("f09_neon_telemetry", 0)) < 30:
+        return jsonify(_cache["f09_neon_telemetry"])
+    data = _query_f09_neon_telemetry()
+    try:
+        spec_path = Path(__file__).resolve().parent / "config" / "f09_spec_v1.json"
+        if spec_path.exists():
+            spec = json.loads(spec_path.read_text(encoding="utf-8"))
+            data["spec"] = {
+                "spec_id": spec.get("spec_id"),
+                "min_oos_trades": spec.get("promotion_gate", {}).get("min_oos_trades", 80),
+                "min_dsr": spec.get("promotion_gate", {}).get("min_deflated_sharpe_ratio", 0.95),
+                "primary_statistic": spec.get("promotion_gate", {}).get("primary_forward_statistic", "PSR"),
+            }
+    except Exception:
+        pass
+    _cache["f09_neon_telemetry"] = data
+    _cache_ts["f09_neon_telemetry"] = now
+    return jsonify(data)
+
+
+@app.route("/api/f09/coin_screen", methods=["GET"])
+def api_f09_coin_screen():
+    now = time.time()
+    if "f09_coin_screen" in _cache and (now - _cache_ts.get("f09_coin_screen", 0)) < 300:
+        return jsonify(_cache["f09_coin_screen"])
+    try:
+        from f09_mainnet_market_data import MainnetPublicClient
+        from scripts.screen_mainnet_coins import screen_mainnet_usdc_perpetuals
+        rows = screen_mainnet_usdc_perpetuals(MainnetPublicClient(), top_n=15)
+        payload = {"ok": True, "coins": rows}
+        _cache["f09_coin_screen"] = payload
+        _cache_ts["f09_coin_screen"] = now
+        return jsonify(payload)
+    except Exception as exc:
+        return jsonify({"ok": False, "error": type(exc).__name__, "coins": []}), 500
+
 
 @app.route("/health")
 def health():
