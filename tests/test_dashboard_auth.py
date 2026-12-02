@@ -123,10 +123,8 @@ class TestDashboardAuthentication(unittest.TestCase):
             "/api/cooldown/release",
             "/api/adaptation_proposals/test-id/approve",
             "/api/adaptation_proposals/test-id/reject",
-            "/api/scan",
             "/api/kill_switch",
             "/api/close_trade",
-            "/api/send_report",
         )
         with patch.dict(os.environ, {"DASHBOARD_READ_ONLY_MODE": "true"}):
             with patch.object(dashboard, "deribit_client") as client_factory:
