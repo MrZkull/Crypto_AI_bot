@@ -59,6 +59,12 @@ def screen_mainnet_usdc_perpetuals(
     instruments = client.public_get("/public/get_instruments", {"currency": "USDC", "kind": "future", "expired": False})
     if not isinstance(instruments, list):
         return []
+    book_summaries = client.public_get("/public/get_book_summary_by_currency", {"currency": "USDC", "kind": "future"})
+    bs_by_inst = {
+        str(r.get("instrument_name") or ""): r
+        for r in (book_summaries or [])
+        if isinstance(r, dict)
+    }
 
     now_ms = int(time.time() * 1000)
     start_30d_ms = now_ms - (30 * 24 * ONE_HOUR_MS)
@@ -109,6 +115,8 @@ def screen_mainnet_usdc_perpetuals(
 
         # 30d hourly chart for volume & return series
         vol_30d_usd = 0.0
+        median_daily_usd = 0.0
+        max_bar_share = 0.0
         zero_vol_hours = 0
         try:
             ch = client.public_get(
@@ -126,7 +134,11 @@ def screen_mainnet_usdc_perpetuals(
             if ticks and closes and vols and len(ticks) == len(closes) == len(vols):
                 s_close = pd.Series([float(x) for x in closes], index=pd.to_datetime(ticks, unit="ms", utc=True))
                 s_vol = pd.Series([float(x) for x in vols], index=s_close.index)
-                vol_30d_usd = float((s_close * s_vol).sum())
+                bar_usd = s_close * s_vol
+                vol_30d_usd = float(bar_usd.sum())
+                daily_usd = bar_usd.resample("1D").sum()
+                median_daily_usd = float(daily_usd.median()) if not daily_usd.empty else 0.0
+                max_bar_share = float(bar_usd.max() / vol_30d_usd) if vol_30d_usd > 0 else 0.0
                 zero_vol_hours = int((s_vol <= 0.0).sum())
                 returns_by_inst[name] = s_close.pct_change().dropna()
         except Exception:
@@ -150,13 +162,21 @@ def screen_mainnet_usdc_perpetuals(
         except Exception:
             pass
 
+        bs_row = bs_by_inst.get(name, {})
+        vol_24h_book_usd = float(bs_row.get("volume_usd") or 0.0)
+        est_cost_bps = round(10.0 + float(spread_bps or 10.0) + 2.0 * max(1.5, (2500.0 / max(depth_10bps_usdc, 1.0)) * 10.0), 2)
         candidates.append({
             "instrument_name": name,
             "age_days": round(age_days, 1),
             "age_gte_180d": age_days >= float(min_age_days),
+            "vol_24h_book_usd": round(vol_24h_book_usd, 0),
             "vol_30d_usd": round(vol_30d_usd, 0),
+            "median_daily_usd": round(median_daily_usd, 0),
+            "max_bar_vol_share": round(max_bar_share, 4),
+            "vol_spike_flagged": max_bar_share > 0.25,
             "spread_bps": round(spread_bps, 2) if spread_bps is not None else None,
             "depth_10bps_usdc": round(depth_10bps_usdc, 0),
+            "est_roundtrip_cost_bps": est_cost_bps,
             "funding_std_8h": round(funding_std_8h, 7) if funding_std_8h is not None else None,
             "zero_vol_hours_30d": zero_vol_hours,
         })
@@ -178,7 +198,7 @@ def screen_mainnet_usdc_perpetuals(
                     corrs.append(c)
         row["corr_vs_core10"] = round(float(np.mean(corrs)), 3) if corrs else None
 
-    candidates.sort(key=lambda r: r["vol_30d_usd"], reverse=True)
+    candidates.sort(key=lambda r: (r["median_daily_usd"], r["vol_24h_book_usd"]), reverse=True)
     return candidates[: int(top_n)]
 
 

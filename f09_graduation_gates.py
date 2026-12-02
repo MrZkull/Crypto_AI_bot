@@ -1,0 +1,166 @@
+﻿"""Pre-registered Gate O (Operations) and Gate E (Bayesian Sequential Edge) evaluator for F09."""
+from __future__ import annotations
+
+import math
+from typing import Any, Mapping, Sequence
+
+import numpy as np
+
+
+def evaluate_gate_o_operations(metrics: Mapping[str, Any]) -> dict[str, Any]:
+    """Evaluate Gate O (Operations) required to unlock a loss-capped Mainnet canary."""
+    checks = {
+        "x01_clean_days_gte_14": float(metrics.get("x01_clean_days", 0)) >= 14.0,
+        "f09_forward_days_gte_28": float(metrics.get("f09_forward_days", 0)) >= 28.0,
+        "zero_unprotected_positions": int(metrics.get("unprotected_positions", 1)) == 0,
+        "zero_unreconciled_positions": int(metrics.get("unreconciled_positions", 1)) == 0,
+        "slot_realization_gte_99pct": float(metrics.get("slot_realization_pct", 0.0)) >= 99.0,
+        "shadow_costs_within_budget": bool(metrics.get("shadow_costs_within_budget", False)),
+        "kill_switch_drills_passed": bool(metrics.get("kill_switch_drills_passed", False)),
+        "legal_and_tax_checks_done": bool(metrics.get("legal_and_tax_checks_done", False)),
+    }
+    passed = all(checks.values())
+    return {
+        "gate": "GATE_O_OPERATIONS",
+        "passed": passed,
+        "verdict": "UNLOCK_LOSS_CAPPED_CANARY" if passed else "BLOCKED",
+        "checks": checks,
+        "missing": [k for k, ok in checks.items() if not ok],
+    }
+
+
+def evaluate_gate_e_bayesian_sequential(
+    prospective_shadow_r_multiples: Sequence[float],
+    *,
+    prior_mean_r: float = 0.0,
+    prior_sd_r: float = 0.15,
+    assumed_obs_sd_r: float = 1.20,
+    tier_thresholds: tuple[float, float, float] = (0.80, 0.90, 0.95),
+) -> dict[str, Any]:
+    """Evaluate Gate E (Edge) using prospective Mainnet paper-shadow R-multiples only.
+
+    Uses a conjugate Normal-Normal sequential update with a skeptical prior centered at 0.0R.
+    Never pools Testnet fills or in-sample backtest trades.
+    """
+    vals = [float(x) for x in prospective_shadow_r_multiples if math.isfinite(float(x))]
+    n = len(vals)
+    if n == 0:
+        return {
+            "gate": "GATE_E_BAYESIAN_SEQUENTIAL",
+            "prospective_trades": 0,
+            "sample_mean_r": None,
+            "sample_sd_r": None,
+            "posterior_mean_r": round(prior_mean_r, 6),
+            "posterior_sd_r": round(prior_sd_r, 6),
+            "prob_positive_expectancy": 0.5,
+            "unlocked_tier": 0,
+            "verdict": "CANARY_ONLY_NO_PROSPECTIVE_TRADES",
+        }
+
+    arr = np.asarray(vals, dtype=np.float64)
+    sample_mean = float(np.mean(arr))
+    sample_sd = float(np.std(arr, ddof=1)) if n >= 2 else float(assumed_obs_sd_r)
+    obs_var = max(float(sample_sd if n >= 10 else assumed_obs_sd_r) ** 2, 1e-6)
+    prior_prec = 1.0 / (float(prior_sd_r) ** 2)
+    data_prec = float(n) / obs_var
+
+    post_var = 1.0 / (prior_prec + data_prec)
+    post_sd = math.sqrt(post_var)
+    post_mean = post_var * (prior_prec * float(prior_mean_r) + data_prec * sample_mean)
+    z = post_mean / post_sd if post_sd > 1e-12 else 0.0
+    prob_pos = 0.5 * (1.0 + math.erf(z / math.sqrt(2.0)))
+
+    t1, t2, t3 = tier_thresholds
+    if prob_pos >= t3:
+        tier, verdict = 3, "TIER_3_FULL_SCALE"
+    elif prob_pos >= t2:
+        tier, verdict = 2, "TIER_2_MEDIUM_SCALE"
+    elif prob_pos >= t1:
+        tier, verdict = 1, "TIER_1_INITIAL_SCALE"
+    else:
+        tier, verdict = 0, "HOLD_AT_CANARY_CAP"
+
+    return {
+        "gate": "GATE_E_BAYESIAN_SEQUENTIAL",
+        "prospective_trades": n,
+        "sample_mean_r": round(sample_mean, 5),
+        "sample_sd_r": round(sample_sd, 5),
+        "posterior_mean_r": round(post_mean, 5),
+        "posterior_sd_r": round(post_sd, 5),
+        "prob_positive_expectancy": round(float(prob_pos), 5),
+        "tier_thresholds": {"tier_1": t1, "tier_2": t2, "tier_3": t3},
+        "unlocked_tier": tier,
+        "verdict": verdict,
+    }
+
+
+def build_per_symbol_cost_table_bps(
+    screen_rows: Sequence[Mapping[str, Any]],
+    *,
+    taker_fee_bps_per_side: float = 5.0,
+    min_impact_bps_per_side: float = 1.5,
+    reference_order_usd: float = 2500.0,
+) -> dict[str, float]:
+    """Compute realistic round-trip bps cost per instrument from live orderbook spread and depth."""
+    table: dict[str, float] = {}
+    for row in screen_rows:
+        inst = str(row.get("instrument_name") or "").strip()
+        if not inst:
+            continue
+        spread_bps = float(row.get("spread_bps") or 10.0)
+        depth_10bps = max(float(row.get("depth_10bps_usdc") or 0.0), 1.0)
+        # Linear market-impact proxy scaled to +/-10 bps book depth
+        impact_per_side = max(min_impact_bps_per_side, (reference_order_usd / depth_10bps) * 10.0)
+        round_trip_bps = (2.0 * taker_fee_bps_per_side) + spread_bps + (2.0 * impact_per_side)
+        table[inst] = round(float(round_trip_bps), 2)
+    return table
+
+
+def apply_mainnet_correlation_overlay(
+    planned_entries: Sequence[Mapping[str, Any]],
+    open_positions: Sequence[Mapping[str, Any]],
+    *,
+    max_same_dir_cluster: int = 2,
+    risk_per_trade_pct: float = 0.35,
+    daily_loss_halt_pct: float = 1.5,
+    weekly_loss_halt_pct: float = 3.0,
+    total_dd_halt_pct: float = 8.0,
+    current_daily_dd_pct: float = 0.0,
+    current_weekly_dd_pct: float = 0.0,
+    current_total_dd_pct: float = 0.0,
+) -> dict[str, Any]:
+    """Apply Mainnet capital-ramp overlay outside the frozen F09 strategy spec."""
+    if (
+        current_daily_dd_pct >= daily_loss_halt_pct
+        or current_weekly_dd_pct >= weekly_loss_halt_pct
+        or current_total_dd_pct >= total_dd_halt_pct
+    ):
+        return {
+            "halted": True,
+            "reason": "EXTERNAL_DRAWDOWN_CIRCUIT_BREAKER",
+            "approved_entries": [],
+            "blocked_entries": list(planned_entries),
+        }
+
+    open_counts = {"BUY": 0, "SELL": 0}
+    for pos in open_positions:
+        side = str(pos.get("side") or pos.get("direction") or "").upper()
+        if side in open_counts:
+            open_counts[side] += 1
+
+    approved: list[dict[str, Any]] = []
+    blocked: list[dict[str, Any]] = []
+    for entry in planned_entries:
+        side = str(entry.get("side") or "").upper()
+        if side in open_counts and open_counts[side] >= int(max_same_dir_cluster):
+            blocked.append({**dict(entry), "overlay_reason": f"CLUSTER_CAP_{max_same_dir_cluster}"})
+        else:
+            if side in open_counts:
+                open_counts[side] += 1
+            approved.append({**dict(entry), "overlay_risk_pct": float(risk_per_trade_pct)})
+
+    return {
+        "halted": False,
+        "approved_entries": approved,
+        "blocked_entries": blocked,
+    }

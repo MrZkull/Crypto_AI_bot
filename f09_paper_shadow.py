@@ -46,6 +46,8 @@ def simulate_mainnet_paper_shadow(
     signals: Sequence[Mapping[str, Any]],
     *,
     cost_bps: float = 21.0,
+    cost_bps_by_instrument: Mapping[str, float] | None = None,
+    prospective_clock_start_ms: int | None = None,
     max_hold_bars: int = 48,
     min_trades_for_gate: int = 80,
 ) -> dict[str, Any]:
@@ -68,11 +70,14 @@ def simulate_mainnet_paper_shadow(
     for inst, grp in candles_4h.groupby("instrument_name", sort=False):
         by_inst[str(inst)] = grp.sort_values("timestamp_ms").reset_index(drop=True)
 
-    cost_frac = float(cost_bps) / 10000.0
     for sig in signals:
         inst = str(sig.get("instrument_name", ""))
         side = str(sig.get("side", "")).upper()
         sig_ts = int(sig.get("timestamp_ms", 0))
+        if prospective_clock_start_ms is not None and sig_ts < int(prospective_clock_start_ms):
+            continue
+        inst_cost_bps = float((cost_bps_by_instrument or {}).get(inst, cost_bps))
+        cost_frac = inst_cost_bps / 10000.0
         stop_px = float(sig.get("stop_price", 0.0) or 0.0)
         df = by_inst.get(inst)
         if df is None or side not in ("BUY", "SELL") or stop_px <= 0.0:

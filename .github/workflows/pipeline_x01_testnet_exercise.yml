@@ -53,6 +53,9 @@ jobs:
       - name: Run X01 Exercise Cycle
         env:
           X01_EXECUTION_ACCOUNT_ID: "deribit_testnet_x01"
+          X01_NEON_DSN: ${{ secrets.X01_NEON_DSN }}
+          DERIBIT_TESTNET_X01_CLIENT_ID: ${{ secrets.DERIBIT_TESTNET_X01_CLIENT_ID }}
+          DERIBIT_TESTNET_X01_CLIENT_SECRET: ${{ secrets.DERIBIT_TESTNET_X01_CLIENT_SECRET }}
           DERIBIT_TESTNET_READONLY_CLIENT_ID: ${{ secrets.DERIBIT_TESTNET_READONLY_CLIENT_ID }}
           DERIBIT_TESTNET_READONLY_CLIENT_SECRET: ${{ secrets.DERIBIT_TESTNET_READONLY_CLIENT_SECRET }}
         run: |

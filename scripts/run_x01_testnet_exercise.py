@@ -92,6 +92,45 @@ def plan_x01_exercise_actions(
     }]
 
 
+
+X01_SCENARIO_BUCKETS = (
+    "stop_fill",
+    "tp_fill",
+    "trailing_edit",
+    "partial_fill",
+    "cancel_replace",
+    "crash_after_submit",
+    "crash_after_fill_before_stop",
+    "timeout",
+)
+
+
+def summarize_x01_scenario_coverage(telemetry_path: Path) -> dict[str, Any]:
+    counts = {k: 0 for k in X01_SCENARIO_BUCKETS}
+    stop_breaches = {"unexplained_position": 0, "order_without_ledger": 0, "entry_without_verified_stop": 0}
+    if telemetry_path.exists():
+        for line in telemetry_path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except Exception:
+                continue
+            for ev in rec.get("scenarios_hit") or []:
+                if ev in counts:
+                    counts[ev] += 1
+            for br in rec.get("stop_breaches") or []:
+                if br in stop_breaches:
+                    stop_breaches[br] += 1
+    return {
+        "counts": counts,
+        "uncovered_scenarios": [k for k, v in counts.items() if v == 0],
+        "stop_breaches": stop_breaches,
+        "halt_required": any(v > 0 for v in stop_breaches.values()),
+    }
+
+
 def append_x01_telemetry(path: Path, record: Mapping[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as fh:
@@ -139,6 +178,7 @@ def main(argv: list[str] | None = None) -> int:
             finally:
                 gateway.close()
 
+    result["scenario_coverage"] = summarize_x01_scenario_coverage(Path(args.telemetry_file))
     append_x01_telemetry(Path(args.telemetry_file), result)
     print(json.dumps(result, indent=2, sort_keys=True))
     return 0
