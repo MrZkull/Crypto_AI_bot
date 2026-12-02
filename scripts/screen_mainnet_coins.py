@@ -33,7 +33,13 @@ CORE_10_SYMBOLS = {
 }
 
 
+NON_CRYPTO_BASES = {"EURC", "PAXG", "USDT", "USDC", "USDE"}
+
+
 def _is_rwa_or_non_crypto(inst: dict[str, Any]) -> bool:
+    base = str(inst.get("base_currency") or "").upper()
+    if base in NON_CRYPTO_BASES:
+        return True
     utype = str(inst.get("underlying_type") or "").lower()
     pgroup = str(inst.get("product_group") or "").upper()
     if pgroup == "RWA":
@@ -165,7 +171,7 @@ def screen_mainnet_usdc_perpetuals(
             continue
         corrs = []
         for cs in core_series:
-            aligned = pd.concat([s.rename("a"), cs.rename("b")], axis=1).dropna()
+            aligned = pd.concat([s.rename("a"), cs.rename("b")], axis=1, sort=False).dropna()
             if len(aligned) >= 24:
                 c = float(aligned["a"].corr(aligned["b"]))
                 if math.isfinite(c):
