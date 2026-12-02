@@ -171,12 +171,22 @@ def main(argv: list[str] | None = None) -> int:
     }
 
     if allow_live:
-        client, gateway = _build_readonly_gateway(account_id)
-        if client is not None and gateway is not None:
+        x01_id = (os.getenv("DERIBIT_TESTNET_X01_CLIENT_ID") or os.getenv("DERIBIT_TESTNET_READONLY_CLIENT_ID") or "").strip()
+        x01_sec = (os.getenv("DERIBIT_TESTNET_X01_CLIENT_SECRET") or os.getenv("DERIBIT_TESTNET_READONLY_CLIENT_SECRET") or "").strip()
+        if not (x01_id and x01_sec):
+            result["status"] = "HOLD_MISSING_X01_CREDENTIALS"
+        else:
             try:
-                result["testnet_positions_count"] = len(client.get_positions())
-            finally:
-                gateway.close()
+                from deribit_client import DeribitClient
+                client = DeribitClient(x01_id, x01_sec, testnet=True, auth_scope="trade:read account:read", allow_mutations=False)
+                positions = client.get_positions()
+                result["testnet_positions_count"] = len(positions or [])
+                result["credentials_present"] = True
+                result["status"] = "LIVE_TESTNET_VERIFIED"
+            except Exception as exc:
+                result["credentials_present"] = True
+                result["live_check_error"] = str(exc)
+                result["status"] = "LIVE_TESTNET_CHECK_FAILED"
 
     result["scenario_coverage"] = summarize_x01_scenario_coverage(Path(args.telemetry_file))
     append_x01_telemetry(Path(args.telemetry_file), result)
