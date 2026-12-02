@@ -1,15 +1,12 @@
-# render.yaml — Free cloud deployment config for dashboard API
-# Deploy at: https://render.com (free tier, no credit card needed)
-
+# render.yaml ? Cloud deployment config for read-only monitoring dashboard
 services:
   - type: web
     name: cryptobot-dashboard
-    env: python
+    runtime: python
     buildCommand: pip install -r requirements.txt
     startCommand: gunicorn dashboard:app --bind 0.0.0.0:$PORT --workers 1 --timeout 120
     healthCheckPath: /health
     envVars:
-      # Set these manually in Render before deploying this security change.
       - key: DASHBOARD_AUTH_USERNAME
         sync: false
       - key: DASHBOARD_AUTH_PASSWORD
@@ -18,13 +15,13 @@ services:
         sync: false
       - key: DASHBOARD_READ_ONLY_MODE
         value: "true"
+      - key: GH_PAT_TOKEN
+        sync: false
+      - key: GITHUB_REPO
+        value: "MrZkull/Crypto_AI_bot"
+      - key: GITHUB_BRANCH
+        value: "main"
       - key: TELEGRAM_TOKEN
         sync: false
       - key: TELEGRAM_CHAT_ID
-        sync: false
-      - key: BINANCE_API_KEY
-        sync: false
-      - key: BINANCE_SECRET
-        sync: false
-      - key: CRYPTOPANIC_KEY
         sync: false

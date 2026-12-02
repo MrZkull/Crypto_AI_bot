@@ -1,0 +1,59 @@
+name: CryptoBot AI ? F09 4H Testnet Execution
+
+on:
+  schedule:
+    # Runs 5 minutes after each 4H UTC candle close (00:05, 04:05, 08:05, 12:05, 16:05, 20:05 UTC)
+    - cron: '5 */4 * * *'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Execution mode (dry-run or live-testnet)'
+        required: true
+        default: 'dry-run'
+        type: choice
+        options:
+          - dry-run
+          - live-testnet
+
+permissions:
+  contents: read
+
+concurrency:
+  group: f09-4h-testnet-execution
+  cancel-in-progress: false
+
+jobs:
+  f09-4h-cycle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run F09 4H Testnet Adapter
+        env:
+          DERIBIT_ENVIRONMENT: testnet
+          DERIBIT_BASE_URL: https://test.deribit.com
+          DERIBIT_TESTNET_CLIENT_ID: ${{ secrets.DERIBIT_TESTNET_CLIENT_ID }}
+          DERIBIT_TESTNET_CLIENT_SECRET: ${{ secrets.DERIBIT_TESTNET_CLIENT_SECRET }}
+          DERIBIT_TESTNET_MUTATIONS_ENABLED: "true"
+          CRYPTOBOT_OLD_TESTNET_KEY_REVOKED: "true"
+          CRYPTOBOT_OLD_TESTNET_KEY_AUTH_FAILURE_VERIFIED: "true"
+          EXECUTION_LEDGER_DSN: ${{ secrets.EXECUTION_LEDGER_DSN }}
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          MODE="${{ github.event.inputs.mode || 'dry-run' }}"
+          BACKEND="sqlite"
+          if [ -n "$EXECUTION_LEDGER_DSN" ]; then
+            BACKEND="postgres"
+          fi
+          python scripts/run_f09_testnet_live.py --mode "$MODE" --ledger-backend "$BACKEND" --refresh-live-candles
