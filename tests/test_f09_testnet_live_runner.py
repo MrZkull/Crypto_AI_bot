@@ -1,0 +1,402 @@
+"""End-to-end tests for Stage 8 F09 live runner: candle guards, trailing ratchets, telemetry & gateway."""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from decimal import Decimal
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+import trade_executor
+from deribit_execution_gateway import create_deribit_execution_gateway
+from exchange_reliability import CircuitBreaker, ExecutionLedger
+from scripts import run_f09_testnet_live as f09_live
+
+
+def test_coordinator_gate_enabled_but_environment_remains_fail_closed(monkeypatch):
+    assert trade_executor.ORDER_LIFECYCLE_COORDINATOR_INTEGRATED is True
+    monkeypatch.delenv("DERIBIT_TESTNET_MUTATIONS_ENABLED", raising=False)
+    monkeypatch.delenv("DERIBIT_TESTNET_MUTATION_ACK", raising=False)
+    assert trade_executor._deribit_testnet_mutations_enabled() is False
+    assert trade_executor._execution_allows_new_entries() is False
+    assert trade_executor._execution_allows_management() is False
+
+
+def test_sanitize_closed_4h_candles_drops_forming_bar_and_flags_gaps():
+    base_ts = 1_700_000_000_000
+    step = f09_live.FOUR_HOURS_MS
+    # ETH has 3 closed bars + 1 forming bar; XRP has a 2-bar gap
+    df = pd.DataFrame([
+        {"instrument_name": "ETH_USDC-PERPETUAL", "timestamp_ms": base_ts + 0 * step, "open": 1, "high": 2, "low": 1, "close": 2, "volume": 10},
+        {"instrument_name": "ETH_USDC-PERPETUAL", "timestamp_ms": base_ts + 1 * step, "open": 2, "high": 3, "low": 2, "close": 3, "volume": 10},
+        {"instrument_name": "ETH_USDC-PERPETUAL", "timestamp_ms": base_ts + 2 * step, "open": 3, "high": 4, "low": 3, "close": 4, "volume": 10},
+        {"instrument_name": "ETH_USDC-PERPETUAL", "timestamp_ms": base_ts + 3 * step, "open": 4, "high": 5, "low": 4, "close": 5, "volume": 10},
+        {"instrument_name": "XRP_USDC-PERPETUAL", "timestamp_ms": base_ts + 0 * step, "open": 1, "high": 2, "low": 1, "close": 2, "volume": 10},
+        {"instrument_name": "XRP_USDC-PERPETUAL", "timestamp_ms": base_ts + 2 * step, "open": 2, "high": 3, "low": 2, "close": 3, "volume": 10},
+    ])
+    now_ms = base_ts + 3 * step + 60_000  # bar 3 is still forming
+    clean, rejected = f09_live.sanitize_closed_4h_candles(df, now_utc_ms=now_ms)
+    assert "XRP_USDC-PERPETUAL" in rejected and rejected["XRP_USDC-PERPETUAL"] == "CANDLE_GAP_DETECTED"
+    eth = clean[clean["instrument_name"] == "ETH_USDC-PERPETUAL"]
+    assert len(eth) == 3
+    assert int(eth["timestamp_ms"].max()) == base_ts + 2 * step
+
+
+def test_f09_trailing_stop_ratchets_monotonically_for_buy_and_sell():
+    spec = f09_live.load_f09_spec()
+    assert f09_live.compute_f09_trailing_stop_update(
+        side="BUY", entry_price=100.0, current_stop_price=96.0, bar_high=102.0, bar_low=99.0, atr=2.0, spec=spec
+    ) == 97.0
+    assert f09_live.compute_f09_trailing_stop_update(
+        side="BUY", entry_price=100.0, current_stop_price=97.0, bar_high=103.5, bar_low=100.0, atr=2.0, spec=spec
+    ) == 100.0
+    assert f09_live.compute_f09_trailing_stop_update(
+        side="BUY", entry_price=100.0, current_stop_price=100.0, bar_high=101.0, bar_low=99.5, atr=2.0, spec=spec
+    ) is None
+
+
+class _FakeTestnetClient:
+    def __init__(self, gateway):
+        self.gateway = gateway
+        self.allow_mutations = True
+        self.base = "https://test.deribit.com/api/v2"
+        self.orders_placed = []
+        self.stops_placed = []
+        self.protections = []
+        self.stop_edits = []
+        self._last_entry_amount = 0.0
+        self._positions = []
+        self._open_orders = []
+
+    def is_venue_locked(self, currency="USDC"):
+        return False
+
+    def get_risk_capital_snapshot(self):
+        return {
+            "entry_enabled": True,
+            "risk_equity": 1000.0,
+            "risk_currency": "USDC",
+            "available_funds": 1000.0,
+            "available_funds_currency": "USDC",
+            "margin_mode": "segregated",
+        }
+
+    def get_positions(self):
+        return list(self._positions)
+
+    def get_all_open_orders(self):
+        return list(self._open_orders)
+
+    def get_tradeable(self):
+        return ["ETHUSDT"]
+
+    def get_instrument_name(self, symbol):
+        return "ETH_USDC-PERPETUAL" if symbol == "ETHUSDT" else "BTC_USDC-PERPETUAL"
+
+    def get_instrument_info(self, symbol):
+        return {
+            "instrument_name": self.get_instrument_name(symbol),
+            "min_trade_amount": 0.001,
+            "max_trade_amount": 1000.0,
+            "tick_size": 0.05,
+            "taker_commission": 0.00035,
+        }
+
+    def get_min_trade_amount(self, symbol):
+        return 0.001
+
+    def get_tick_size(self, symbol, price=None):
+        return 0.05
+
+    def round_price(self, symbol, price):
+        return round(round(price / 0.05) * 0.05, 2)
+
+    def get_live_price(self, symbol):
+        return 2120.0
+
+    def get_funding_rate(self, symbol):
+        return 0.0001
+
+    def get_order_book_spread(self, symbol):
+        return {"best_bid": 2119.95, "best_ask": 2120.05, "spread_pct": 0.00005, "is_wide": False}
+
+    def get_user_trades_by_order(self, order_id, *, historical=False, strict=True):
+        return [{
+            "trade_id": "t_f09_1",
+            "order_id": order_id,
+            "instrument_name": "ETH_USDC-PERPETUAL",
+            "direction": "buy",
+            "amount": self._last_entry_amount,
+            "price": 2120.42,
+            "fee": round(self._last_entry_amount * 2120.42 * 0.00035, 6),
+            "fee_currency": "USDC",
+        }]
+
+    def place_market_order(self, symbol, side, amount, reduce_only=False, *, client_label=None):
+        self._last_entry_amount = amount
+        body = {
+            "instrument_name": "ETH_USDC-PERPETUAL",
+            "amount": amount,
+            "type": "limit",
+            "price": 2124.0,
+            "time_in_force": "immediate_or_cancel",
+            "label": client_label,
+            "reduce_only": reduce_only,
+        }
+        res = self.gateway.dispatch_mutation(
+            "/private/buy",
+            body,
+            lambda: {
+                "order": {
+                    "order_id": "oid_entry_f09_1",
+                    "order_state": "filled",
+                    "filled_amount": amount,
+                    "average_price": 2120.42,
+                }
+            },
+        )
+        self.orders_placed.append(res)
+        return res
+
+    def place_stop_loss(self, symbol, side, amount, stop_price, *, client_label=None):
+        body = {
+            "instrument_name": "ETH_USDC-PERPETUAL",
+            "amount": amount,
+            "type": "stop_market",
+            "trigger_price": stop_price,
+            "trigger": "mark_price",
+            "reduce_only": True,
+            "label": client_label,
+        }
+        res = self.gateway.dispatch_mutation(
+            "/private/sell",
+            body,
+            lambda: {
+                "order": {
+                    "order_id": "oid_stop_f09_1",
+                    "order_state": "untriggered",
+                    "filled_amount": 0.0,
+                }
+            },
+        )
+        self.stops_placed.append(res)
+        return res
+
+    def edit_stop_loss_trigger(self, symbol, order_id, side, stop_price, *, client_label, expected_current_stop_price):
+        self.stop_edits.append((symbol, order_id, stop_price))
+        return {"order": {"order_id": order_id, "trigger_price": stop_price, "amount": 0.05, "filled_amount": 0.0}}
+
+    def confirm_execution_protection(self, **kwargs):
+        self.protections.append(kwargs)
+        return self.gateway.confirm_protection(
+            entry_client_order_id=kwargs["entry_client_order_id"],
+            stop_client_order_id=kwargs["stop_client_order_id"],
+            protective_order_id=kwargs["protective_order_id"],
+            protected_quantity=kwargs["protected_quantity"],
+            live_signed_position=kwargs["protected_quantity"],
+            evidence=kwargs.get("evidence"),
+        )
+
+
+def test_execute_f09_testnet_cycle_entries_and_telemetry(tmp_path: Path):
+    spec = f09_live.load_f09_spec()
+    n = 1150
+    ts = np.arange(n, dtype=np.int64) * f09_live.FOUR_HOURS_MS + 1_700_000_000_000
+    btc_close = np.linspace(40000.0, 65000.0, n)
+    eth_close = np.linspace(2000.0, 2040.0, n)
+    eth_close[-1] = 2120.0
+
+    c4 = pd.concat([
+        pd.DataFrame({
+            "instrument_name": ["BTC_USDC-PERPETUAL"] * n,
+            "timestamp_ms": ts,
+            "open": btc_close * 0.995,
+            "high": btc_close * 1.012,
+            "low": btc_close * 0.988,
+            "close": btc_close,
+            "volume": np.full(n, 1000.0),
+        }),
+        pd.DataFrame({
+            "instrument_name": ["ETH_USDC-PERPETUAL"] * n,
+            "timestamp_ms": ts,
+            "open": eth_close * 0.995,
+            "high": eth_close * 1.012,
+            "low": eth_close * 0.988,
+            "close": eth_close,
+            "volume": np.full(n, 2000.0),
+        }),
+    ], ignore_index=True)
+
+    fh = pd.concat([
+        pd.DataFrame({"instrument_name": ["BTC_USDC-PERPETUAL"] * n, "timestamp_ms": ts, "interest_1h": np.zeros(n), "interest_8h": np.zeros(n)}),
+        pd.DataFrame({"instrument_name": ["ETH_USDC-PERPETUAL"] * n, "timestamp_ms": ts, "interest_1h": np.zeros(n), "interest_8h": np.zeros(n)}),
+    ], ignore_index=True)
+
+    ledger = ExecutionLedger(":memory:", require_writer_fence=True)
+    gateway = create_deribit_execution_gateway(
+        ledger, CircuitBreaker(), account_id="acct_test", owner_id="owner_test", close_ledger=True
+    )
+    client = _FakeTestnetClient(gateway)
+    gateway.bind_exchange_client(client)
+    telemetry_file = tmp_path / "f09_telemetry.jsonl"
+    now = datetime.fromtimestamp((int(ts[-1]) + f09_live.FOUR_HOURS_MS + 60_000) / 1000.0, tz=timezone.utc)
+
+    try:
+        res = f09_live.execute_f09_testnet_cycle(
+            client=client,
+            gateway=gateway,
+            candles_4h=c4,
+            funding_hourly=fh,
+            spec=spec,
+            tier_cap_usdc=Decimal("500"),
+            macro_calendar_events=[],
+            allow_live_orders=True,
+            now_utc=now,
+            telemetry_path=telemetry_file,
+        )
+        assert res["status"] == "COMPLETED"
+        assert len(res["executed_entries"]) == 1
+        assert res["executed_entries"][0]["execution_status"] == "PROTECTED_LIVE_TESTNET"
+        summary = f09_live.summarize_f09_forward_telemetry(telemetry_file)
+        assert summary["cycles"] == 1
+        assert summary["executed_entries"] == 1
+        assert summary["mean_entry_slippage_bps"] is not None
+    finally:
+        gateway.close()
+
+
+def test_ratchet_open_position_stops_edits_and_reverifies():
+    spec = f09_live.load_f09_spec()
+    class _DummyGateway:
+        def __init__(self):
+            self.reverified = []
+        def reverify_protective_stop_after_edit(self, client, order):
+            self.reverified.append(order)
+
+    gw = _DummyGateway()
+    client = _FakeTestnetClient(gw)
+    client._open_orders = [{
+        "order_id": "oid_stop_1",
+        "instrument_name": "ETH_USDC-PERPETUAL",
+        "order_type": "stop_market",
+        "reduce_only": True,
+        "direction": "sell",
+        "trigger_price": 1960.0,
+        "label": "f09s_eth_1",
+    }]
+    positions = [{
+        "instrument_name": "ETH_USDC-PERPETUAL",
+        "size": 0.05,
+        "direction": "buy",
+        "average_price": 2000.0,
+    }]
+    bars = {"ETH_USDC-PERPETUAL": {"high": 2080.0, "low": 2010.0, "close": 2070.0, "atr": 20.0}}
+    updates = f09_live.ratchet_open_position_stops(
+        client=client, gateway=gw, positions=positions, latest_bar_by_inst=bars, spec=spec, allow_live_orders=True
+    )
+    assert len(updates) == 1
+    assert updates[0]["status"] == "EDITED_AND_REVERIFIED"
+    assert updates[0]["target_stop"] == 2030.0
+    assert len(gw.reverified) == 1
+
+
+def test_render_config_and_dashboard_fail_closed_auth(monkeypatch):
+    render_path = f09_live.REPO / "render.yaml"
+    assert render_path.is_file()
+    render_text = render_path.read_text(encoding="utf-8")
+    assert "0.0.0.0:$PORT" in render_text
+    assert "/health" in render_text
+    assert 'DASHBOARD_READ_ONLY_MODE' in render_text
+
+    import dashboard
+    monkeypatch.delenv("DASHBOARD_AUTH_USERNAME", raising=False)
+    monkeypatch.delenv("DASHBOARD_AUTH_PASSWORD", raising=False)
+    monkeypatch.delenv("DASHBOARD_PUBLIC_ORIGIN", raising=False)
+    client = dashboard.app.test_client()
+
+    health_unauth = client.get("/health")
+    assert health_unauth.status_code == 503
+
+    api_unauth = client.get("/api/status")
+    assert api_unauth.status_code == 503
+
+    monkeypatch.setenv("DASHBOARD_AUTH_USERNAME", "operator")
+    monkeypatch.setenv("DASHBOARD_AUTH_PASSWORD", "x" * 24)
+    monkeypatch.setenv("DASHBOARD_PUBLIC_ORIGIN", "https://cryptobot-dashboard.onrender.com")
+    assert client.get("/health").status_code == 200
+    assert client.get("/api/status").status_code == 401
+
+
+def test_per_instrument_lock_allows_eth_when_only_hbar_is_locked():
+    from deribit_client import DeribitClient
+    dummy = object.__new__(DeribitClient)
+    dummy.get_platform_status = lambda: {
+        "locked": "partial",
+        "locked_currencies": [],
+        "locked_indices": ["hbar_usdc"],
+    }
+    assert dummy.is_venue_locked("USDC", instrument_name="HBAR_USDC-PERPETUAL") is True
+    assert dummy.is_venue_locked("USDC", instrument_name="ETH_USDC-PERPETUAL") is False
+    assert dummy.is_venue_locked("USDC", instrument_name="BTC_USDC-PERPETUAL") is False
+
+
+def test_attended_harness_preflight_scopes_partial_lock_to_target_symbols():
+    from scripts import deribit_testnet_attended_harness as harness
+    assert "instrument_name=client.get_instrument_name(sym)" in Path(harness.__file__).read_text(encoding="utf-8")
+
+
+def test_attended_harness_quarantined_instruments_ignores_locked_legacy_position():
+    from scripts import deribit_testnet_attended_harness as harness
+    positions = [
+        {"instrument_name": "SUI_USDC-PERPETUAL", "size": "21.5", "direction": "buy"},
+        {"instrument_name": "ETH_USDC-PERPETUAL", "size": "0.02", "direction": "buy"},
+    ]
+    assert len(harness._nonzero_position_rows(positions)) == 2
+    filtered = harness._nonzero_position_rows(positions, quarantined_instruments={"SUI_USDC-PERPETUAL"})
+    assert len(filtered) == 1
+    assert filtered[0]["instrument_name"] == "ETH_USDC-PERPETUAL"
+
+
+def test_platform_status_retries_transient_error_then_succeeds():
+    from deribit_client import DeribitClient
+    dummy = object.__new__(DeribitClient)
+    calls = {"n": 0}
+    def flaky_get(path, params=None):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("10028 too_many_requests")
+        return {"locked": "partial", "locked_currencies": [], "locked_indices": ["hbar_usdc"]}
+    dummy._get = flaky_get
+    assert dummy.is_venue_locked("USDC", instrument_name="BTC_USDC-PERPETUAL") is False
+    assert calls["n"] == 2
+
+
+def test_platform_status_succeeds_even_when_read_breaker_is_open():
+    from deribit_client import DeribitClient
+    dummy = object.__new__(DeribitClient)
+    class OpenBreaker:
+        def allow_read(self):
+            return False
+    dummy._get_read_breaker = lambda: OpenBreaker()
+    dummy._rpc_transport = lambda path, params=None, access_token=None: {
+        "locked": "partial",
+        "locked_currencies": [],
+        "locked_indices": ["hbar_usdc"],
+    }
+    assert dummy.is_venue_locked("USDC", instrument_name="BTC_USDC-PERPETUAL") is False
+
+
+def test_non_transport_validation_error_does_not_trip_read_breaker():
+    import pytest
+    from deribit_client import DeribitClient
+    dummy = object.__new__(DeribitClient)
+    dummy.allow_mutations = False
+    dummy.base = "https://test.deribit.com/api/v2"
+    def reject_locked(path, params=None, access_token=None):
+        raise ValueError("CRITICAL: Instrument ALGO_USDC-PERPETUAL state='locked', expected 'open'.")
+    dummy._rpc_transport = reject_locked
+    for _ in range(5):
+        with pytest.raises(ValueError):
+            dummy._get("/public/get_instrument", {"instrument_name": "ALGO_USDC-PERPETUAL"})
+    assert dummy._get_read_breaker().allow_read() is True

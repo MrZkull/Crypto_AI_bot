@@ -16,6 +16,8 @@ services:
         sync: false
       - key: DASHBOARD_PUBLIC_ORIGIN
         sync: false
+      - key: DASHBOARD_READ_ONLY_MODE
+        value: "true"
       - key: TELEGRAM_TOKEN
         sync: false
       - key: TELEGRAM_CHAT_ID
