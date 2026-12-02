@@ -1,4 +1,4 @@
-﻿CREATE TABLE IF NOT EXISTS f09_forward_cycles (
+CREATE TABLE IF NOT EXISTS f09_forward_cycles (
     cycle_id TEXT PRIMARY KEY,
     account_id TEXT NOT NULL,
     spec_id TEXT NOT NULL,
