@@ -61,7 +61,9 @@ def test_login_page_and_negative_security_scenarios(monkeypatch):
     body = r_ok.get_json()
     assert body["ok"] is True
     assert body["redirect"] == "/"  # Open redirect sanitized to '/'
-    assert "HttpOnly" in r_ok.headers.get("Set-Cookie", "")
+    cookies_joined = " ".join(r_ok.headers.getlist("Set-Cookie"))
+    assert "cb_dash_session=" in cookies_joined
+    assert "HttpOnly" in cookies_joined
 
     # Authenticated session cookie grants access to protected endpoints
     assert client.get("/api/model_health").status_code == 200
