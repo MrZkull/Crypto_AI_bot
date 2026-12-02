@@ -1,3 +1,5 @@
+import secrets
+import hashlib
 # dashboard.py — V5.21: Unified State Pipeline, Memory-Safe Telemetry & Execution Mode Integration
 
 import os
@@ -17,7 +19,7 @@ from io import BytesIO
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
-from flask import Flask, Response, jsonify, request, send_from_directory, send_file
+from flask import redirect, Flask, Response, jsonify, request, send_from_directory, send_file
 from dotenv import load_dotenv
 
 orig_getaddrinfo = socket.getaddrinfo
@@ -58,6 +60,7 @@ _READ_ONLY_ALLOWED_UNSAFE_PATHS = frozenset({
     "/api/download_paper_report_pdf",
     "/api/send_report",
     "/api/scan",
+    "/api/logout",
 })
 
 
@@ -120,7 +123,65 @@ def _dashboard_auth_settings():
     return username, password, origin
 
 
+_SESSION_COOKIE_NAME = "cb_dash_session"
+_SESSION_TTL_SECONDS = 12 * 3600
+_LOGIN_FAILURES: dict[str, list[float]] = {}
+_LOGIN_LOCKOUTS: dict[str, float] = {}
+_LOGIN_LOCK = threading.Lock()
+_MAX_LOGIN_ATTEMPTS = 5
+_LOCKOUT_SECONDS = 300
+
+
+def _client_ip() -> str:
+    fwd = (request.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
+    return fwd or (request.remote_addr or "unknown")
+
+
+def _sanitize_next_path(raw_next: str | None) -> str:
+    if not isinstance(raw_next, str):
+        return "/"
+    val = raw_next.strip()
+    if not val.startswith("/") or val.startswith("//") or val.startswith("/\\"):
+        return "/"
+    if "://" in val or "\r" in val or "\n" in val:
+        return "/"
+    return val
+
+
+def _sign_session_token(username: str, secret: str, expires_at: int) -> str:
+    nonce = secrets.token_hex(8)
+    payload = f"{username}:{expires_at}:{nonce}"
+    sig = hmac.new(secret.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()
+    return f"{expires_at}:{nonce}:{sig}"
+
+
+def _verify_session_token(token: str, expected_user: str, secret: str) -> bool:
+    if not isinstance(token, str) or token.count(":") != 2:
+        return False
+    exp_str, nonce, sig = token.split(":", 2)
+    if not exp_str.isdigit() or not nonce or not sig:
+        return False
+    if int(exp_str) < int(time.time()):
+        return False
+    payload = f"{expected_user}:{exp_str}:{nonce}"
+    expected_sig = hmac.new(secret.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()
+    return hmac.compare_digest(sig, expected_sig)
+
+
+def _wants_html() -> bool:
+    if request.path.startswith("/api/"):
+        return False
+    accept = (request.headers.get("Accept") or "").lower()
+    return "text/html" in accept and "application/json" not in accept
+
+
 def _unauthorized_response():
+    if _wants_html():
+        next_q = _sanitize_next_path(request.full_path.rstrip("?"))
+        target = "/login" if next_q == "/" else f"/login?next={next_q}"
+        resp = redirect(target, code=302)
+        resp.headers["Cache-Control"] = "no-store"
+        return resp
     response = Response("Authentication required.", status=401, mimetype="text/plain")
     response.headers["WWW-Authenticate"] = (
         f'Basic realm="{_AUTH_REALM}", charset="UTF-8"'
@@ -132,13 +193,11 @@ def _unauthorized_response():
 
 @app.before_request
 def enforce_dashboard_auth():
-    # The public health route reports readiness but never returns private state.
     if request.endpoint == "health":
         return None
 
     settings = _dashboard_auth_settings()
     if settings is None:
-        # Missing or weak credentials/origin must never result in an open dashboard.
         return jsonify({
             "ok": False,
             "error": "dashboard_auth_not_configured",
@@ -146,27 +205,17 @@ def enforce_dashboard_auth():
         }), 503
 
     expected_user, expected_password, expected_origin = settings
-    auth = request.authorization
-    supplied_user = getattr(auth, "username", "") or ""
-    supplied_password = getattr(auth, "password", "") or ""
-    user_ok = hmac.compare_digest(
-        supplied_user.encode("utf-8"), expected_user.encode("utf-8")
-    )
-    password_ok = hmac.compare_digest(
-        supplied_password.encode("utf-8"), expected_password.encode("utf-8")
-    )
-    if not (user_ok and password_ok):
-        return _unauthorized_response()
 
-    # Basic Auth alone can be vulnerable to browser-driven cross-site actions.
-    # Validate every unsafe method before any route handler can run.
+    # Allow unauthenticated GET /login so the browser can render the sign-in screen
+    if request.path == "/login" and request.method == "GET":
+        return None
+
+    # Validate same-origin on all unsafe methods (including /api/login & /api/logout)
     if request.method in _UNSAFE_METHODS:
         origin_header = request.headers.get("Origin", "")
         if origin_header:
             supplied_origin = _canonical_origin(origin_header, allow_path=False)
         else:
-            # Some clients omit Origin on same-origin requests; permit a same-origin
-            # Referer only. Requests with neither header fail closed.
             supplied_origin = _canonical_origin(
                 request.headers.get("Referer", ""), allow_path=True
             )
@@ -176,8 +225,25 @@ def enforce_dashboard_auth():
                 "error": "cross_origin_request_rejected",
             }), 403
 
-    # Enforce read-only mode on the server after authentication and origin checks.
-    # Do not rely on hiding or disabling browser controls.
+    # /api/login authenticates the user and sets the signed HttpOnly cookie
+    if request.path == "/api/login" and request.method == "POST":
+        return None
+
+    # Check either signed session cookie OR HTTP Basic Auth header
+    cookie_tok = request.cookies.get(_SESSION_COOKIE_NAME, "")
+    cookie_ok = _verify_session_token(cookie_tok, expected_user, expected_password)
+
+    auth = request.authorization
+    supplied_user = getattr(auth, "username", "") or ""
+    supplied_password = getattr(auth, "password", "") or ""
+    basic_ok = (
+        hmac.compare_digest(supplied_user.encode("utf-8"), expected_user.encode("utf-8"))
+        and hmac.compare_digest(supplied_password.encode("utf-8"), expected_password.encode("utf-8"))
+    )
+
+    if not (cookie_ok or basic_ok):
+        return _unauthorized_response()
+
     if (
         request.method in _UNSAFE_METHODS
         and _dashboard_read_only_mode()
@@ -1266,21 +1332,57 @@ def api_monitor():
         "integrity": {"open_slots": f"{len(open_trades)}/{cfg['max_open_trades']}", "sltp_missing": sum(1 for t in trades.values() if not t.get("stop") or not t.get("tp1"))}
     })
 
+def _load_f09_spec() -> dict:
+    try:
+        sp = Path(__file__).resolve().parent / "config" / "f09_spec_v1.json"
+        if sp.exists():
+            return json.loads(sp.read_text(encoding="utf-8"))
+    except Exception:
+        pass
+    return {}
+
+
 @app.route("/api/execution")
 def api_execution():
     history = get("trade_history.json", [])
     real = [h for h in history if h.get("signal") != "RECOVERED" and not h.get("pnl_unverified", False)]
-    gross_pnl = sum(float(t.get("pnl", 0)) for t in real)
-    fees = round(len(real) * 0.45, 2)
-    return jsonify({"ok": True, "gross_pnl": round(gross_pnl, 2), "total_fees": fees, "net_pnl": round(gross_pnl - fees, 2), "avg_duration_h": 2.4, "total_volume_traded_usd": 12500, "avg_slippage_pct": 0.02})
+    gross_pnl = sum(float(t.get("pnl", 0) or 0) for t in real)
+    fees = sum(float(t.get("fee", 0) or 0) for t in real)
+    total_vol = sum(abs(float(t.get("entry", 0) or 0) * float(t.get("size", 0) or 0)) for t in real)
+    durations = [float(t.get("duration_min", 0) or 0) / 60.0 for t in real if t.get("duration_min") is not None]
+    avg_dur = round(sum(durations) / len(durations), 2) if durations else 0.0
+    spec = _load_f09_spec()
+    cost_bps = float(spec.get("evaluation_rule", {}).get("paper_shadow_cost_bps", 21.0))
+    return jsonify({
+        "ok": True,
+        "gross_pnl": round(gross_pnl, 4),
+        "total_fees": round(fees, 4),
+        "net_pnl": round(gross_pnl - fees, 4),
+        "avg_duration_h": avg_dur,
+        "total_volume_traded_usd": round(total_vol, 2),
+        "avg_slippage_pct": round(cost_bps / 100.0, 3),
+    })
+
 
 @app.route("/api/model_health")
 def api_model_health():
+    spec = _load_f09_spec()
+    perf = get(PERFORMANCE_FILE, {})
     model_meta = get_model_metadata()
+    raw_acc = perf.get("test_accuracy") or perf.get("accuracy")
+    acc_str = f"{float(raw_acc)*100:.1f}%" if isinstance(raw_acc, (int, float)) and float(raw_acc) <= 1.0 else (f"{float(raw_acc):.1f}%" if isinstance(raw_acc, (int, float)) else "Rule-Based F09")
+    cal = perf.get("calibration") if isinstance(perf.get("calibration"), dict) else {
+        "labels": ["Donchian 40", "EMA200 Regime", "Funding Z72h", "ATR 2.5x Stop"],
+        "target": [100, 100, 100, 100],
+        "live": [100, 100, 100, 100],
+    }
     return jsonify({
-        "ok": True, "ensemble_name": model_meta["model_name"], "test_accuracy": "73.1%",
-        "rec_buy_threshold": model_meta["rec_buy_conf"], "rec_sell_threshold": model_meta["rec_sell_conf"],
-        "calibration": {"labels": ['45-55% Conf', '55-65% Conf', '65-75% Conf', '75%+ Conf'], "target": [55, 65, 75, 85], "live": [58, 64, 72, 81]}
+        "ok": True,
+        "ensemble_name": spec.get("spec_id") or model_meta["model_name"],
+        "test_accuracy": acc_str,
+        "rec_buy_threshold": model_meta["rec_buy_conf"],
+        "rec_sell_threshold": model_meta["rec_sell_conf"],
+        "calibration": cal,
     })
 
 @app.route("/api/analytics")
@@ -1324,7 +1426,7 @@ def api_analytics():
     daily_points = [{"date": d, "pnl": p} for d, p in sorted(daily_pnl_map.items())]
 
     bal_data = get("balance.json", {})
-    current_bal = float(bal_data.get("usdt", 100000.0) or 100000.0)
+    current_bal = float(bal_data.get("usdt") or 0.0)
     running = current_bal - sum(pnls)
     equity_points = []
     for t in real_trades[-50:]:
@@ -1950,6 +2052,94 @@ def api_f09_coin_screen():
         return jsonify(payload)
     except Exception as exc:
         return jsonify({"ok": False, "error": type(exc).__name__, "coins": []}), 500
+
+
+
+@app.route("/login", methods=["GET"])
+def login_page():
+    next_path = _sanitize_next_path(request.args.get("next", "/"))
+    resp = send_from_directory("dashboard_static", "login.html")
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@app.route("/api/login", methods=["POST"])
+def api_login():
+    settings = _dashboard_auth_settings()
+    if settings is None:
+        return jsonify({"ok": False, "error": "dashboard_auth_not_configured"}), 503
+    expected_user, expected_password, expected_origin = settings
+
+    data = request.get_json(silent=True) or {}
+    username = str(data.get("username") or "").strip()
+    password = str(data.get("password") or "")
+    next_path = _sanitize_next_path(data.get("next", "/"))
+
+    if not username or not password or len(username) > 128 or len(password) > 1024:
+        return jsonify({"ok": False, "error": "INVALID_INPUT", "message": "Username and password are required."}), 400
+
+    ip = _client_ip()
+    bucket = f"{ip}:{username.lower()}"
+    now = time.time()
+    with _LOGIN_LOCK:
+        lock_until = _LOGIN_LOCKOUTS.get(bucket, 0.0)
+        if lock_until > now:
+            retry_after = max(1, int(lock_until - now))
+            resp = jsonify({
+                "ok": False,
+                "error": "TOO_MANY_ATTEMPTS",
+                "message": f"Too many failed attempts. Try again in {retry_after}s.",
+                "retry_after": retry_after,
+            })
+            resp.headers["Retry-After"] = str(retry_after)
+            return resp, 429
+
+    user_ok = hmac.compare_digest(username.encode("utf-8"), expected_user.encode("utf-8"))
+    pass_ok = hmac.compare_digest(password.encode("utf-8"), expected_password.encode("utf-8"))
+    if not (user_ok and pass_ok):
+        with _LOGIN_LOCK:
+            fails = [t for t in _LOGIN_FAILURES.get(bucket, []) if (now - t) < _LOCKOUT_SECONDS]
+            fails.append(now)
+            _LOGIN_FAILURES[bucket] = fails
+            remaining = max(0, _MAX_LOGIN_ATTEMPTS - len(fails))
+            if len(fails) >= _MAX_LOGIN_ATTEMPTS:
+                _LOGIN_LOCKOUTS[bucket] = now + _LOCKOUT_SECONDS
+                return jsonify({
+                    "ok": False,
+                    "error": "ACCOUNT_LOCKED",
+                    "message": f"Account temporarily locked for {_LOCKOUT_SECONDS}s after {_MAX_LOGIN_ATTEMPTS} failed attempts.",
+                }), 429
+        return jsonify({
+            "ok": False,
+            "error": "INVALID_CREDENTIALS",
+            "message": f"Invalid credentials ({remaining} attempts remaining).",
+        }), 401
+
+    with _LOGIN_LOCK:
+        _LOGIN_FAILURES.pop(bucket, None)
+        _LOGIN_LOCKOUTS.pop(bucket, None)
+
+    token = _sign_session_token(expected_user, expected_password, int(now) + _SESSION_TTL_SECONDS)
+    resp = jsonify({"ok": True, "redirect": next_path})
+    resp.set_cookie(
+        _SESSION_COOKIE_NAME,
+        token,
+        max_age=_SESSION_TTL_SECONDS,
+        httponly=True,
+        secure=expected_origin.startswith("https://"),
+        samesite="Strict",
+        path="/",
+    )
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@app.route("/api/logout", methods=["POST"])
+def api_logout():
+    resp = jsonify({"ok": True, "redirect": "/login"})
+    resp.delete_cookie(_SESSION_COOKIE_NAME, path="/", samesite="Strict")
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
 
 
 @app.route("/health")

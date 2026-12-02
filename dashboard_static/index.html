@@ -8,7 +8,15 @@
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
 <!-- Chart.js v4 + Hammer.js + Zoom Plugin -->
-<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js">
+async function logoutDashboard() {
+  try {
+    await fetch('/api/logout', { method: 'POST', headers: { 'Content-Type': 'application/json' } });
+  } catch (e) {}
+  window.location.assign('/login');
+}
+
+</script>
 <script src="https://cdn.jsdelivr.net/npm/hammerjs@2.0.8/hammer.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/chartjs-plugin-zoom@2.0.1/dist/chartjs-plugin-zoom.min.js"></script>
 <style>
@@ -680,6 +688,9 @@ nav {
   </div>
   
   <div class="sidebar-bottom">
+    <button id="logoutBtn" onclick="logoutDashboard()" class="fbtn" style="width:100%;display:flex;align-items:center;justify-content:center;gap:8px;padding:8px 10px;border-color:var(--red);color:var(--red);font-weight:700;">
+      <span>Sign Out</span>
+    </button>
     <button id="themeToggleBtn" onclick="toggleTheme()" class="fbtn" style="width:100%;display:flex;align-items:center;justify-content:center;gap:8px;padding:8px 10px;">
       <span id="themeIcon">☀️</span> <span id="themeLabel">Light Mode</span>
     </button>
@@ -1335,7 +1346,7 @@ nav {
     
     <div class="mon-card" style="margin-bottom:16px;">
       <div class="mon-card-hd">
-        <span class="mon-card-title">🔒 Probation Tracker (+10.0% Confidence Premium Required)</span>
+        <span class="mon-card-title">🔒 F09 Universe Eligibility & Quarantine Tracker (180d Age ? Top-10 Liquidity ? 2.5x ATR Stop)</span>
         <div style="display:flex;align-items:center;gap:8px;">
           <select id="benchCoinSelect" class="fselect" style="max-width:140px;">
             <option value="">Select Coin...</option>
