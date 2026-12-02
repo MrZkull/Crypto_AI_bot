@@ -151,7 +151,7 @@ def refresh_live_4h_candles(
     *,
     instruments: Sequence[str],
     now_utc_ms: int,
-    lookback_bars: int = 12,
+    lookback_bars: int = 120,
 ) -> pd.DataFrame:
     """Fetch recent 4h bars from Deribit public API and merge onto archive history."""
     import time as _time
