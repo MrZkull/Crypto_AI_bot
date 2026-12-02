@@ -211,11 +211,13 @@ def refresh_live_4h_candles(
     if not fetched_frames:
         return base_candles_4h
     merged = pd.concat([base_candles_4h, *fetched_frames], ignore_index=True)
-    return (
+    out = (
         merged.sort_values(["instrument_name", "timestamp_ms"])
         .drop_duplicates(["instrument_name", "timestamp_ms"], keep="last")
         .reset_index(drop=True)
     )
+    out["timestamp_ms"] = out["timestamp_ms"].astype("int64")
+    return out
 
 
 def evaluate_latest_f09_candidates(
@@ -240,8 +242,23 @@ def evaluate_latest_f09_candidates(
     if supported_symbols is not None:
         inst_to_sym = {inst: sym for inst, sym in inst_to_sym.items() if sym in supported_symbols}
 
-    btc_df = candles_4h[candles_4h["instrument_name"] == "BTC_USDC-PERPETUAL"].copy()
-    feat = build_deribit_derivatives_features(candles_4h, funding_hourly, btc_df)
+    c_df = candles_4h.copy()
+    c_df["timestamp_ms"] = c_df["timestamp_ms"].astype("int64")
+    f_df = funding_hourly.copy()
+    if f_df.empty:
+        f_df = pd.DataFrame({
+            "instrument_name": pd.Series(dtype="str"),
+            "timestamp_ms": pd.Series(dtype="int64"),
+            "interest_1h": pd.Series(dtype="float64"),
+            "interest_8h": pd.Series(dtype="float64"),
+        })
+    else:
+        f_df["timestamp_ms"] = f_df["timestamp_ms"].astype("int64")
+        for col in ("funding_rate", "interest_1h", "interest_8h"):
+            if col in f_df.columns:
+                f_df[col] = f_df[col].astype("float64")
+    btc_df = c_df[c_df["instrument_name"] == "BTC_USDC-PERPETUAL"].copy()
+    feat = build_deribit_derivatives_features(c_df, f_df, btc_df)
     validate_feature_frame(feat, get_schema_contract("DERIBIT_DERIVATIVES_V1"), check_tail_rows=1)
 
     per_inst = []
