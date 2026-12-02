@@ -153,9 +153,10 @@ def refresh_live_4h_candles(
     now_utc_ms: int,
     lookback_bars: int = 120,
 ) -> pd.DataFrame:
-    """Fetch recent 4h bars from Deribit public API and merge onto archive history."""
+    """Fetch 1h bars from Deribit public API, resample to 4h UTC bars, and merge."""
     import time as _time
-    start_ms = int(now_utc_ms) - (int(lookback_bars) * FOUR_HOURS_MS)
+    effective_4h_bars = max(int(lookback_bars), 1160) if base_candles_4h.empty else int(lookback_bars)
+    start_ms = int(now_utc_ms) - (effective_4h_bars * FOUR_HOURS_MS)
     fetched_frames: list[pd.DataFrame] = []
     for idx_i, inst in enumerate(instruments):
         if idx_i > 0:
@@ -167,7 +168,7 @@ def refresh_live_4h_candles(
                     "instrument_name": inst,
                     "start_timestamp": start_ms,
                     "end_timestamp": int(now_utc_ms),
-                    "resolution": "240",
+                    "resolution": "60",
                 },
             )
             if not isinstance(res, Mapping) or res.get("status") != "ok":
@@ -175,16 +176,36 @@ def refresh_live_4h_candles(
             ticks = res.get("ticks") or []
             if not ticks:
                 continue
-            df = pd.DataFrame({
-                "instrument_name": [inst] * len(ticks),
+            df_1h = pd.DataFrame({
                 "timestamp_ms": [int(t) for t in ticks],
                 "open": [float(x) for x in res["open"]],
                 "high": [float(x) for x in res["high"]],
                 "low": [float(x) for x in res["low"]],
                 "close": [float(x) for x in res["close"]],
                 "volume": [float(x) for x in res["volume"]],
-            })
-            fetched_frames.append(df)
+            }).sort_values("timestamp_ms").drop_duplicates("timestamp_ms", keep="last")
+            df_1h["bar_4h_ms"] = (df_1h["timestamp_ms"] // FOUR_HOURS_MS) * FOUR_HOURS_MS
+            df_4h = (
+                df_1h.groupby("bar_4h_ms", as_index=False, sort=True)
+                .agg(
+                    open=("open", "first"),
+                    high=("high", "max"),
+                    low=("low", "min"),
+                    close=("close", "last"),
+                    volume=("volume", "sum"),
+                    bar_count=("timestamp_ms", "count"),
+                )
+            )
+            # Drop incomplete 4h buckets except the currently forming bar
+            latest_bucket = int(df_4h["bar_4h_ms"].max())
+            df_4h = df_4h[(df_4h["bar_count"] == 4) | (df_4h["bar_4h_ms"] == latest_bucket)].copy()
+            if df_4h.empty:
+                continue
+            df_4h["instrument_name"] = inst
+            df_4h = df_4h.rename(columns={"bar_4h_ms": "timestamp_ms"})[
+                ["instrument_name", "timestamp_ms", "open", "high", "low", "close", "volume"]
+            ]
+            fetched_frames.append(df_4h)
         except Exception:
             continue
     if not fetched_frames:
