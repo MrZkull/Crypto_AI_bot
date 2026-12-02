@@ -193,6 +193,26 @@ def _persist_x01_neon(dsn: str, record: Mapping[str, Any]) -> bool:
         return False
 
 
+
+def _resolve_x01_symbol_map_key(instrument_or_symbol: str) -> str | None:
+    try:
+        from deribit_client import SYMBOL_MAP
+    except Exception:
+        return None
+    raw = str(instrument_or_symbol or "").strip().upper()
+    if raw in SYMBOL_MAP:
+        return raw
+    for sym, meta in SYMBOL_MAP.items():
+        if str((meta or {}).get("instrument") or "").strip().upper() == raw:
+            return sym
+    if "_" in raw and "-PERPETUAL" in raw:
+        base = raw.split("_", 1)[0]
+        candidate = f"{base}USDT"
+        if candidate in SYMBOL_MAP:
+            return candidate
+    return None
+
+
 def execute_x01_live_cycle(
     client: Any,
     planned_actions: Sequence[Mapping[str, Any]],
@@ -226,7 +246,17 @@ def execute_x01_live_cycle(
         }
 
     act = dict(planned_actions[0])
-    inst = str(act.get("instrument_name") or "ETH_USDC-PERPETUAL")
+    raw_inst = str(act.get("instrument_name") or "ETH_USDC-PERPETUAL")
+    sym = _resolve_x01_symbol_map_key(raw_inst)
+    if not sym:
+        return {
+            "executed_events": [{"instrument_name": raw_inst, "skipped": "not_in_symbol_map"}],
+            "scenarios_hit": scenarios_hit,
+            "stop_breaches": stop_breaches,
+            "testnet_positions_count": len(positions),
+            "testnet_open_orders_count": len(open_orders),
+        }
+    inst = raw_inst
     side = str(act.get("side") or "BUY").upper()
     label = str(act.get("client_order_id") or f"x01_{cycle_index}_live")
     if not label.startswith("x01_"):
@@ -234,11 +264,11 @@ def execute_x01_live_cycle(
 
     # Verify contract is open/unlocked on Testnet
     try:
-        info = client.get_instrument_info(inst) if hasattr(client, "get_instrument_info") else {}
+        info = client.get_instrument_info(sym) if hasattr(client, "get_instrument_info") else {}
         is_active = bool((info or {}).get("is_active", True))
         if not is_active:
             return {
-                "executed_events": [{"instrument_name": inst, "skipped": "inactive_or_locked"}],
+                "executed_events": [{"symbol": sym, "instrument_name": inst, "skipped": "inactive_or_locked"}],
                 "scenarios_hit": scenarios_hit,
                 "stop_breaches": stop_breaches,
                 "testnet_positions_count": len(positions),
@@ -247,7 +277,7 @@ def execute_x01_live_cycle(
     except Exception:
         pass
 
-    spread_info = client.get_order_book_spread(inst) if hasattr(client, "get_order_book_spread") else {}
+    spread_info = client.get_order_book_spread(sym) if hasattr(client, "get_order_book_spread") else {}
     ref_price = float(
         spread_info.get("mark_price")
         or spread_info.get("mid_price")
@@ -255,7 +285,9 @@ def execute_x01_live_cycle(
         or spread_info.get("bid")
         or 0.0
     )
-    min_amt = float(client.get_min_trade_amount(inst)) if hasattr(client, "get_min_trade_amount") else 0.001
+    if ref_price <= 0.0 and hasattr(client, "get_mark_price"):
+        ref_price = float(client.get_mark_price(sym) or 0.0)
+    min_amt = float(client.get_min_trade_amount(sym)) if hasattr(client, "get_min_trade_amount") else 0.001
     notional_cap = float(act.get("max_notional_usdc") or 50.0)
     raw_amt = (min(notional_cap, 25.0) / ref_price) if ref_price > 0 else min_amt
     amount = max(min_amt, round(raw_amt, 4))
@@ -273,7 +305,7 @@ def execute_x01_live_cycle(
 
     # Place a resting post/limit probe order with x01_ prefix and immediately exercise cancel_replace / stop check
     probe_price = round(ref_price * (0.95 if side == "BUY" else 1.05), 4) if ref_price > 0 else 1.0
-    order_res = client.place_limit_order(inst, side, amount, probe_price, use_reduce_only=False, client_label=label)
+    order_res = client.place_limit_order(sym, side, amount, probe_price, use_reduce_only=False, client_label=label)
     order_id = str(
         (order_res.get("order") or {}).get("order_id")
         or order_res.get("order_id")
