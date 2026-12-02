@@ -343,8 +343,11 @@ def main(argv: list[str] | None = None) -> int:
         os.environ.setdefault("DERIBIT_BASE_URL", "https://test.deribit.com/api/v2")
         os.environ.setdefault("DERIBIT_TESTNET_MUTATIONS_ENABLED", "true")
         os.environ.setdefault("DERIBIT_TESTNET_MUTATION_ACK", "I_ACKNOWLEDGE_DERIBIT_TESTNET_ONLY")
-        x01_id = (os.getenv("DERIBIT_TESTNET_X01_CLIENT_ID") or "").strip()
-        x01_sec = (os.getenv("DERIBIT_TESTNET_X01_CLIENT_SECRET") or "").strip()
+        x01_id = (os.getenv("DERIBIT_TESTNET_X01_CLIENT_ID") or os.getenv("DERIBIT_TESTNET_CLIENT_ID") or "").strip()
+        x01_sec = (os.getenv("DERIBIT_TESTNET_X01_CLIENT_SECRET") or os.getenv("DERIBIT_TESTNET_CLIENT_SECRET") or "").strip()
+        if x01_id and x01_sec:
+            os.environ.setdefault("DERIBIT_TESTNET_CLIENT_ID", x01_id)
+            os.environ.setdefault("DERIBIT_TESTNET_CLIENT_SECRET", x01_sec)
         if not (x01_id and x01_sec):
             ro_id = (os.getenv("DERIBIT_TESTNET_READONLY_CLIENT_ID") or "").strip()
             ro_sec = (os.getenv("DERIBIT_TESTNET_READONLY_CLIENT_SECRET") or "").strip()
