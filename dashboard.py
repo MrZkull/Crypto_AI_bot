@@ -236,7 +236,8 @@ def enforce_dashboard_auth():
     auth = request.authorization
     supplied_user = getattr(auth, "username", "") or ""
     supplied_password = getattr(auth, "password", "") or ""
-    basic_ok = (
+    force_login = request.cookies.get("cb_force_login", "") == "1"
+    basic_ok = (not force_login) and (
         hmac.compare_digest(supplied_user.encode("utf-8"), expected_user.encode("utf-8"))
         and hmac.compare_digest(supplied_password.encode("utf-8"), expected_password.encode("utf-8"))
     )
@@ -2121,6 +2122,7 @@ def api_login():
 
     token = _sign_session_token(expected_user, expected_password, int(now) + _SESSION_TTL_SECONDS)
     resp = jsonify({"ok": True, "redirect": next_path})
+    resp.delete_cookie("cb_force_login", path="/", samesite="Strict")
     resp.set_cookie(
         _SESSION_COOKIE_NAME,
         token,
@@ -2136,8 +2138,11 @@ def api_login():
 
 @app.route("/api/logout", methods=["POST"])
 def api_logout():
+    settings = _dashboard_auth_settings()
+    is_https = bool(settings and settings[2].startswith("https://"))
     resp = jsonify({"ok": True, "redirect": "/login"})
     resp.delete_cookie(_SESSION_COOKIE_NAME, path="/", samesite="Strict")
+    resp.set_cookie("cb_force_login", "1", max_age=86400, httponly=True, secure=is_https, samesite="Strict", path="/")
     resp.headers["Cache-Control"] = "no-store"
     return resp
 
