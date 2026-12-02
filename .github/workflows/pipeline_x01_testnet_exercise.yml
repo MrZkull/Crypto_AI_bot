@@ -52,6 +52,10 @@ jobs:
 
       - name: Run X01 Exercise Cycle
         env:
+          DERIBIT_ENVIRONMENT: "TESTNET"
+          DERIBIT_BASE_URL: "https://test.deribit.com/api/v2"
+          DERIBIT_TESTNET_MUTATIONS_ENABLED: "true"
+          DERIBIT_TESTNET_MUTATION_ACK: "I_UNDERSTAND_DERIBIT_TESTNET_LIVE_ORDERS_WILL_BE_SUBMITTED"
           X01_EXECUTION_ACCOUNT_ID: "deribit_testnet_x01"
           X01_NEON_DSN: ${{ secrets.X01_NEON_DSN }}
           DERIBIT_TESTNET_X01_CLIENT_ID: ${{ secrets.DERIBIT_TESTNET_X01_CLIENT_ID }}
