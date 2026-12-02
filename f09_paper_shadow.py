@@ -1,0 +1,141 @@
+﻿"""Deterministic Mainnet-data paper shadow simulator & PSR promotion evaluator for F09."""
+from __future__ import annotations
+
+import math
+from typing import Any, Mapping, Sequence
+
+import numpy as np
+import pandas as pd
+
+
+def compute_probabilistic_sharpe_ratio(
+    returns: Sequence[float],
+    *,
+    benchmark_sr: float = 0.0,
+    periods_per_year: float = 2190.0,
+) -> float:
+    """Compute Probabilistic Sharpe Ratio (PSR) in [0, 1] using sample skew & kurtosis."""
+    arr = np.asarray([float(x) for x in returns if math.isfinite(float(x))], dtype=np.float64)
+    n = int(arr.size)
+    if n < 2:
+        return 0.0
+    std = float(np.std(arr, ddof=1))
+    if std <= 1e-12:
+        return 0.0
+    sr_per_bar = float(np.mean(arr)) / std
+    sr_ann = sr_per_bar * math.sqrt(float(periods_per_year))
+    sr_bench_per_bar = float(benchmark_sr) / math.sqrt(float(periods_per_year))
+
+    centered = arr - float(np.mean(arr))
+    m2 = float(np.mean(centered ** 2))
+    m3 = float(np.mean(centered ** 3))
+    m4 = float(np.mean(centered ** 4))
+    skew = m3 / (m2 ** 1.5) if m2 > 0 else 0.0
+    kurt = m4 / (m2 ** 2) if m2 > 0 else 3.0
+
+    denom_sq = 1.0 - skew * sr_per_bar + ((kurt - 1.0) / 4.0) * (sr_per_bar ** 2)
+    if denom_sq <= 1e-12:
+        return 0.0
+    z = ((sr_per_bar - sr_bench_per_bar) * math.sqrt(n - 1)) / math.sqrt(denom_sq)
+    psr = 0.5 * (1.0 + math.erf(z / math.sqrt(2.0)))
+    return round(max(0.0, min(1.0, float(psr))), 6)
+
+
+def simulate_mainnet_paper_shadow(
+    candles_4h: pd.DataFrame,
+    signals: Sequence[Mapping[str, Any]],
+    *,
+    cost_bps: float = 21.0,
+    max_hold_bars: int = 48,
+    min_trades_for_gate: int = 80,
+) -> dict[str, Any]:
+    """Simulate next-bar-open fills on Mainnet 4H bars with taker cost + slippage."""
+    trades: list[dict[str, Any]] = []
+    if candles_4h is None or candles_4h.empty or not signals:
+        return {
+            "source": "DETERMINISTIC_MAINNET_PAPER_SHADOW",
+            "fill_model": "next_bar_open",
+            "cost_bps": float(cost_bps),
+            "trade_count": 0,
+            "promotion_verdict": "INSUFFICIENT_EVIDENCE",
+            "psr": 0.0,
+            "profit_factor": 0.0,
+            "max_drawdown_pct": 0.0,
+            "trades": trades,
+        }
+
+    by_inst: dict[str, pd.DataFrame] = {}
+    for inst, grp in candles_4h.groupby("instrument_name", sort=False):
+        by_inst[str(inst)] = grp.sort_values("timestamp_ms").reset_index(drop=True)
+
+    cost_frac = float(cost_bps) / 10000.0
+    for sig in signals:
+        inst = str(sig.get("instrument_name", ""))
+        side = str(sig.get("side", "")).upper()
+        sig_ts = int(sig.get("timestamp_ms", 0))
+        stop_px = float(sig.get("stop_price", 0.0) or 0.0)
+        df = by_inst.get(inst)
+        if df is None or side not in ("BUY", "SELL") or stop_px <= 0.0:
+            continue
+        ts_arr = df["timestamp_ms"].to_numpy(dtype=np.int64)
+        idx_matches = np.where(ts_arr == sig_ts)[0]
+        if idx_matches.size == 0:
+            continue
+        entry_idx = int(idx_matches[0]) + 1
+        if entry_idx >= len(df):
+            continue
+
+        entry_open = float(df["open"].iloc[entry_idx])
+        if entry_open <= 0.0:
+            continue
+        # Adverse slippage + taker fee applied on entry and exit
+        entry_fill = entry_open * (1.0 + cost_frac * 0.5) if side == "BUY" else entry_open * (1.0 - cost_frac * 0.5)
+        exit_idx = min(len(df) - 1, entry_idx + int(max_hold_bars))
+        exit_px = float(df["close"].iloc[exit_idx])
+        exit_reason = "MAX_HOLD_BARS"
+
+        for j in range(entry_idx, exit_idx + 1):
+            low_j = float(df["low"].iloc[j])
+            high_j = float(df["high"].iloc[j])
+            if side == "BUY" and low_j <= stop_px:
+                exit_px = stop_px
+                exit_reason = "STOP_LOSS"
+                break
+            if side == "SELL" and high_j >= stop_px:
+                exit_px = stop_px
+                exit_reason = "STOP_LOSS"
+                break
+
+        gross_ret = ((exit_px - entry_fill) / entry_fill) if side == "BUY" else ((entry_fill - exit_px) / entry_fill)
+        net_ret = gross_ret - (cost_frac * 0.5)
+        trades.append({
+            "signal_key": sig.get("signal_key", ""),
+            "instrument_name": inst,
+            "side": side,
+            "entry_fill": round(entry_fill, 6),
+            "exit_price": round(exit_px, 6),
+            "exit_reason": exit_reason,
+            "net_return": round(float(net_ret), 6),
+        })
+
+    rets = [t["net_return"] for t in trades]
+    wins = sum(r for r in rets if r > 0)
+    losses = abs(sum(r for r in rets if r < 0))
+    pf = round(wins / losses, 4) if losses > 0 else (999.0 if wins > 0 else 0.0)
+    eq_curve = np.cumprod(1.0 + np.asarray(rets, dtype=np.float64)) if rets else np.array([1.0])
+    peaks = np.maximum.accumulate(eq_curve)
+    mdd_pct = round(float(np.max((peaks - eq_curve) / peaks)) * 100.0, 2) if rets else 0.0
+    psr = compute_probabilistic_sharpe_ratio(rets)
+    verdict = "INSUFFICIENT_EVIDENCE" if len(trades) < int(min_trades_for_gate) else "READY_FOR_GATE_CHECK"
+
+    return {
+        "source": "DETERMINISTIC_MAINNET_PAPER_SHADOW",
+        "fill_model": "next_bar_open",
+        "cost_bps": float(cost_bps),
+        "trade_count": len(trades),
+        "promotion_verdict": verdict,
+        "psr": psr,
+        "profit_factor": pf,
+        "max_drawdown_pct": mdd_pct,
+        "trades": trades,
+    }

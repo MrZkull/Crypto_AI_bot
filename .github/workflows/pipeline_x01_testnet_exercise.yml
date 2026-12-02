@@ -1,0 +1,62 @@
+﻿name: CryptoBot AI · X01 Testnet Exercise Lane
+
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Execution mode"
+        required: true
+        default: "dry-run"
+        type: choice
+        options:
+          - dry-run
+          - live-testnet
+      chaos_mode:
+        description: "Fault-injection hook mode"
+        required: true
+        default: "NONE"
+        type: choice
+        options:
+          - NONE
+          - CRASH_AFTER_SUBMIT
+          - CRASH_AFTER_FILL_BEFORE_STOP
+          - TIMEOUT
+
+concurrency:
+  group: x01-testnet-exercise-lane
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  x01-exercise-cycle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run X01 Exercise Cycle
+        env:
+          X01_EXECUTION_ACCOUNT_ID: "deribit_testnet_x01"
+          DERIBIT_TESTNET_READONLY_CLIENT_ID: ${{ secrets.DERIBIT_TESTNET_READONLY_CLIENT_ID }}
+          DERIBIT_TESTNET_READONLY_CLIENT_SECRET: ${{ secrets.DERIBIT_TESTNET_READONLY_CLIENT_SECRET }}
+        run: |
+          MODE="${{ github.event.inputs.mode || 'dry-run' }}"
+          CHAOS="${{ github.event.inputs.chaos_mode || 'NONE' }}"
+          CYCLE_IDX=$(( ($(date +%s) / 1800) ))
+          python scripts/run_x01_testnet_exercise.py --mode "$MODE" --cycle-index "$CYCLE_IDX" --chaos-mode "$CHAOS"

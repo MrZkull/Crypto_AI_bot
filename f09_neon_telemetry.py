@@ -144,4 +144,6 @@ def persist_f09_forward_telemetry_postgres(
             conn.commit()
         return True, f"NEON_COMMITTED:{cycle_id}"
     except Exception as exc:
-        return False, f"NEON_WRITE_FAILED:{type(exc).__name__}"
+        pgcode = getattr(exc, "sqlstate", None) or getattr(exc, "pgcode", None)
+        code_part = f":{pgcode}" if pgcode else ""
+        return False, f"NEON_WRITE_FAILED:{type(exc).__name__}{code_part}"
