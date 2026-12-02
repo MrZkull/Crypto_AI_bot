@@ -53,7 +53,20 @@ def persist_f09_forward_telemetry_postgres(
 
     cycle_id = f"f09c_{uuid.uuid4().hex[:20]}"
     try:
-        with psycopg.connect(dsn, sslmode=sslmode, connect_timeout=15) as conn:
+        conn_kwargs: dict[str, Any] = {"sslmode": sslmode, "connect_timeout": 20}
+        if sslmode in {"verify-ca", "verify-full"} and "sslrootcert=" not in dsn.lower():
+            rootcert = None
+            try:
+                import certifi
+                rootcert = certifi.where()
+            except Exception:
+                for cand in ("/etc/ssl/certs/ca-certificates.crt", "/etc/ssl/cert.pem"):
+                    if os.path.exists(cand):
+                        rootcert = cand
+                        break
+            if rootcert:
+                conn_kwargs["sslrootcert"] = rootcert
+        with psycopg.connect(dsn, **conn_kwargs) as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     """

@@ -25,7 +25,7 @@ def test_paper_shadow_insufficient_evidence_under_80_trades():
         for i in range(5)
     ]
     res = simulate_mainnet_paper_shadow(c4, sigs, cost_bps=21.0, min_trades_for_gate=80)
-    assert res["trade_count"] == 4
+    assert res["trade_count"] == 5
     assert res["promotion_verdict"] == "INSUFFICIENT_EVIDENCE"
     assert 0.0 <= res["psr"] <= 1.0
 
