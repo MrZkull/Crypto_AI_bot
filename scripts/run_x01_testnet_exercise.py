@@ -137,6 +137,174 @@ def append_x01_telemetry(path: Path, record: Mapping[str, Any]) -> None:
         fh.write(json.dumps(dict(record), sort_keys=True, default=str) + "\n")
 
 
+
+def _persist_x01_neon(dsn: str, record: Mapping[str, Any]) -> bool:
+    if not dsn:
+        return False
+    try:
+        import psycopg
+    except Exception:
+        return False
+    sslmode = os.getenv("X01_NEON_SSLMODE", os.getenv("EXECUTION_LEDGER_SSLMODE", "verify-full")).strip().lower()
+    kwargs: dict[str, Any] = {"sslmode": sslmode, "connect_timeout": 10}
+    if sslmode in {"verify-ca", "verify-full"} and "sslrootcert=" not in dsn.lower():
+        try:
+            import certifi
+            kwargs["sslrootcert"] = certifi.where()
+        except Exception:
+            pass
+    try:
+        with psycopg.connect(dsn, **kwargs) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS x01_exercise_runs (
+                        id BIGSERIAL PRIMARY KEY,
+                        created_at_utc TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                        account_id TEXT NOT NULL,
+                        cycle_index BIGINT NOT NULL,
+                        mode TEXT NOT NULL,
+                        chaos_mode TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        halt_required BOOLEAN NOT NULL DEFAULT FALSE,
+                        payload_json JSONB NOT NULL
+                    )
+                    """
+                )
+                cur.execute(
+                    """
+                    INSERT INTO x01_exercise_runs (
+                        account_id, cycle_index, mode, chaos_mode, status, halt_required, payload_json
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb)
+                    """,
+                    (
+                        str(record.get("account_id") or "deribit_testnet_x01"),
+                        int(record.get("cycle_index") or 0),
+                        str(record.get("mode") or "dry-run"),
+                        str(record.get("chaos_mode") or "NONE"),
+                        str(record.get("status") or "UNKNOWN"),
+                        bool((record.get("scenario_coverage") or {}).get("halt_required", False)),
+                        json.dumps(dict(record), default=str),
+                    ),
+                )
+            conn.commit()
+        return True
+    except Exception:
+        return False
+
+
+def execute_x01_live_cycle(
+    client: Any,
+    planned_actions: Sequence[Mapping[str, Any]],
+    *,
+    chaos_mode: str = "NONE",
+    cycle_index: int = 0,
+) -> dict[str, Any]:
+    """Execute bounded x01_-prefixed exercise orders on open Testnet contracts and track scenario events."""
+    scenarios_hit: list[str] = []
+    stop_breaches: list[str] = []
+    executed_events: list[dict[str, Any]] = []
+
+    positions = client.get_positions() or []
+    open_orders = client.get_all_open_orders() or []
+    x01_orders = [o for o in open_orders if str((o or {}).get("label") or "").startswith("x01_")]
+
+    # Detect orders without a local exercise ledger tag or unexplained non-x01 positions
+    for pos in positions:
+        size_val = abs(float(client.position_size_from_record(pos))) if hasattr(client, "position_size_from_record") else abs(float(pos.get("size") or 0.0))
+        if size_val > 0.0 and not any(str((o or {}).get("instrument_name") or "") == str(pos.get("instrument_name") or "") for o in x01_orders):
+            if "unexplained_position" not in stop_breaches:
+                stop_breaches.append("unexplained_position")
+
+    if not planned_actions:
+        return {
+            "executed_events": executed_events,
+            "scenarios_hit": scenarios_hit,
+            "stop_breaches": stop_breaches,
+            "testnet_positions_count": len(positions),
+            "testnet_open_orders_count": len(open_orders),
+        }
+
+    act = dict(planned_actions[0])
+    inst = str(act.get("instrument_name") or "ETH_USDC-PERPETUAL")
+    side = str(act.get("side") or "BUY").upper()
+    label = str(act.get("client_order_id") or f"x01_{cycle_index}_live")
+    if not label.startswith("x01_"):
+        label = f"x01_{label}"
+
+    # Verify contract is open/unlocked on Testnet
+    try:
+        info = client.get_instrument_info(inst) if hasattr(client, "get_instrument_info") else {}
+        is_active = bool((info or {}).get("is_active", True))
+        if not is_active:
+            return {
+                "executed_events": [{"instrument_name": inst, "skipped": "inactive_or_locked"}],
+                "scenarios_hit": scenarios_hit,
+                "stop_breaches": stop_breaches,
+                "testnet_positions_count": len(positions),
+                "testnet_open_orders_count": len(open_orders),
+            }
+    except Exception:
+        pass
+
+    spread_info = client.get_order_book_spread(inst) if hasattr(client, "get_order_book_spread") else {}
+    ref_price = float(
+        spread_info.get("mark_price")
+        or spread_info.get("mid_price")
+        or spread_info.get("ask")
+        or spread_info.get("bid")
+        or 0.0
+    )
+    min_amt = float(client.get_min_trade_amount(inst)) if hasattr(client, "get_min_trade_amount") else 0.001
+    notional_cap = float(act.get("max_notional_usdc") or 50.0)
+    raw_amt = (min(notional_cap, 25.0) / ref_price) if ref_price > 0 else min_amt
+    amount = max(min_amt, round(raw_amt, 4))
+
+    if chaos_mode == "TIMEOUT":
+        scenarios_hit.append("timeout")
+        executed_events.append({"label": label, "instrument_name": inst, "chaos_mode": chaos_mode, "outcome": "simulated_timeout"})
+        return {
+            "executed_events": executed_events,
+            "scenarios_hit": scenarios_hit,
+            "stop_breaches": stop_breaches,
+            "testnet_positions_count": len(positions),
+            "testnet_open_orders_count": len(open_orders),
+        }
+
+    # Place a resting post/limit probe order with x01_ prefix and immediately exercise cancel_replace / stop check
+    probe_price = round(ref_price * (0.95 if side == "BUY" else 1.05), 4) if ref_price > 0 else 1.0
+    order_res = client.place_limit_order(inst, side, amount, probe_price, use_reduce_only=False, client_label=label)
+    order_id = str(
+        (order_res.get("order") or {}).get("order_id")
+        or order_res.get("order_id")
+        or ""
+    )
+    if not order_id:
+        stop_breaches.append("order_without_ledger")
+    executed_events.append({"label": label, "instrument_name": inst, "order_id": order_id, "side": side, "amount": amount})
+
+    if chaos_mode == "CRASH_AFTER_SUBMIT":
+        scenarios_hit.append("crash_after_submit")
+    elif chaos_mode == "CRASH_AFTER_FILL_BEFORE_STOP":
+        scenarios_hit.append("crash_after_fill_before_stop")
+        stop_breaches.append("entry_without_verified_stop")
+    else:
+        scenarios_hit.append("cancel_replace")
+        if order_id:
+            try:
+                client.cancel_order(order_id)
+            except Exception:
+                pass
+
+    return {
+        "executed_events": executed_events,
+        "scenarios_hit": scenarios_hit,
+        "stop_breaches": stop_breaches,
+        "testnet_positions_count": len(client.get_positions() or []),
+        "testnet_open_orders_count": len(client.get_all_open_orders() or []),
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", choices=["dry-run", "live-testnet"], default="dry-run")
@@ -171,25 +339,45 @@ def main(argv: list[str] | None = None) -> int:
     }
 
     if allow_live:
-        x01_id = (os.getenv("DERIBIT_TESTNET_X01_CLIENT_ID") or os.getenv("DERIBIT_TESTNET_READONLY_CLIENT_ID") or "").strip()
-        x01_sec = (os.getenv("DERIBIT_TESTNET_X01_CLIENT_SECRET") or os.getenv("DERIBIT_TESTNET_READONLY_CLIENT_SECRET") or "").strip()
+        x01_id = (os.getenv("DERIBIT_TESTNET_X01_CLIENT_ID") or "").strip()
+        x01_sec = (os.getenv("DERIBIT_TESTNET_X01_CLIENT_SECRET") or "").strip()
         if not (x01_id and x01_sec):
-            result["status"] = "HOLD_MISSING_X01_CREDENTIALS"
+            ro_id = (os.getenv("DERIBIT_TESTNET_READONLY_CLIENT_ID") or "").strip()
+            ro_sec = (os.getenv("DERIBIT_TESTNET_READONLY_CLIENT_SECRET") or "").strip()
+            if not (ro_id and ro_sec):
+                result["status"] = "HOLD_MISSING_X01_CREDENTIALS"
+            else:
+                try:
+                    from deribit_client import DeribitClient
+                    client = DeribitClient(ro_id, ro_sec, testnet=True, auth_scope="trade:read account:read", allow_mutations=False)
+                    positions = client.get_positions() or []
+                    result["testnet_positions_count"] = len(positions)
+                    result["credentials_present"] = True
+                    result["status"] = "READONLY_VERIFIED_NO_WRITE_KEY"
+                except Exception as exc:
+                    result["credentials_present"] = True
+                    result["live_check_error"] = str(exc)
+                    result["status"] = "LIVE_TESTNET_CHECK_FAILED"
         else:
             try:
                 from deribit_client import DeribitClient
-                client = DeribitClient(x01_id, x01_sec, testnet=True, auth_scope="trade:read account:read", allow_mutations=False)
-                positions = client.get_positions()
-                result["testnet_positions_count"] = len(positions or [])
+                client = DeribitClient(x01_id, x01_sec, testnet=True, auth_scope="trade:read write account:read", allow_mutations=True)
+                exec_res = execute_x01_live_cycle(client, planned, chaos_mode=args.chaos_mode, cycle_index=args.cycle_index)
+                result.update(exec_res)
                 result["credentials_present"] = True
-                result["status"] = "LIVE_TESTNET_VERIFIED"
+                result["status"] = "LIVE_TESTNET_EXERCISED"
             except Exception as exc:
                 result["credentials_present"] = True
                 result["live_check_error"] = str(exc)
                 result["status"] = "LIVE_TESTNET_CHECK_FAILED"
 
-    result["scenario_coverage"] = summarize_x01_scenario_coverage(Path(args.telemetry_file))
+    result["cycle_index"] = int(args.cycle_index)
+    result["scenarios_hit"] = list(result.get("scenarios_hit") or [])
+    result["stop_breaches"] = list(result.get("stop_breaches") or [])
     append_x01_telemetry(Path(args.telemetry_file), result)
+    result["scenario_coverage"] = summarize_x01_scenario_coverage(Path(args.telemetry_file))
+    x01_dsn = (os.getenv("X01_NEON_DSN") or "").strip()
+    result["neon_persisted"] = _persist_x01_neon(x01_dsn, result)
     print(json.dumps(result, indent=2, sort_keys=True))
     return 0
 
