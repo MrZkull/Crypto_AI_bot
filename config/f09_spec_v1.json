@@ -1,0 +1,61 @@
+{
+  "spec_id": "F09_SWING_4H_DONCHIAN_TRAIL_EV_META",
+  "version": "1.0.0",
+  "status": "PRE_REGISTERED_ROBUSTNESS_DIAGNOSTIC_ONLY",
+  "date_utc": "2026-12-01",
+  "notes": "Archive metrics are robustness diagnostics only; prospective efficacy requires forward paper shadowing.",
+  "timeframe": "4h",
+  "bar_hours": 4.0,
+  "universe_rule": {
+    "type": "POINT_IN_TIME_ROLLING_DOLLAR_VOLUME_TOP_K",
+    "lookback_bars": 180,
+    "top_k": 10,
+    "min_listing_age_days": 180,
+    "crypto_only": true
+  },
+  "signal_rule": {
+    "archetype": "DONCHIAN_BREAKOUT_MACRO_GATED",
+    "donchian_window_bars": 40,
+    "require_asset_above_ema200_for_long_below_for_short": true,
+    "require_btc_above_ema200_for_long_below_for_short": true,
+    "max_abs_funding_zscore_72h": 2.2,
+    "skip_zero_volume_bars": true
+  },
+  "exit_rule": {
+    "entry_fill": "next_bar_open",
+    "horizon_bars": 48,
+    "initial_stop_atr_mult": 2.0,
+    "breakeven_trigger_atr": 1.5,
+    "trailing_stop_atr_mult": 2.5,
+    "intra_bar_ratchet_takes_effect": "next_bar_only",
+    "cooldown_bars": 1
+  },
+  "meta_model_rule": {
+    "estimator": "HistGradientBoostingClassifier",
+    "feature_schema": "DERIBIT_DERIVATIVES_V1",
+    "purged_gap_bars": 248,
+    "embargo_bars": 6,
+    "threshold_rule": "ev_breakeven_plus_margin_0_03_clamped_0_35_to_0_75"
+  },
+  "execution_and_risk_rule": {
+    "cost_model_bps": 21.0,
+    "risk_per_trade_fraction": 0.01,
+    "max_notional_weight": 0.25,
+    "max_concurrent_positions": 4,
+    "auto_tier_upgrade_allowed": false
+  },
+  "promotion_gate": {
+    "min_oos_trades": 80,
+    "min_profit_factor": 1.15,
+    "min_sharpe_annualized": 0.80,
+    "min_deflated_sharpe_ratio": 0.95,
+    "max_drawdown_pct": 25.0,
+    "min_positive_fold_fraction": 0.60,
+    "archive_honest_trial_count": 120
+  },
+  "forward_shadow_milestones": {
+    "3_months": "OPERATIONAL_HEALTH (cron slot realization, ledger/exchange reconciliation, zero safety breaches)",
+    "6_months": "INTERIM_DIAGNOSTIC (realized slippage, funding drag, and signal cadence review; no premature promotion)",
+    "12_months": "DECISION_GATE (prospective OOS evaluation against pre-registered promotion gate)"
+  }
+}

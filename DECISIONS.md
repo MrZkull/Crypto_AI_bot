@@ -44,3 +44,23 @@ If required coverage remains unmet at C30, apply the pre-registered inconclusive
 ## Deferred architecture work
 
 Moving auxiliary state synchronization from `main` to a dedicated `bot-state` branch is deliberately outside this workflow-isolation patch. It should be designed, tested and reviewed separately, including dashboard state-source behavior, before adoption.
+## F08 Prospective Validation Closure (2026-12-01)
+
+- **Decision:** Close F08 as **LAPSED** under its pre-registered 90-day ceiling (2026-12-23).
+- **Recorded final checkpoint:** Stopped at **C20** (`CHECKPOINT_CONTINUE`, two-regime coverage `false`). Not completed; the candidate model is **not promoted**.
+- **Audit preservation:** The authoritative 9,750-observation baseline (`_f08_restore_test/phase2d_observations.jsonl`, SHA-256 `493b9353f0d0ac69a4e8d518636bae8e2f8fc5185e580efe5757c8534833c165`) and the 618 protected pending IDs (544 Production + 74 Candidate) remain permanently frozen as an immutable audit artifact. No amendment, replay, migration, or promotion is authorized.
+- **Forward research:** All new strategy research (`P-B.4.2`, `P-C`, `P-D`) runs exclusively on the Deribit same-venue archive (`Deribit_Research_Archive_v1`) with purged walk-forward / CPCV and holding-horizon embargo.
+
+## Stage 7A Security & Gitleaks Disposition (2026-12-01)
+
+Based on the read-only Gitleaks v8.30.1 attribution audit (`CryptoBot_Batch6G2_5_Gitleaks_Attribution_20261124_002958.json`, 184 total findings across 10 distinct HMAC groups; zero raw secrets exported):
+
+| Category | Distinct Groups | Findings | Classification & Required Action |
+|---|---:|---:|---|
+| `bot.log` (`test.deribit.com` `client_secret`, lines 43989–47024) | 1 | 149 | **Real exposed Testnet credential (Group A).** Must be revoked in Deribit UI with redacted proof + timestamped auth-failure proof before Stage 7B/7C. |
+| `bot.log` (`test.deribit.com` `client_secret`, line 44255) | 1 | 1 | **Second distinct `client_secret` match (Group B, entropy 4.607).** Must be verified/revoked alongside Group A before Stage 7B/7C. |
+| F08 / Phase2D JSONL (`$.experiment_id`, `$.observation_key`) | 5 | 29 | **False positives** (internal experiment/observation IDs). Fingerprint-only ignore with written rationale; never blanket-ignore. |
+| Preimage manifests (`CryptoBot_Batch4A_Preimage_Manifest*.json`) | 2 | 4 | **False positives** (file SHA-256 hashes). Fingerprint-only ignore. |
+| Installer script (`Install_Batch5C_B1_ReadOnlyDashboard.ps1:39`) | 1 | 1 | **False positive** (unlabelled script text). Fingerprint-only ignore. |
+
+**Residual risk statement (pending owner signature upon revocation):** Once provider-side revocation and old-key auth-rejection proofs are archived, the revoked Testnet credential(s) remain in historical Git objects without history rewrite; GitHub Secret Scanning and Push Protection must remain enabled and new least-privilege read-only and trade Testnet keys must be stored exclusively outside the repository.

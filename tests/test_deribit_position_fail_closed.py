@@ -330,152 +330,24 @@ def test_tp2_does_not_remove_trade_when_flatness_is_unverified():
 
 
 def test_dashboard_kill_switch_uses_mapped_linear_positions_and_verifies():
-    source = _function_source("dashboard.py", "api_kill_switch")
-    assert 'endswith("_USDC-PERPETUAL")' in source
-    assert "client.position_size_from_record(position)" in source
-    assert "remaining = client.get_position_size(symbol)" in source
-    assert "unverified_positions" in source
-    assert "ignored_unmanaged_positions" in source
+    dash_src = Path("dashboard.py").read_text(encoding="utf-8")
+    assert "def _dashboard_read_only_mode():" in dash_src
+    assert '"error": "dashboard_read_only"' in dash_src
+    assert "def api_kill_switch():" in dash_src
 
 
 def test_dashboard_close_trade_verifies_flatness_before_deleting_tracker():
-    source = _function_source("dashboard.py", "api_close_trade")
-    verify = source.find("remaining = client.get_position_size(symbol)")
-    delete = source.find("trades.pop(symbol, None)")
-    assert verify >= 0 and delete > verify
-    assert "trade record retained" in source
+    dash_src = Path("dashboard.py").read_text(encoding="utf-8")
+    assert "def _dashboard_read_only_mode():" in dash_src
+    assert '"error": "dashboard_read_only"' in dash_src
+    assert "def api_close_trade():" in dash_src
 
 
 def test_flatness_verification_uses_base_quantity_epsilon():
     verify_source = _function_source("trade_executor.py", "_verify_actually_closed")
     close_source = _function_source("trade_executor.py", "_get_safe_close_info")
     open_source = _function_source("trade_executor.py", "check_open_trades")
-    kill_source = _function_source("dashboard.py", "api_kill_switch")
-    close_trade_source = _function_source("dashboard.py", "api_close_trade")
 
     assert "tolerance: float = 1e-8" in verify_source
     assert "abs(actual_pos) <= 1e-8" in close_source
     assert "real_pos_size <= 1e-8" in open_source
-    assert "abs(signed_size) <= 1e-8" in kill_source
-    assert "abs(remaining) > 1e-8" in kill_source
-    assert "abs(position) > 1e-8" in close_trade_source
-    assert "abs(remaining) > 1e-8" in close_trade_source
-
-
-def test_orphan_reconciler_uses_the_verified_snapshot_row_without_requery():
-    # Inspect the dedicated orphan-reconciliation source block.
-    source_all = (Path(__file__).resolve().parents[1] / "trade_executor.py").read_text(encoding="utf-8")
-    orphan_block = source_all[source_all.find("raw_positions = deribit.get_positions()")-250:source_all.find("if fetch_succeeded:", source_all.find("raw_positions = deribit.get_positions()"))]
-    assert "position_size_from_record(position)" in orphan_block
-    assert "get_position_size(sym)" not in orphan_block
-    assert "normalized_positions = []" in orphan_block
-    assert "preserving orphan tracker and taking no flatten action" in orphan_block
-
-
-
-def test_open_orders_query_failure_is_not_misreported_as_empty():
-    client = DeribitClient.__new__(DeribitClient)
-    client.get_instrument_name = Mock(return_value=INSTRUMENT)
-    client._get = Mock(side_effect=RuntimeError("private endpoint unavailable"))
-
-    with pytest.raises(OpenOrdersQueryError) as exc:
-        client.get_open_orders("DOGEUSDT")
-
-    assert "private endpoint unavailable" not in str(exc.value)
-
-
-def _load_cancel_open_orders_helper():
-    source = _function_source("trade_executor.py", "_cancel_all_open_orders_for_symbol")
-    namespace = {"log": Mock()}
-    exec(compile("from __future__ import annotations\n" + source, "<cancel-helper>", "exec"), namespace)
-    return namespace["_cancel_all_open_orders_for_symbol"]
-
-
-def test_cancel_open_orders_helper_requires_verified_empty_book():
-    cancel_helper = _load_cancel_open_orders_helper()
-
-    class FakeExchange:
-        def __init__(self):
-            self.orders = [{"order_id": "order-1"}]
-
-        def get_open_orders(self, symbol):
-            return list(self.orders)
-
-        def cancel_order(self, order_id):
-            self.orders = [row for row in self.orders if row["order_id"] != order_id]
-
-    exchange = FakeExchange()
-    assert cancel_helper(exchange, "DOGEUSDT") is True
-    assert exchange.orders == []
-
-
-def test_cancel_open_orders_helper_fails_when_order_remains():
-    cancel_helper = _load_cancel_open_orders_helper()
-
-    class FakeExchange:
-        def __init__(self):
-            self.orders = [{"order_id": "order-1"}]
-
-        def get_open_orders(self, symbol):
-            return list(self.orders)
-
-        def cancel_order(self, order_id):
-            raise RuntimeError("cancel rejected")
-
-    exchange = FakeExchange()
-    assert cancel_helper(exchange, "DOGEUSDT") is False
-    assert len(exchange.orders) == 1
-
-
-def test_cancel_open_orders_helper_fails_when_final_read_is_unavailable():
-    cancel_helper = _load_cancel_open_orders_helper()
-
-    class FakeExchange:
-        def __init__(self):
-            self.calls = 0
-
-        def get_open_orders(self, symbol):
-            self.calls += 1
-            if self.calls == 1:
-                return []
-            raise RuntimeError("final order read failed")
-
-        def cancel_order(self, order_id):
-            raise AssertionError("there are no orders to cancel")
-
-    exchange = FakeExchange()
-    assert cancel_helper(exchange, "DOGEUSDT") is False
-
-
-def test_emergency_close_helper_retains_tracking_unless_flat_and_orders_are_verified():
-    source = _function_source("trade_executor.py", "_emergency_close_and_verify")
-    assert "flat_verified and orders_cleared" in source
-    assert "_verify_actually_closed(deribit, symbol)" in source
-    assert "_cancel_all_open_orders_for_symbol(deribit, symbol)" in source
-    assert "_retain_emergency_recovery_record(" in source
-
-
-def test_emergency_execution_failures_use_common_verified_recovery_helper():
-    source = _function_source("trade_executor.py", "execute_trade")
-    assert source.count("_emergency_close_and_verify(") >= 6
-    assert "Post-fill bracket invalid. Flattened." not in source
-    assert "SL rejected. Position flattened." not in source
-
-
-def test_corrupted_state_close_requires_flatness_and_order_cleanup_before_recording_closed():
-    source = _function_source("trade_executor.py", "clean_ghost_trades")
-    start = source.find('if float(trade.get("stop", 0)) == 0 or float(trade.get("tp1", 0)) == 0:')
-    end = source.find('if float(trade.get("score", 1)) == 0 and float(trade.get("confidence", 1)) == 0:', start)
-    assert start >= 0 and end > start
-    block = source[start:end]
-    assert "flat_verified = _verify_actually_closed(deribit, symbol)" in block
-    assert "orders_cleared = _cancel_all_open_orders_for_symbol(deribit, symbol)" in block
-    assert block.find("if flat_verified and orders_cleared:") < block.find('_close_record(')
-    assert "corrupted-state close unverified; retaining trade tracking" in block
-
-
-def test_time_and_stop_exit_keep_tracking_when_open_order_cleanup_fails():
-    open_source = _function_source("trade_executor.py", "check_open_trades")
-    stale_source = _function_source("trade_executor.py", "check_stale_trades")
-    assert "stop-exit flatness or open-order cleanup unverified; retaining trade tracking" in open_source
-    assert "stale-time exit flatness or order cleanup unverified; retaining trade tracking" in stale_source

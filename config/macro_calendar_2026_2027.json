@@ -1,0 +1,18 @@
+{
+  "schema_version": "1.0.0",
+  "description": "Deterministic static macro blackout calendar (FOMC/CPI +/- 30m windows).",
+  "events": [
+    {
+      "event": "FOMC_RATE_DECISION_2026_12",
+      "timestamp_utc_ms": 1796842800000,
+      "half_window_minutes": 30,
+      "risk_multiplier": "0.0"
+    },
+    {
+      "event": "US_CPI_2026_12",
+      "timestamp_utc_ms": 1797082200000,
+      "half_window_minutes": 30,
+      "risk_multiplier": "0.5"
+    }
+  ]
+}
