@@ -9,7 +9,10 @@ from __future__ import annotations
 
 import hashlib
 import json
-import msvcrt
+try:
+    import msvcrt
+except ImportError:  # Linux / macOS CI runners
+    msvcrt = None  # type: ignore[assignment]
 import sys
 import urllib.error
 import urllib.parse
