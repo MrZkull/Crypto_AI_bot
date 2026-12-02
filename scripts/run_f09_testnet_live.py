@@ -33,7 +33,7 @@ if _MAIN_REPO.is_dir() and str(_MAIN_REPO) not in sys.path:
 
 import adaptive_capital_and_cost_gate as accg
 from deribit_alpha_engine import build_deribit_derivatives_features
-from deribit_client import DeribitClient, SYMBOL_MAP
+from deribit_client import DeribitClient, DeribitRPCError, OrderOutcomeUnknown, SYMBOL_MAP
 from deribit_execution_gateway import create_deribit_execution_gateway
 from exchange_environment_guard import validate_deribit_testnet_mutation_environment
 from exchange_reliability import (
@@ -595,6 +595,14 @@ def execute_f09_testnet_cycle(
         if len(open_instruments) + len(executed) >= max_positions:
             break
         if cand["instrument_name"] in open_instruments:
+            planned.append({
+                "symbol": cand["symbol"],
+                "side": cand["side"],
+                "admitted": False,
+                "reasons": ["POSITION_ALREADY_OPEN_AUTO_SKIP"],
+                "quantity": "0",
+                "notional_usdc": "0",
+            })
             continue
 
         sym = cand["symbol"]
@@ -683,9 +691,18 @@ def execute_f09_testnet_cycle(
         stop_label = f"f09s_{sym.lower()}_{uuid.uuid4().hex[:14]}"
         close_side = "SELL" if cand["side"] == "BUY" else "BUY"
 
-        entry_res = client.place_market_order(
-            sym, cand["side"], qty, reduce_only=False, client_label=entry_label
-        )
+        try:
+            entry_res = client.place_market_order(
+                sym, cand["side"], qty, reduce_only=False, client_label=entry_label
+            )
+        except OrderOutcomeUnknown:
+            raise
+        except DeribitRPCError as exc:
+            executed.append({
+                **item_summary,
+                "execution_status": f"SKIPPED_EXCHANGE_RPC_{exc.code or 'REJECTED'}",
+            })
+            continue
         entry_order = entry_res.get("order", entry_res) if isinstance(entry_res, dict) else {}
         filled_qty = float(entry_order.get("filled_amount", 0) or 0)
         if filled_qty <= 0:

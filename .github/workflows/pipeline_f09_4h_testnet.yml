@@ -9,7 +9,7 @@ on:
       mode:
         description: 'Execution mode (dry-run or live-testnet)'
         required: true
-        default: 'dry-run'
+        default: 'live-testnet'
         type: choice
         options:
           - dry-run
@@ -53,7 +53,7 @@ jobs:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
-          MODE="${{ github.event.inputs.mode || 'dry-run' }}"
+          MODE="${{ github.event.inputs.mode || 'live-testnet' }}"
           BACKEND="sqlite"
           if [ -n "$EXECUTION_LEDGER_DSN" ]; then
             BACKEND="postgres"
