@@ -33,6 +33,21 @@ if _MAIN_REPO.is_dir() and str(_MAIN_REPO) not in sys.path:
 
 import adaptive_capital_and_cost_gate as accg
 from deribit_alpha_engine import build_deribit_derivatives_features
+from f09_console_report import format_f09_console_report
+from f09_mainnet_market_data import (
+    DERIBIT_MAINNET_PUBLIC_BASE,
+    MainnetPublicClient,
+    check_mainnet_testnet_basis_drift,
+    compute_data_source_hash,
+    fetch_mainnet_4h_candles,
+    fetch_mainnet_funding_history,
+    validate_funding_completeness,
+)
+from f09_neon_telemetry import (
+    compute_spec_hash,
+    persist_f09_forward_telemetry_postgres,
+    resolve_commit_sha,
+)
 from deribit_client import DeribitClient, DeribitRPCError, OrderOutcomeUnknown, SYMBOL_MAP
 from deribit_execution_gateway import create_deribit_execution_gateway
 from exchange_environment_guard import validate_deribit_testnet_mutation_environment
@@ -226,17 +241,22 @@ def evaluate_latest_f09_candidates(
     spec: Mapping[str, Any],
     *,
     supported_symbols: Optional[set[str]] = None,
-) -> tuple[list[dict[str, Any]], dict[str, dict[str, float]]]:
-    """Evaluate only the latest closed 4h bar per symbol; also return latest bar metrics for trailing."""
+    return_diagnostics: bool = False,
+):
+    """Evaluate only the latest closed 4h bar per symbol; fail closed on missing/stale funding."""
     u_cfg = spec["universe_rule"]
     s_cfg = spec["signal_rule"]
     e_cfg = spec["exit_rule"]
+    md_cfg = spec.get("market_data_rule", {})
     top_k = int(u_cfg["top_k"])
     lookback = max(1, int(u_cfg["lookback_bars"]))
     min_age_days = float(u_cfg["min_listing_age_days"])
     d_win = int(s_cfg["donchian_window_bars"])
     max_fz = float(s_cfg["max_abs_funding_zscore_72h"])
     stop_atr_mult = float(e_cfg["initial_stop_atr_mult"])
+    funding_fail_closed = bool(md_cfg.get("funding_fail_closed", True))
+    min_funding_hours = int(md_cfg.get("min_funding_hours", 72))
+    max_funding_stale_hours = int(md_cfg.get("max_funding_staleness_hours", 2))
 
     inst_to_sym = {v["instrument"]: k for k, v in SYMBOL_MAP.items()}
     if supported_symbols is not None:
@@ -295,46 +315,88 @@ def evaluate_latest_f09_candidates(
         .sort_values("liq_rank")
     )
 
+    latest_ts_by_inst = {str(r.instrument_name): int(r.timestamp_ms) for r in latest_rows.itertuples(index=False)}
+    valid_funding_insts, funding_rejections = validate_funding_completeness(
+        f_df,
+        latest_ts_by_inst,
+        min_hours=min_funding_hours,
+        max_staleness_hours=max_funding_stale_hours,
+    )
+
     latest_bar_by_inst: dict[str, dict[str, float]] = {}
     candidates: list[dict[str, Any]] = []
+    symbol_decisions: list[dict[str, Any]] = []
+
     for row in latest_rows.itertuples(index=False):
         inst = str(row.instrument_name)
-        if np.isfinite(row.atr) and float(row.atr) > 0.0:
+        close_px = float(row.close)
+        atr_val = float(row.atr) if np.isfinite(row.atr) else None
+        dh_val = float(row.dh) if np.isfinite(row.dh) else None
+        dl_val = float(row.dl) if np.isfinite(row.dl) else None
+        p200 = float(row.price_vs_ema200) if np.isfinite(row.price_vs_ema200) else 0.0
+        btc200 = float(row.btc_ema200) if np.isfinite(row.btc_ema200) else 0.0
+        fz_val = float(row.funding_zscore_72h) if inst in valid_funding_insts else None
+
+        if atr_val is not None and atr_val > 0.0:
             latest_bar_by_inst[inst] = {
                 "high": float(row.high),
                 "low": float(row.low),
-                "close": float(row.close),
-                "atr": float(row.atr),
+                "close": close_px,
+                "atr": atr_val,
+                "timestamp_ms": int(row.timestamp_ms),
             }
         sym = inst_to_sym.get(inst)
         if not sym:
             continue
+
+        base_dec = {
+            "symbol": sym,
+            "instrument_name": inst,
+            "timestamp_ms": int(row.timestamp_ms),
+            "liq_rank": int(row.liq_rank),
+            "coin_age_days": round(float(row.coin_age_days), 1),
+            "mainnet_close": close_px,
+            "donchian_high": dh_val,
+            "donchian_low": dl_val,
+            "price_vs_ema200": p200,
+            "price_vs_ema200_pct": round(p200 * 100.0, 2),
+            "btc_ema200": btc200,
+            "atr": atr_val,
+            "funding_zscore_72h": round(fz_val, 4) if fz_val is not None else None,
+            "shadow_meta_prob": None,
+        }
+
         if int(row.is_zero_volume) != 0:
+            symbol_decisions.append({**base_dec, "decision": "SKIP", "reason_code": "SKIP_ZERO_VOLUME_BAR"})
             continue
         if float(row.coin_age_days) < min_age_days:
+            symbol_decisions.append({**base_dec, "decision": "SKIP", "reason_code": f"SKIP_YOUNG_COIN:{row.coin_age_days:.1f}d<{min_age_days:.0f}d"})
             continue
         if float(row.liq_rank) > top_k or float(row.dollar_vol_30d) <= 0.0:
+            symbol_decisions.append({**base_dec, "decision": "SKIP", "reason_code": f"SKIP_OUTSIDE_TOP_{top_k}:rank={int(row.liq_rank)}"})
             continue
-        if not np.isfinite(row.dh) or not np.isfinite(row.dl) or not np.isfinite(row.atr) or float(row.atr) <= 0.0:
+        if dh_val is None or dl_val is None or atr_val is None or atr_val <= 0.0:
+            symbol_decisions.append({**base_dec, "decision": "SKIP", "reason_code": "SKIP_INDICATORS_NOT_READY"})
             continue
-        if abs(float(row.funding_zscore_72h)) >= max_fz:
+        if funding_fail_closed and inst not in valid_funding_insts:
+            symbol_decisions.append({**base_dec, "decision": "HOLD", "reason_code": funding_rejections.get(inst, "HOLD_FUNDING_INVALID")})
             continue
-
-        close_px = float(row.close)
-        atr_val = float(row.atr)
-        p200 = float(row.price_vs_ema200)
-        btc200 = float(row.btc_ema200)
+        eff_fz = float(row.funding_zscore_72h)
+        if abs(eff_fz) >= max_fz:
+            symbol_decisions.append({**base_dec, "decision": "SKIP", "reason_code": f"SKIP_FUNDING_CROWDED:|{eff_fz:.2f}|>={max_fz:.2f}"})
+            continue
 
         side = None
         stop_px = None
-        if close_px > float(row.dh) and p200 > 0.0 and btc200 > 0.0:
+        if close_px > dh_val and p200 > 0.0 and btc200 > 0.0:
             side = "BUY"
             stop_px = close_px - (stop_atr_mult * atr_val)
-        elif close_px < float(row.dl) and p200 < 0.0 and btc200 < 0.0:
+        elif close_px < dl_val and p200 < 0.0 and btc200 < 0.0:
             side = "SELL"
             stop_px = close_px + (stop_atr_mult * atr_val)
 
         if side is not None and stop_px is not None and stop_px > 0.0:
+            symbol_decisions.append({**base_dec, "decision": f"SIGNAL_{side}", "reason_code": "DONCHIAN_BREAKOUT_REGIME_ALIGNED"})
             candidates.append({
                 "signal_key": f"f09_{sym}_{int(row.timestamp_ms)}_{side}",
                 "symbol": sym,
@@ -346,7 +408,17 @@ def evaluate_latest_f09_candidates(
                 "atr": atr_val,
                 "coin_age_days": round(float(row.coin_age_days), 1),
                 "liq_rank": int(row.liq_rank),
+                "funding_zscore_72h": round(eff_fz, 4),
             })
+        else:
+            if close_px > dh_val or close_px < dl_val:
+                reason = "SKIP_MACRO_EMA200_MISMATCH"
+            else:
+                reason = "SKIP_NO_BREAKOUT"
+            symbol_decisions.append({**base_dec, "decision": "SKIP", "reason_code": reason})
+
+    if return_diagnostics:
+        return candidates, latest_bar_by_inst, symbol_decisions
     return candidates, latest_bar_by_inst
 
 
@@ -601,19 +673,31 @@ def execute_f09_testnet_cycle(
         source="deribit_testnet_account_summaries",
     )
 
+    all_positions = list(client.get_positions())
+    active_open_all = [
+        p for p in all_positions
+        if abs(float(p.get("size", 0) or 0)) > 0
+    ]
+    quarantined_locked_insts = {
+        str(p.get("instrument_name") or "")
+        for p in active_open_all
+        if str(p.get("instrument_name") or "") in quarantined
+    }
+    # All open positions (including QUARANTINED_LOCKED) count toward max_concurrent_positions.
+    # Quarantined/locked positions are excluded from trailing-stop edits since their books are locked.
     positions = [
-        p for p in client.get_positions()
+        p for p in all_positions
         if str(p.get("instrument_name") or "") not in quarantined
     ]
     open_instruments = {
         str(p.get("instrument_name"))
-        for p in positions
-        if abs(float(p.get("size", 0) or 0)) > 0
+        for p in active_open_all
     }
-    supported = set(client.get_tradeable())
-    candidates, latest_bar_by_inst = evaluate_latest_f09_candidates(
-        clean_candles, funding_hourly, spec, supported_symbols=supported
+    supported_testnet = set(client.get_tradeable())
+    candidates, latest_bar_by_inst, symbol_decisions = evaluate_latest_f09_candidates(
+        clean_candles, funding_hourly, spec, supported_symbols=set(SYMBOL_MAP.keys()), return_diagnostics=True
     )
+    dec_by_inst = {d["instrument_name"]: d for d in symbol_decisions}
 
     # 1. Ratchet trailing stops on existing open positions BEFORE new entries
     trailing_updates = ratchet_open_position_stops(
@@ -646,24 +730,58 @@ def execute_f09_testnet_cycle(
         sym = cand["symbol"]
         inst = cand["instrument_name"]
         if inst in quarantined:
+            if inst in dec_by_inst:
+                dec_by_inst[inst]["decision"] = "SKIP"
+                dec_by_inst[inst]["reason_code"] = "QUARANTINED_LOCKED"
             continue
         try:
             inst_locked = bool(client.is_venue_locked("USDC", instrument_name=inst))
         except TypeError:
             inst_locked = False
-        if inst_locked:
+        if sym not in supported_testnet or inst_locked:
+            if inst in dec_by_inst:
+                dec_by_inst[inst]["decision"] = "SKIP"
+                dec_by_inst[inst]["reason_code"] = "TESTNET_UNAVAILABLE"
             planned.append({
                 "symbol": sym,
                 "side": cand["side"],
+                "mainnet_price": cand["reference_price"],
                 "admitted": False,
-                "reasons": ["INSTRUMENT_INDEX_LOCKED"],
+                "reasons": ["TESTNET_UNAVAILABLE"],
                 "quantity": "0",
                 "notional_usdc": "0",
             })
             continue
         inst_spec = build_instrument_spec(client, sym)
         live_px = float(client.get_live_price(sym) or cand["reference_price"])
-        stop_px = float(client.round_price(sym, cand["stop_price"]))
+        max_drift = float(spec.get("market_data_rule", {}).get("max_mainnet_testnet_basis_drift_pct", 0.015))
+        drift_ok, basis_drift, drift_reason = check_mainnet_testnet_basis_drift(
+            cand["reference_price"], live_px, max_drift_pct=max_drift
+        )
+        if inst in dec_by_inst:
+            dec_by_inst[inst]["testnet_mark"] = live_px
+            dec_by_inst[inst]["basis_drift_pct"] = round(basis_drift, 6)
+        if not drift_ok:
+            if inst in dec_by_inst:
+                dec_by_inst[inst]["decision"] = "SKIP"
+                dec_by_inst[inst]["reason_code"] = drift_reason or "TESTNET_PRICE_DRIFT_EXCEEDED"
+            planned.append({
+                "symbol": sym,
+                "side": cand["side"],
+                "mainnet_price": cand["reference_price"],
+                "testnet_price": live_px,
+                "basis_drift_pct": round(basis_drift * 100.0, 3),
+                "admitted": False,
+                "reasons": [drift_reason or "TESTNET_PRICE_DRIFT_EXCEEDED"],
+                "quantity": "0",
+                "notional_usdc": "0",
+            })
+            continue
+        # Anchor Testnet stop distance proportionally to Testnet price using Mainnet ATR %
+        atr_mult = float(spec["exit_rule"]["initial_stop_atr_mult"])
+        mainnet_atr_pct = float(cand["atr"]) / float(cand["reference_price"])
+        raw_stop = live_px * (1.0 - atr_mult * mainnet_atr_pct) if cand["side"] == "BUY" else live_px * (1.0 + atr_mult * mainnet_atr_pct)
+        stop_px = float(client.round_price(sym, raw_stop))
         spread_info = client.get_order_book_spread(sym)
         spread_pct = Decimal(str(spread_info.get("spread_pct", 999.0)))
         atr_pct = Decimal(str(cand["atr"])) / Decimal(str(live_px))
@@ -776,16 +894,37 @@ def execute_f09_testnet_cycle(
             "entry_slippage_bps": round(slip_bps, 3),
         })
 
+    btc_dec = dec_by_inst.get("BTC_USDC-PERPETUAL", {})
+    btc_ema_pct = btc_dec.get("price_vs_ema200_pct")
+    if isinstance(btc_ema_pct, (int, float)):
+        btc_regime = f"BULL ({btc_ema_pct:+.2f}%)" if btc_ema_pct > 0 else f"BEAR ({btc_ema_pct:+.2f}%)"
+    else:
+        btc_regime = "UNKNOWN"
+    latest_bar_ms = max(
+        (int(v.get("timestamp_ms", 0)) for v in latest_bar_by_inst.values()),
+        default=None,
+    )
     result = {
         "status": "COMPLETED",
         "timestamp_utc": now.isoformat(),
+        "bar_timestamp_ms": latest_bar_ms,
         "spec_id": spec["spec_id"],
+        "signal_source": str(spec.get("market_data_rule", {}).get("signal_data_source", "DERIBIT_MAINNET_PUBLIC")),
+        "execution_venue": str(spec.get("market_data_rule", {}).get("execution_venue", "DERIBIT_TESTNET")),
         "allow_live_orders": allow_live_orders,
+        "risk_equity_usdc": round(float(equity_dec), 2),
+        "available_funds_usdc": round(float(snap["available_funds"]), 2),
+        "open_positions_count": len(open_instruments),
+        "max_positions": max_positions,
+        "quarantined_locked_count": len(quarantined_locked_insts),
+        "quarantined_locked_instruments": sorted(quarantined_locked_insts),
+        "btc_regime": btc_regime,
         "candle_rejections": candle_rejections,
         "trailing_updates": trailing_updates,
         "candidates_evaluated": len(candidates),
         "planned_orders": planned,
         "executed_entries": executed,
+        "symbol_decisions": symbol_decisions,
     }
     if telemetry_path is not None:
         append_forward_telemetry(telemetry_path, result)
@@ -871,12 +1010,20 @@ def main(argv: Optional[list[str]] = None) -> int:
     try:
         now = datetime.now(timezone.utc)
         q_set = {x.strip() for x in args.quarantined_instruments.split(",") if x.strip()}
+        mainnet_stats: dict[str, Any] = {}
+        funding_fetch_errors: dict[str, str] = {}
         if args.refresh_live_candles:
-            insts = sorted(
-                i for i in {"BTC_USDC-PERPETUAL", *[client.get_instrument_name(s) for s in client.get_tradeable()]}
-                if i not in q_set
+            mainnet_client = MainnetPublicClient(
+                base_url=str(spec.get("market_data_rule", {}).get("signal_base_url", DERIBIT_MAINNET_PUBLIC_BASE))
             )
-            c4 = refresh_live_4h_candles(client, c4, instruments=insts, now_utc_ms=int(now.timestamp() * 1000))
+            insts = sorted({v["instrument"] for v in SYMBOL_MAP.values()})
+            now_ms = int(now.timestamp() * 1000)
+            c4, mainnet_stats = fetch_mainnet_4h_candles(
+                mainnet_client, c4, instruments=insts, now_utc_ms=now_ms
+            )
+            fh, funding_fetch_errors = fetch_mainnet_funding_history(
+                mainnet_client, fh, instruments=insts, now_utc_ms=now_ms, lookback_hours=120
+            )
         res = execute_f09_testnet_cycle(
             client=client,
             gateway=gateway,
@@ -889,7 +1036,55 @@ def main(argv: Optional[list[str]] = None) -> int:
             telemetry_path=Path(args.telemetry_file),
             quarantined_instruments=[x.strip() for x in args.quarantined_instruments.split(",") if x.strip()],
         )
-        print(json.dumps(res, indent=2, sort_keys=True))
+        commit_sha = resolve_commit_sha()
+        spec_hash = compute_spec_hash(spec)
+        data_source_hash = compute_data_source_hash(
+            signal_source_url=str(spec.get("market_data_rule", {}).get("signal_base_url", DERIBIT_MAINNET_PUBLIC_BASE)),
+            candles_4h=c4,
+            funding_hourly=fh,
+        )
+        res["commit_sha"] = commit_sha
+        res["spec_hash"] = spec_hash
+        res["data_source_hash"] = data_source_hash
+        if mainnet_stats:
+            res["mainnet_dropped_incomplete_buckets"] = mainnet_stats.get("dropped_incomplete_buckets", {})
+        if funding_fetch_errors:
+            res["funding_fetch_errors"] = funding_fetch_errors
+
+        account_id = os.getenv("DERIBIT_EXECUTION_ACCOUNT_ID", "deribit_testnet_f09")
+        symbol_decisions = res.get("symbol_decisions") or []
+        telemetry_sink = "JSONL_ONLY"
+        dsn = os.getenv("EXECUTION_LEDGER_DSN", "").strip()
+        if args.ledger_backend == "postgres" and dsn:
+            is_pre_clock = str(os.getenv("F09_IS_PRE_CLOCK", "false")).strip().lower() == "true"
+            ok_pg, pg_status = persist_f09_forward_telemetry_postgres(
+                dsn=dsn,
+                sslmode=os.getenv("EXECUTION_LEDGER_SSLMODE", "verify-full"),
+                account_id=account_id,
+                spec_id=spec["spec_id"],
+                spec_hash=spec_hash,
+                commit_sha=commit_sha,
+                data_source_hash=data_source_hash,
+                bar_timestamp_ms=res.get("bar_timestamp_ms"),
+                mode=args.mode,
+                result=res,
+                symbol_decisions=symbol_decisions,
+                is_pre_clock=is_pre_clock,
+            )
+            telemetry_sink = pg_status
+            res["neon_telemetry_status"] = pg_status
+
+        print(
+            format_f09_console_report(
+                res,
+                symbol_decisions=symbol_decisions,
+                commit_sha=commit_sha,
+                account_id=account_id,
+                telemetry_sink=telemetry_sink,
+            )
+        )
+        summary_json = {k: v for k, v in res.items() if k != "symbol_decisions"}
+        print(json.dumps(summary_json, indent=2, sort_keys=True))
     finally:
         gateway.close()
     return 0

@@ -35,7 +35,8 @@
     "feature_schema": "DERIBIT_DERIVATIVES_V1",
     "purged_gap_bars": 248,
     "embargo_bars": 6,
-    "threshold_rule": "ev_breakeven_plus_margin_0_03_clamped_0_35_to_0_75"
+    "threshold_rule": "ev_breakeven_plus_margin_0_03_clamped_0_35_to_0_75",
+    "stage8_mode": "SHADOW_LOG_ONLY"
   },
   "execution_and_risk_rule": {
     "cost_model_bps": 21.0,
@@ -47,15 +48,48 @@
   "promotion_gate": {
     "min_oos_trades": 80,
     "min_profit_factor": 1.15,
-    "min_sharpe_annualized": 0.80,
+    "min_sharpe_annualized": 0.8,
     "min_deflated_sharpe_ratio": 0.95,
     "max_drawdown_pct": 25.0,
-    "min_positive_fold_fraction": 0.60,
-    "archive_honest_trial_count": 120
+    "min_positive_fold_fraction": 0.6,
+    "archive_honest_trial_count": 120,
+    "primary_forward_statistic": "PSR",
+    "insufficient_trades_at_12m_outcome": "INSUFFICIENT_EVIDENCE",
+    "count_all_shadowed_variants_in_trial_registry": true
   },
   "forward_shadow_milestones": {
     "3_months": "OPERATIONAL_HEALTH (cron slot realization, ledger/exchange reconciliation, zero safety breaches)",
     "6_months": "INTERIM_DIAGNOSTIC (realized slippage, funding drag, and signal cadence review; no premature promotion)",
     "12_months": "DECISION_GATE (prospective OOS evaluation against pre-registered promotion gate)"
+  },
+  "market_data_rule": {
+    "signal_data_source": "DERIBIT_MAINNET_PUBLIC",
+    "signal_base_url": "https://www.deribit.com/api/v2",
+    "execution_venue": "DERIBIT_TESTNET",
+    "execution_base_url": "https://test.deribit.com/api/v2",
+    "funding_fail_closed": true,
+    "min_funding_hours": 72,
+    "max_funding_staleness_hours": 2,
+    "funding_zscore_field": "interest_8h",
+    "funding_sum_24h_field": "interest_1h",
+    "max_mainnet_testnet_basis_drift_pct": 0.015,
+    "testnet_locked_skip_code": "TESTNET_UNAVAILABLE"
+  },
+  "evaluation_rule": {
+    "testnet_execution_role": "PLUMBING_VALIDATION_ONLY",
+    "milestone_metrics_source": "DETERMINISTIC_MAINNET_PAPER_SHADOW",
+    "paper_shadow_fill": "next_bar_open",
+    "paper_shadow_cost_bps": 21.0,
+    "include_live_funding_in_shadow": true,
+    "pre_clock_cycles_excluded": true
+  },
+  "isolation_rule": {
+    "f09_subaccount_id": "deribit_testnet_f09",
+    "f09_label_prefix": "f09_",
+    "exercise_subaccount_id": "deribit_testnet_x01",
+    "exercise_label_prefix": "x01_",
+    "locked_position_tag": "QUARANTINED_LOCKED",
+    "locked_positions_count_toward_max_slots": true,
+    "locked_positions_excluded_from_strategy_stats": true
   }
 }

@@ -56,6 +56,7 @@ jobs:
           EXECUTION_LEDGER_INITIALIZE_SCHEMA: "false"
           EXECUTION_LEDGER_SSLMODE: "verify-full"
           DERIBIT_EXECUTION_ACCOUNT_ID: "deribit_testnet_f09"
+          F09_IS_PRE_CLOCK: "true"
           EXECUTION_OWNER_ID: "gha-f09-${{ github.run_id }}-${{ github.run_attempt }}"
           EXECUTION_LEDGER_DSN: ${{ secrets.EXECUTION_LEDGER_DSN }}
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
