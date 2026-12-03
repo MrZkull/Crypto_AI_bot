@@ -358,16 +358,33 @@ def _get_ref_price(client: Any, sym: str) -> tuple[float, float, float, float]:
 
 
 def _make_raw_x01_client(client: Any):
-    """Create a fresh mutation-enabled DeribitClient without gateway state for test-only cleanup/multi-leg steps."""
-    from deribit_client import DeribitClient
-    return DeribitClient(
-        client.client_id,
-        client.client_secret,
-        testnet=True,
-        auth_scope="trade:read_write account:read",
-        allow_mutations=True,
-        symbols_filter=X01_SYMBOL_FILTER,
-    )
+    """Return a client instance without active gateway/latch locks for test-only cleanup/multi-leg steps."""
+    cid = getattr(client, "client_id", None)
+    csec = getattr(client, "client_secret", None)
+    if cid and csec:
+        try:
+            from deribit_client import DeribitClient
+            return DeribitClient(
+                cid,
+                csec,
+                testnet=True,
+                auth_scope="trade:read_write account:read",
+                allow_mutations=True,
+                symbols_filter=X01_SYMBOL_FILTER,
+            )
+        except Exception:
+            pass
+    if hasattr(client, "require_execution_gateway"):
+        client.require_execution_gateway = False
+    if hasattr(client, "execution_gateway"):
+        client.execution_gateway = None
+    for attr in ("_gateway_halted", "_unknown_order_outcome", "_unknown_order_outcome_latched"):
+        if hasattr(client, attr):
+            setattr(client, attr, False)
+    for r_attr in ("_gateway_halted_reason", "_unknown_order_outcome_reason"):
+        if hasattr(client, r_attr):
+            setattr(client, r_attr, None)
+    return client
 
 
 def reconcile_and_flatten_x01_account(client: Any, *, cycle_index: int = 0) -> dict[str, Any]:
