@@ -47,8 +47,6 @@ X01_DEFAULT_UNIVERSE = (
     "ETH_USDC-PERPETUAL",
     "SOL_USDC-PERPETUAL",
     "XRP_USDC-PERPETUAL",
-    "DOGE_USDC-PERPETUAL",
-    "AVAX_USDC-PERPETUAL",
 )
 
 
@@ -277,20 +275,34 @@ def execute_x01_live_cycle(
     except Exception:
         pass
 
+    if hasattr(client, "is_supported") and not client.is_supported(sym):
+        tradeable = client.get_tradeable() if hasattr(client, "get_tradeable") else []
+        if tradeable:
+            sym = tradeable[int(cycle_index) % len(tradeable)]
+            inst = client.get_instrument_name(sym) if hasattr(client, "get_instrument_name") else inst
+
     spread_info = client.get_order_book_spread(sym) if hasattr(client, "get_order_book_spread") else {}
+    best_bid = float(spread_info.get("best_bid") or spread_info.get("bid") or 0.0)
+    best_ask = float(spread_info.get("best_ask") or spread_info.get("ask") or 0.0)
+    mid_ob = ((best_bid + best_ask) / 2.0) if (best_bid > 0.0 and best_ask > 0.0) else 0.0
     ref_price = float(
         spread_info.get("mark_price")
         or spread_info.get("mid_price")
-        or spread_info.get("ask")
-        or spread_info.get("bid")
+        or mid_ob
+        or best_ask
+        or best_bid
         or 0.0
     )
     if ref_price <= 0.0 and hasattr(client, "get_mark_price"):
         ref_price = float(client.get_mark_price(sym) or 0.0)
-    min_amt = float(client.get_min_trade_amount(sym)) if hasattr(client, "get_min_trade_amount") else 0.001
+
+    min_amt_val = float(client.get_min_trade_amount(sym)) if hasattr(client, "get_min_trade_amount") else 0.001
+    step_dec = Decimal(str(min_amt_val)) if min_amt_val > 0 else Decimal("0.001")
     notional_cap = float(act.get("max_notional_usdc") or 50.0)
-    raw_amt = (min(notional_cap, 25.0) / ref_price) if ref_price > 0 else min_amt
-    amount = max(min_amt, round(raw_amt, 4))
+    raw_amt = (min(notional_cap, 25.0) / ref_price) if ref_price > 0 else float(step_dec)
+    steps = int(Decimal(str(raw_amt)) // step_dec)
+    qty_dec = max(step_dec, Decimal(steps) * step_dec)
+    amount = float(qty_dec)
 
     if chaos_mode == "TIMEOUT":
         scenarios_hit.append("timeout")
@@ -304,7 +316,8 @@ def execute_x01_live_cycle(
         }
 
     # Place a resting post/limit probe order with x01_ prefix and immediately exercise cancel_replace / stop check
-    probe_price = round(ref_price * (0.95 if side == "BUY" else 1.05), 4) if ref_price > 0 else 1.0
+    raw_probe_price = ref_price * (0.95 if side == "BUY" else 1.05) if ref_price > 0 else 1.0
+    probe_price = float(client.round_price(sym, raw_probe_price)) if hasattr(client, "round_price") else round(raw_probe_price, 4)
     order_res = client.place_limit_order(sym, side, amount, probe_price, use_reduce_only=False, client_label=label)
     order_id = str(
         (order_res.get("order") or {}).get("order_id")
