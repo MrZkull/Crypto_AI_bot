@@ -663,7 +663,7 @@ nav {
     <div class="logo-dot"></div>
     <div>
       <div class="logo-text">CryptoBot AI</div>
-      <div class="logo-sub">Live Scanner</div>
+      <div class="logo-sub">F09 Testnet · 4 Isolated Lanes</div>
     </div>
   </div>
   <div class="sidebar-section">Navigation</div>
@@ -675,7 +675,8 @@ nav {
     <div class="nav-item" onclick="showPage('paper')" id="nav-paper"><span class="nav-icon">🧪</span><span>Paper Trading</span><span class="nav-badge green" id="paperCount" style="display:none">0</span></div>
     <div class="nav-item" onclick="showPage('history')" id="nav-history"><span class="nav-icon">≡</span><span>History</span></div>
     <div class="nav-item" onclick="showPage('performance')" id="nav-performance"><span class="nav-icon">△</span><span>Performance</span></div>
-    <div class="nav-item" onclick="showPage('quant')" id="nav-quant"><span class="nav-icon">📈</span><span>Quant</span></div>
+    <div class="nav-item" onclick="showPage('quant')" id="nav-quant"><span class="nav-icon">📈</span><span>F09 Shadow &amp; Gates</span></div>
+      <div class="nav-item" onclick="showPage('x01')" id="nav-x01"><span class="nav-icon">🧪</span><span>X01 Plumbing</span></div>
     <div class="nav-item" onclick="showPage('execution')" id="nav-execution"><span class="nav-icon">⚡</span><span>Execution</span></div>
     <div class="nav-item" onclick="showPage('intel')" id="nav-intel"><span class="nav-icon">🧬</span><span>Intelligence</span><span class="nav-badge amber" id="proposalBadge" style="display:none">0</span></div>
     <div class="nav-item" onclick="showPage('modelhealth')" id="nav-modelhealth"><span class="nav-icon">🧠</span><span>Model</span></div>
@@ -901,7 +902,17 @@ nav {
       <div class="stat-card c-cyan"><div class="stat-label">Avg Confidence</div><div class="stat-value cyan" id="ot-conf">—</div><div class="stat-sub">ML score avg</div></div>
     </div>
     <div class="panel">
-      <div class="panel-header"><span class="panel-title">Active Positions</span></div>
+      
+<div id="laneSwitcherBar" style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-bottom:12px;padding:8px 12px;background:var(--bg2);border:1px solid var(--border);border-radius:8px;">
+  <span style="font-size:10px;font-weight:700;color:var(--text3);text-transform:uppercase;">Active Trade Lane (Never Pooled):</span>
+  <button class="fbtn active" id="laneBtn-F09_LIVE_TESTNET" onclick="selectTradeLane('F09_LIVE_TESTNET')" style="border-color:var(--green);color:var(--green);font-weight:700;">🟢 F09 Live Testnet (f09_)</button>
+  <button class="fbtn" id="laneBtn-F09_SHADOW_GATES" onclick="selectTradeLane('F09_SHADOW_GATES')">🔵 F09 Shadow &amp; Gates</button>
+  <button class="fbtn" id="laneBtn-X01_PLUMBING_MONITOR" onclick="selectTradeLane('X01_PLUMBING_MONITOR')">🟣 X01 Plumbing (x01_)</button>
+  <button class="fbtn" id="laneBtn-LEGACY_SCANNER_ARCHIVED" onclick="selectTradeLane('LEGACY_SCANNER_ARCHIVED')">⚪ Legacy 15m Scanner (Archived)</button>
+  <span id="laneFreshnessBadge" style="margin-left:auto;font-family:var(--mono);font-size:10px;color:var(--text3);">Freshness: —</span>
+</div>
+
+      <div class="panel-header"><span class="panel-title" id="openTradesLaneTitle">Active Positions · F09 Live Testnet (deribit_testnet_f09)</span></div>
       <div class="panel-body" id="openTradesFullBody">
         <div class="empty"><div class="eicon" style="font-size:28px;margin-bottom:8px;">📡</div><div class="emsg">No open trades.<br>Bot scans every 15 min for signals.</div></div>
       </div>
@@ -1184,6 +1195,27 @@ nav {
         <div id="coinPerfGrid" style="display:grid;grid-template-columns:repeat(auto-fit, minmax(120px, 1fr));gap:10px">
           <div class="empty" style="grid-column:1/-1"><div class="emsg">Loading...</div></div>
         </div>
+      </div>
+    </div>
+  </div>
+
+  
+  <div class="page" id="page-x01">
+    <div class="panel" style="border-color:var(--purple);">
+      <div class="panel-header">
+        <div>
+          <span class="panel-title">🧪 X01 Testnet Plumbing &amp; Native Trigger Monitor</span>
+          <div style="font-size:10px;color:var(--text3);margin-top:4px;">Subaccount: deribit_testnet_x01 · Prefix: x01_ · Isolated from F09 PnL/PSR</div>
+        </div>
+        <span class="panel-badge" id="x01FreshnessBadge" style="color:var(--purple);border-color:var(--purple)">Freshness: —</span>
+      </div>
+      <div class="panel-body">
+        <div class="stats-row" style="margin:0;">
+          <div class="stat-card c-green"><div class="stat-label">X01 Clean Days (Gate O)</div><div class="stat-value green" id="x01-clean-days">0 / 14</div><div class="stat-sub">&ge;90% daily cycles &amp; 0 breaches</div></div>
+          <div class="stat-card c-red"><div class="stat-label">Unprovoked Breaches</div><div class="stat-value" id="x01-breaches">0</div><div class="stat-sub">halt_required if &gt; 0</div></div>
+          <div class="stat-card c-blue"><div class="stat-label">Recent Neon Runs</div><div class="stat-value blue" id="x01-run-count">0</div><div class="stat-sub">from x01_exercise_runs</div></div>
+        </div>
+        <div id="x01RunsTable" style="margin-top:12px;font-family:var(--mono);font-size:11px;color:var(--text2);">Loading X01 Neon telemetry…</div>
       </div>
     </div>
   </div>
@@ -1584,7 +1616,8 @@ function showPage(id) {
   if (nv) nv.classList.add('active');
   document.getElementById('pageTitle').textContent = PAGES[id] || id;
 
-  if (id === 'quant') fetchAnalytics();
+  if (id === 'quant') { fetchAnalytics(); fetchLanesOverview(); }
+  if (id === 'x01') fetchLanesOverview();
   if (id === 'execution') fetchExecutionData();
   if (id === 'modelhealth') fetchModelHealth();
   if (id === 'history') { fetchHistory(); fetchEmailTracker(); }
@@ -2022,8 +2055,51 @@ async function fetchBalance() {
   }
 }
 
+
+let activeTradeLane = 'F09_LIVE_TESTNET';
+let cachedLanesOverview = null;
+
+async function selectTradeLane(laneId) {
+  activeTradeLane = laneId;
+  ['F09_LIVE_TESTNET', 'F09_SHADOW_GATES', 'X01_PLUMBING_MONITOR', 'LEGACY_SCANNER_ARCHIVED'].forEach(id => {
+    const btn = document.getElementById('laneBtn-' + id);
+    if (btn) btn.classList.toggle('active', id === laneId);
+  });
+  await Promise.all([fetchOpenTrades(), fetchHistory()]);
+}
+
+async function fetchLanesOverview() {
+  const ov = await apiFetch('/api/lanes/overview', null);
+  if (ov && ov.ok) {
+    cachedLanesOverview = ov;
+    const laneObj = (ov.lanes || {})[activeTradeLane] || {};
+    const fb = document.getElementById('laneFreshnessBadge');
+    if (fb) fb.textContent = `Lane: ${laneObj.label || activeTradeLane} · Freshness: ${laneObj.freshness_utc || ov.generated_at_utc}`;
+    const titleEl = document.getElementById('openTradesLaneTitle');
+    if (titleEl) titleEl.textContent = `Active Positions · ${laneObj.label || activeTradeLane}`;
+
+    const x01 = (ov.lanes || {}).X01_PLUMBING_MONITOR || {};
+    const cdEl = document.getElementById('x01-clean-days');
+    if (cdEl) cdEl.textContent = `${x01.clean_days || 0} / 14`;
+    const brEl = document.getElementById('x01-breaches');
+    if (brEl) brEl.textContent = String(x01.breaches || 0);
+    const rcEl = document.getElementById('x01-run-count');
+    if (rcEl) rcEl.textContent = String((x01.runs || []).length);
+    const xfEl = document.getElementById('x01FreshnessBadge');
+    if (xfEl) xfEl.textContent = `Freshness: ${x01.freshness_utc || '—'}`;
+    const tblEl = document.getElementById('x01RunsTable');
+    if (tblEl && Array.isArray(x01.runs)) {
+      tblEl.innerHTML = x01.runs.slice(0, 15).map(r =>
+        `<div style="padding:6px 0;border-bottom:1px solid var(--border);"><b>${paperEsc(r.run_id)}</b> · cycle=${paperEsc(r.cycle_index)} · chaos=${paperEsc(r.chaos_mode)} · status=${paperEsc(r.status)} · backend=${paperEsc(r.ledger_backend || 'sqlite')} · ${paperEsc(r.created_at_utc)}</div>`
+      ).join('') || 'No X01 runs in Neon yet.';
+    }
+  }
+  return ov;
+}
+
 async function fetchOpenTrades() {
-  const data = await apiFetch('/api/trades/open', []);
+  await fetchLanesOverview();
+  const data = await apiFetch('/api/trades/open?lane=' + encodeURIComponent(activeTradeLane), []);
   const tradesArray = Array.isArray(data) ? data : [];
   allTrades = {};
   tradesArray.forEach(t => { if (t && t.symbol) allTrades[t.symbol] = t; });
@@ -2932,7 +3008,8 @@ function renderWinLossRatio(wins, losses) {
 }
 
 async function fetchHistory() {
-  const data = await apiFetch('/api/trades/history', []);
+  await fetchLanesOverview();
+  const data = await apiFetch('/api/trades/history?lane=' + encodeURIComponent(activeTradeLane), []);
   allHistory = Array.isArray(data) ? data : [];
   renderHistoryFiltered();
 

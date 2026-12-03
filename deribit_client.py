@@ -124,6 +124,7 @@ class DeribitClient:
         auth_scope: str = "trade:read account:read",
         allow_mutations: bool = False,
         session=None,
+        symbols_filter: list[str] | tuple[str, ...] | set[str] | None = None,
     ):
         self.client_id = str(client_id or "").strip()
         self.client_secret = str(client_secret or "")
@@ -139,6 +140,7 @@ class DeribitClient:
                 expected_client_id=self.client_id,
                 expected_client_secret=self.client_secret,
             )
+        self._symbols_filter = {str(s).strip().upper() for s in symbols_filter} if symbols_filter else None
         self.session = session or requests.Session()
         self.session.headers.update({"Content-Type": "application/json"})
         self.auth_scope = str(auth_scope or "").strip()

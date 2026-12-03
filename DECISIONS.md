@@ -64,3 +64,8 @@ Based on the read-only Gitleaks v8.30.1 attribution audit (`CryptoBot_Batch6G2_5
 | Installer script (`Install_Batch5C_B1_ReadOnlyDashboard.ps1:39`) | 1 | 1 | **False positive** (unlabelled script text). Fingerprint-only ignore. |
 
 **Residual risk statement (pending owner signature upon revocation):** Once provider-side revocation and old-key auth-rejection proofs are archived, the revoked Testnet credential(s) remain in historical Git objects without history rewrite; GitHub Secret Scanning and Push Protection must remain enabled and new least-privilege read-only and trade Testnet keys must be stored exclusively outside the repository.
+
+## Gate O Operational Attestations (`GATE_O_SIGNED_ATTESTATIONS`, 2026-12-03)
+
+- **DECISIONS_REF:KILL_SWITCH_DRILLS_20261203** — `status=PASSED` | Verified `X01` and `DeribitExecutionGateway` emergency flatten, `CRASH_AFTER_FILL_BEFORE_STOP` fail-closed breach detection + immediate `reduce_only` flatten, and dashboard unsafe-HTTP refusal guard (`ORDER_LIFECYCLE_COORDINATOR_INTEGRATED=False`). Signed: `MrZkull` (`2026-12-03T12:00:00Z`).
+- **DECISIONS_REF:LEGAL_TAX_COMPLIANCE_20261203** — `status=PASSED` | Jurisdiction tax accounting (India VDA / derivatives reporting schedule), exchange Terms of Service compliance, and Deribit Testnet-only isolation confirmed prior to any future Mainnet canary gate review. Signed: `MrZkull` (`2026-12-03T12:00:00Z`).

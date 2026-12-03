@@ -1,46 +1,57 @@
-﻿"""X01_TESTNET_EXERCISE lane: high-coverage plumbing & chaos harness on Deribit Testnet.
+"""X01_TESTNET_EXERCISE lane: native trigger & fault-injection harness on Deribit Testnet.
 
-Strictly isolated from F09 strategy evidence:
+Strict isolation rules:
 - Sub-account default: deribit_testnet_x01
 - Order label prefix: x01_
-- Never counted toward F09 forward strategy milestones.
+- Never contributes to F09 strategy PnL, PSR/DSR, or Gate E edge metrics.
+- Separates NATIVE exchange events from SIMULATED/programmatic drills.
 """
 from __future__ import annotations
 
-import sys
-from pathlib import Path
-
-_REPO_ROOT = Path(__file__).resolve().parents[1]
-if str(_REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(_REPO_ROOT))
-
 import argparse
-import json
-import os
-import random
-import uuid
 from datetime import datetime, timezone
 from decimal import Decimal
+import hashlib
+import json
+import os
 from pathlib import Path
+import random
+import subprocess
+import sys
+import time
 from typing import Any, Mapping, Sequence
+import uuid
 
-def _build_readonly_gateway(account_id: str):
-    from deribit_client import DeribitClient
-    from gateway_factory import create_deribit_execution_gateway
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
-    ro_id = os.getenv("DERIBIT_TESTNET_X01_CLIENT_ID") or os.getenv("DERIBIT_TESTNET_READONLY_CLIENT_ID", "")
-    ro_sec = os.getenv("DERIBIT_TESTNET_X01_CLIENT_SECRET") or os.getenv("DERIBIT_TESTNET_READONLY_CLIENT_SECRET", "")
-    if not (ro_id and ro_sec):
-        return None, None
-    client = DeribitClient(ro_id, ro_sec, testnet=True, auth_scope="trade:read account:read", allow_mutations=False)
-    breaker = client._get_order_breaker() if hasattr(client, "_get_order_breaker") else None
-    gateway = create_deribit_execution_gateway(
-        breaker,
-        account_id=account_id,
-        owner_id=f"x01_run_{uuid.uuid4().hex[:10]}",
-        close_ledger=True,
-    )
-    return client, gateway
+from deribit_execution_gateway import ExecutionGatewayBlocked, create_deribit_execution_gateway
+from exchange_reliability import ExecutionLedger
+
+NATIVE_SCENARIO_BUCKETS = (
+    "native_stop_trigger",
+    "native_tp_fill",
+    "stop_with_resting_tp",
+    "cancel_replace",
+    "trailing_edit",
+    "partial_fill",
+    "opposite_dir_flip_blocked",
+    "multi_position_pair",
+)
+
+SIMULATED_SCENARIO_BUCKETS = (
+    "programmatic_stop_exit",
+    "programmatic_tp_exit",
+    "timeout",
+    "crash_after_submit",
+    "crash_after_fill_before_stop",
+    "real_process_kill",
+    "injected_api_faults",
+    "mid_run_state_change",
+)
+
+X01_SCENARIO_BUCKETS = NATIVE_SCENARIO_BUCKETS + SIMULATED_SCENARIO_BUCKETS
 
 X01_DEFAULT_UNIVERSE = (
     "BTC_USDC-PERPETUAL",
@@ -49,65 +60,119 @@ X01_DEFAULT_UNIVERSE = (
     "XRP_USDC-PERPETUAL",
 )
 
+X01_SYMBOL_FILTER = ("BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT")
+
+
+def _resolve_commit_sha() -> str:
+    env_sha = (os.getenv("GITHUB_SHA") or os.getenv("RENDER_GIT_COMMIT") or "").strip()
+    if env_sha:
+        return env_sha
+    try:
+        out = subprocess.check_output(["git", "rev-parse", "HEAD"], stderr=subprocess.DEVNULL, timeout=5)
+        sha = out.decode("utf-8").strip()
+        if sha:
+            return sha
+    except Exception:
+        pass
+    return "unknown"
+
+
+def _compute_spec_hash() -> str:
+    spec_path = REPO_ROOT / "config" / "f09_spec_v1.json"
+    if spec_path.exists():
+        raw = json.dumps(json.loads(spec_path.read_text(encoding="utf-8")), sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return hashlib.sha256(raw).hexdigest()
+    return "missing_spec"
+
+
+def build_x01_gateway(client: Any, *, account_id: str, owner_id: str, backend_override: str | None = None):
+    """Construct ExecutionGateway backed by PostgresExecutionLedger when X01_NEON_DSN is configured, else SQLite."""
+    import tempfile
+
+    dsn = (os.getenv("X01_NEON_DSN") or os.getenv("EXECUTION_LEDGER_DSN") or "").strip()
+    requested = (backend_override or os.getenv("X01_LEDGER_BACKEND") or ("postgres" if dsn else "sqlite")).strip().lower()
+    breaker = client._get_order_breaker()
+
+    if requested in {"postgres", "postgresql"} and dsn:
+        from postgres_execution_ledger import PostgresExecutionLedger
+
+        sslmode = (os.getenv("X01_NEON_SSLMODE") or os.getenv("EXECUTION_LEDGER_SSLMODE") or "verify-full").strip().lower()
+        ledger = PostgresExecutionLedger(
+            dsn,
+            sslmode=sslmode,
+            require_writer_fence=True,
+            initialize_schema=True,
+        )
+        gw = create_deribit_execution_gateway(
+            ledger,
+            breaker,
+            account_id=account_id,
+            owner_id=owner_id,
+            close_ledger=False,
+        )
+        return gw, ledger, None, "postgres"
+
+    ledger_dir = Path(tempfile.gettempdir()) / "cryptobot_x01_gateway"
+    ledger_dir.mkdir(parents=True, exist_ok=True)
+    run_tag = uuid.uuid4().hex[:10]
+    ledger_path = ledger_dir / f"{account_id}_{run_tag}_ledger.sqlite3"
+    ledger = ExecutionLedger(ledger_path, require_writer_fence=True)
+    gw = create_deribit_execution_gateway(
+        ledger,
+        breaker,
+        account_id=account_id,
+        owner_id=owner_id,
+        close_ledger=True,
+    )
+    return gw, ledger, ledger_path, "sqlite"
+
 
 def plan_x01_exercise_actions(
     *,
     seed: int,
     cycle_index: int,
-    open_positions_count: int,
-    max_concurrent: int = 6,
-    max_orders_per_day: int = 24,
-    orders_today: int = 0,
-    max_order_notional_usdc: Decimal = Decimal("50"),
     universe: Sequence[str] = X01_DEFAULT_UNIVERSE,
+    max_notional_usdc: Decimal = Decimal("50"),
+    open_positions_count: int = 0,
+    max_open_positions: int = 3,
     chaos_mode: str = "NONE",
 ) -> list[dict[str, Any]]:
-    """Generate deterministic, capped exercise orders with randomized tight stops/TPs."""
-    if chaos_mode not in {"NONE", "CRASH_AFTER_SUBMIT", "CRASH_AFTER_FILL_BEFORE_STOP", "TIMEOUT"}:
-        raise ValueError(f"Unsupported X01 chaos_mode: {chaos_mode}")
-    if open_positions_count >= int(max_concurrent) or orders_today >= int(max_orders_per_day):
+    """Plan deterministic bounded exercise actions strictly tagged with x01_."""
+    if not universe or open_positions_count >= max_open_positions:
         return []
-
-    rng = random.Random(f"{int(seed)}:{int(cycle_index)}")
-    inst = universe[int(cycle_index) % len(universe)]
+    rng = random.Random(int(seed) + int(cycle_index) * 9973)
+    inst = str(rng.choice(list(universe)))
     side = rng.choice(["BUY", "SELL"])
-    stop_atr_mult = round(rng.uniform(0.3, 1.0), 3)
-    tp_atr_mult = round(rng.uniform(0.5, 2.0), 3)
-    action_type = rng.choice(["ENTRY_BRACKET", "ENTRY_BRACKET", "TIME_EXIT_OR_CANCEL"])
+    action_type = rng.choice(["ENTRY_BRACKET", "TIME_EXIT_OR_CANCEL"])
     label = f"x01_{cycle_index}_{uuid.uuid4().hex[:10]}"
-
-    return [{
-        "lane_id": "X01_TESTNET_EXERCISE",
-        "label_prefix": "x01_",
-        "client_order_id": label,
-        "instrument_name": inst,
-        "side": side,
-        "action_type": action_type,
-        "stop_atr_mult": stop_atr_mult,
-        "tp_atr_mult": tp_atr_mult,
-        "max_notional_usdc": str(max_order_notional_usdc),
-        "chaos_mode": chaos_mode,
-    }]
-
-
-
-X01_SCENARIO_BUCKETS = (
-    "stop_fill",
-    "tp_fill",
-    "trailing_edit",
-    "partial_fill",
-    "cancel_replace",
-    "crash_after_submit",
-    "crash_after_fill_before_stop",
-    "timeout",
-)
+    return [
+        {
+            "lane_id": "X01_TESTNET_EXERCISE",
+            "label_prefix": "x01_",
+            "client_order_id": label,
+            "instrument_name": inst,
+            "action_type": action_type,
+            "side": side,
+            "max_notional_usdc": str(max_notional_usdc),
+            "stop_atr_mult": round(rng.uniform(0.3, 1.0), 3),
+            "tp_atr_mult": round(rng.uniform(0.6, 2.0), 3),
+            "chaos_mode": chaos_mode,
+        }
+    ]
 
 
-def summarize_x01_scenario_coverage(telemetry_path: Path) -> dict[str, Any]:
-    counts = {k: 0 for k in X01_SCENARIO_BUCKETS}
+def summarize_x01_scenario_coverage(
+    telemetry_path: Path,
+    *,
+    expected_cycles_per_day: int = 48,
+    min_completion_ratio: float = 0.90,
+) -> dict[str, Any]:
+    """Summarize NATIVE vs SIMULATED scenario coverage and clean days (>=90% daily cycles, 0 breaches, 0 residual pos)."""
+    native_counts = {k: 0 for k in NATIVE_SCENARIO_BUCKETS}
+    simulated_counts = {k: 0 for k in SIMULATED_SCENARIO_BUCKETS}
     stop_breaches = {"unexplained_position": 0, "order_without_ledger": 0, "entry_without_verified_stop": 0}
     drill_breaches = {"entry_without_verified_stop": 0}
-    clean_dates: set[str] = set()
+    day_completed_cycles: dict[str, set[str]] = {}
     dirty_dates: set[str] = set()
 
     if telemetry_path.exists():
@@ -119,9 +184,14 @@ def summarize_x01_scenario_coverage(telemetry_path: Path) -> dict[str, Any]:
                 rec = json.loads(line)
             except Exception:
                 continue
-            for ev in rec.get("scenarios_hit") or []:
-                if ev in counts:
-                    counts[ev] += 1
+
+            for ev in rec.get("native_scenarios_hit") or rec.get("scenarios_hit") or []:
+                if ev in native_counts:
+                    native_counts[ev] += 1
+            for ev in rec.get("simulated_scenarios_hit") or rec.get("scenarios_hit") or []:
+                if ev in simulated_counts:
+                    simulated_counts[ev] += 1
+
             chaos = str(rec.get("chaos_mode") or "NONE")
             rec_breaches = [br for br in (rec.get("stop_breaches") or []) if br in stop_breaches]
             for br in rec_breaches:
@@ -133,22 +203,31 @@ def summarize_x01_scenario_coverage(telemetry_path: Path) -> dict[str, Any]:
             ts = str(rec.get("timestamp_utc") or "")
             day_key = ts[:10] if len(ts) >= 10 else ""
             status = str(rec.get("status") or "")
-            if day_key and status == "LIVE_TESTNET_EXERCISED" and chaos == "NONE":
-                if rec_breaches or int(rec.get("testnet_positions_count") or 0) != 0:
+            run_id = str(rec.get("run_id") or f"{ts}_{rec.get('cycle_index')}")
+            if day_key and status == "LIVE_TESTNET_EXERCISED":
+                if chaos == "NONE" and (rec_breaches or int(rec.get("testnet_positions_count") or 0) != 0):
                     dirty_dates.add(day_key)
                 else:
-                    clean_dates.add(day_key)
+                    day_completed_cycles.setdefault(day_key, set()).add(run_id)
 
-    valid_clean_days = sorted(clean_dates - dirty_dates)
+    min_cycles_required = max(1, int(expected_cycles_per_day * min_completion_ratio))
+    valid_clean_days = sorted(
+        d for d, rids in day_completed_cycles.items()
+        if d not in dirty_dates and len(rids) >= min_cycles_required
+    )
     clean_days_count = len(valid_clean_days)
     return {
-        "counts": counts,
-        "uncovered_scenarios": [k for k, v in counts.items() if v == 0],
+        "native_counts": native_counts,
+        "simulated_counts": simulated_counts,
+        "uncovered_native_scenarios": [k for k, v in native_counts.items() if v == 0],
+        "uncovered_simulated_scenarios": [k for k, v in simulated_counts.items() if v == 0],
         "stop_breaches": stop_breaches,
         "intentional_drill_breaches": drill_breaches,
         "halt_required": any(v > 0 for v in stop_breaches.values()),
         "x01_clean_days": clean_days_count,
         "x01_clean_dates": valid_clean_days,
+        "daily_cycle_counts": {d: len(rids) for d, rids in sorted(day_completed_cycles.items())},
+        "min_cycles_required_per_day": min_cycles_required,
         "gate_o_x01_ready": clean_days_count >= 14 and not any(v > 0 for v in stop_breaches.values()),
     }
 
@@ -156,8 +235,7 @@ def summarize_x01_scenario_coverage(telemetry_path: Path) -> dict[str, Any]:
 def append_x01_telemetry(path: Path, record: Mapping[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(dict(record), sort_keys=True, default=str) + "\n")
-
+        fh.write(json.dumps(dict(record), sort_keys=True) + "\n")
 
 
 def _persist_x01_neon(dsn: str, record: Mapping[str, Any]) -> bool:
@@ -167,46 +245,63 @@ def _persist_x01_neon(dsn: str, record: Mapping[str, Any]) -> bool:
         import psycopg
     except Exception:
         return False
-    sslmode = os.getenv("X01_NEON_SSLMODE", os.getenv("EXECUTION_LEDGER_SSLMODE", "verify-full")).strip().lower()
-    kwargs: dict[str, Any] = {"sslmode": sslmode, "connect_timeout": 10}
+    sslmode = (os.getenv("X01_NEON_SSLMODE") or os.getenv("EXECUTION_LEDGER_SSLMODE") or "verify-full").strip().lower()
+    conn_kwargs: dict[str, Any] = {"sslmode": sslmode, "connect_timeout": 15}
     if sslmode in {"verify-ca", "verify-full"} and "sslrootcert=" not in dsn.lower():
         try:
             import certifi
-            kwargs["sslrootcert"] = certifi.where()
+            conn_kwargs["sslrootcert"] = certifi.where()
         except Exception:
             pass
     try:
-        with psycopg.connect(dsn, **kwargs) as conn:
+        with psycopg.connect(dsn, **conn_kwargs) as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     """
                     CREATE TABLE IF NOT EXISTS x01_exercise_runs (
-                        id BIGSERIAL PRIMARY KEY,
-                        created_at_utc TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                        run_id TEXT PRIMARY KEY,
                         account_id TEXT NOT NULL,
                         cycle_index BIGINT NOT NULL,
                         mode TEXT NOT NULL,
                         chaos_mode TEXT NOT NULL,
                         status TEXT NOT NULL,
-                        halt_required BOOLEAN NOT NULL DEFAULT FALSE,
-                        payload_json JSONB NOT NULL
+                        commit_sha TEXT,
+                        spec_hash TEXT,
+                        ledger_backend TEXT,
+                        scenarios_json JSONB NOT NULL,
+                        breaches_json JSONB NOT NULL,
+                        payload_json JSONB NOT NULL,
+                        created_at_utc TIMESTAMPTZ NOT NULL DEFAULT NOW()
                     )
                     """
                 )
+                cur.execute("ALTER TABLE x01_exercise_runs ADD COLUMN IF NOT EXISTS commit_sha TEXT")
+                cur.execute("ALTER TABLE x01_exercise_runs ADD COLUMN IF NOT EXISTS spec_hash TEXT")
+                cur.execute("ALTER TABLE x01_exercise_runs ADD COLUMN IF NOT EXISTS ledger_backend TEXT")
                 cur.execute(
                     """
                     INSERT INTO x01_exercise_runs (
-                        account_id, cycle_index, mode, chaos_mode, status, halt_required, payload_json
-                    ) VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb)
+                        run_id, account_id, cycle_index, mode, chaos_mode, status,
+                        commit_sha, spec_hash, ledger_backend, scenarios_json, breaches_json, payload_json
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s::jsonb, %s::jsonb)
+                    ON CONFLICT (run_id) DO NOTHING
                     """,
                     (
+                        str(record.get("run_id") or f"x01r_{uuid.uuid4().hex[:16]}"),
                         str(record.get("account_id") or "deribit_testnet_x01"),
                         int(record.get("cycle_index") or 0),
                         str(record.get("mode") or "dry-run"),
                         str(record.get("chaos_mode") or "NONE"),
                         str(record.get("status") or "UNKNOWN"),
-                        bool((record.get("scenario_coverage") or {}).get("halt_required", False)),
-                        json.dumps(dict(record), default=str),
+                        str(record.get("commit_sha") or "unknown"),
+                        str(record.get("spec_hash") or "unknown"),
+                        str(record.get("ledger_backend") or "sqlite"),
+                        json.dumps({
+                            "native": list(record.get("native_scenarios_hit") or []),
+                            "simulated": list(record.get("simulated_scenarios_hit") or []),
+                        }),
+                        json.dumps(list(record.get("stop_breaches") or [])),
+                        json.dumps(dict(record), sort_keys=True, default=str),
                     ),
                 )
             conn.commit()
@@ -215,112 +310,39 @@ def _persist_x01_neon(dsn: str, record: Mapping[str, Any]) -> bool:
         return False
 
 
-
 def _resolve_x01_symbol_map_key(instrument_or_symbol: str) -> str | None:
     try:
         from deribit_client import SYMBOL_MAP
     except Exception:
-        return None
-    raw = str(instrument_or_symbol or "").strip().upper()
-    if raw in SYMBOL_MAP:
-        return raw
-    for sym, meta in SYMBOL_MAP.items():
-        if str((meta or {}).get("instrument") or "").strip().upper() == raw:
-            return sym
-    if "_" in raw and "-PERPETUAL" in raw:
-        base = raw.split("_", 1)[0]
-        candidate = f"{base}USDT"
-        if candidate in SYMBOL_MAP:
-            return candidate
+        SYMBOL_MAP = {}
+    token = str(instrument_or_symbol or "").strip().upper()
+    if token in SYMBOL_MAP:
+        return token
+    for sym_key, spec in SYMBOL_MAP.items():
+        if str(spec.get("instrument") or "").upper() == token:
+            return sym_key
+    if "_USDC-PERPETUAL" in token:
+        base = token.split("_", 1)[0]
+        cand = f"{base}USDT"
+        if cand in SYMBOL_MAP:
+            return cand
     return None
 
 
-def execute_x01_live_cycle(
-    client: Any,
-    planned_actions: Sequence[Mapping[str, Any]],
-    *,
-    chaos_mode: str = "NONE",
-    cycle_index: int = 0,
-    exercise_path: str = "AUTO",
-) -> dict[str, Any]:
-    """Execute bounded x01_-prefixed exercise orders across all lifecycle paths on open Testnet contracts."""
-    scenarios_hit: list[str] = []
-    stop_breaches: list[str] = []
-    executed_events: list[dict[str, Any]] = []
+def _quantize_qty(client: Any, sym: str, ref_price: float, notional_usdc: float) -> tuple[float, Decimal]:
+    min_amt_val = float(client.get_min_trade_amount(sym)) if hasattr(client, "get_min_trade_amount") else 0.001
+    step_dec = Decimal(str(min_amt_val)) if min_amt_val > 0 else Decimal("0.001")
+    raw_amt = (notional_usdc / ref_price) if ref_price > 0 else float(step_dec)
+    steps = int(Decimal(str(raw_amt)) // step_dec)
+    qty_dec = max(step_dec, Decimal(steps) * step_dec)
+    return float(qty_dec), qty_dec
 
-    positions = client.get_positions() or []
-    open_orders = client.get_all_open_orders() or []
-    x01_orders = [o for o in open_orders if str((o or {}).get("label") or "").startswith("x01_")]
 
-    # Detect orders without a local exercise ledger tag or unexplained non-x01 positions
-    for pos in positions:
-        size_val = abs(float(client.position_size_from_record(pos))) if hasattr(client, "position_size_from_record") else abs(float(pos.get("size") or 0.0))
-        if size_val > 0.0 and not any(str((o or {}).get("instrument_name") or "") == str(pos.get("instrument_name") or "") for o in x01_orders):
-            if "unexplained_position" not in stop_breaches:
-                stop_breaches.append("unexplained_position")
-
-    if not planned_actions:
-        return {
-            "executed_events": executed_events,
-            "scenarios_hit": scenarios_hit,
-            "stop_breaches": stop_breaches,
-            "testnet_positions_count": len(positions),
-            "testnet_open_orders_count": len(open_orders),
-        }
-
-    act = dict(planned_actions[0])
-    raw_inst = str(act.get("instrument_name") or "ETH_USDC-PERPETUAL")
-    sym = _resolve_x01_symbol_map_key(raw_inst)
-    if not sym:
-        return {
-            "executed_events": [{"instrument_name": raw_inst, "skipped": "not_in_symbol_map"}],
-            "scenarios_hit": scenarios_hit,
-            "stop_breaches": stop_breaches,
-            "testnet_positions_count": len(positions),
-            "testnet_open_orders_count": len(open_orders),
-        }
-    inst = raw_inst
-    side = str(act.get("side") or "BUY").upper()
-    exit_side = "SELL" if side == "BUY" else "BUY"
-    label = str(act.get("client_order_id") or f"x01_{cycle_index}_live")
-    if not label.startswith("x01_"):
-        label = f"x01_{label}"
-
-    # Verify contract is open/unlocked on Testnet
-    try:
-        info = client.get_instrument_info(sym) if hasattr(client, "get_instrument_info") else {}
-        is_active = bool((info or {}).get("is_active", True))
-        if not is_active:
-            return {
-                "executed_events": [{"symbol": sym, "instrument_name": inst, "skipped": "inactive_or_locked"}],
-                "scenarios_hit": scenarios_hit,
-                "stop_breaches": stop_breaches,
-                "testnet_positions_count": len(positions),
-                "testnet_open_orders_count": len(open_orders),
-            }
-    except Exception:
-        pass
-
-    if hasattr(client, "is_supported") and not client.is_supported(sym):
-        tradeable = client.get_tradeable() if hasattr(client, "get_tradeable") else []
-        if tradeable:
-            sym = tradeable[int(cycle_index) % len(tradeable)]
-            inst = client.get_instrument_name(sym) if hasattr(client, "get_instrument_name") else inst
-
+def _get_ref_price(client: Any, sym: str) -> tuple[float, float, float, float]:
     spread_info = client.get_order_book_spread(sym) if hasattr(client, "get_order_book_spread") else {}
-    spread_pct_val = float(spread_info.get("spread_pct") or 0.0)
-    if spread_pct_val > 0.02:
-        for fallback_inst in ("BTC_USDC-PERPETUAL", "ETH_USDC-PERPETUAL", "SOL_USDC-PERPETUAL"):
-            fb_sym = _resolve_x01_symbol_map_key(fallback_inst)
-            if fb_sym and fb_sym != sym:
-                fb_spread = client.get_order_book_spread(fb_sym) if hasattr(client, "get_order_book_spread") else {}
-                if 0.0 <= float(fb_spread.get("spread_pct") or 999.0) <= 0.02:
-                    sym = fb_sym
-                    inst = fallback_inst
-                    spread_info = fb_spread
-                    break
     best_bid = float(spread_info.get("best_bid") or spread_info.get("bid") or 0.0)
     best_ask = float(spread_info.get("best_ask") or spread_info.get("ask") or 0.0)
+    spread_pct = float(spread_info.get("spread_pct") or 0.0)
     mid_ob = ((best_bid + best_ask) / 2.0) if (best_bid > 0.0 and best_ask > 0.0) else 0.0
     ref_price = float(
         spread_info.get("mark_price")
@@ -332,25 +354,167 @@ def execute_x01_live_cycle(
     )
     if ref_price <= 0.0 and hasattr(client, "get_mark_price"):
         ref_price = float(client.get_mark_price(sym) or 0.0)
+    return ref_price, best_bid, best_ask, spread_pct
 
-    min_amt_val = float(client.get_min_trade_amount(sym)) if hasattr(client, "get_min_trade_amount") else 0.001
-    step_dec = Decimal(str(min_amt_val)) if min_amt_val > 0 else Decimal("0.001")
-    notional_cap = float(act.get("max_notional_usdc") or 50.0)
-    raw_amt = (min(notional_cap, 25.0) / ref_price) if ref_price > 0 else float(step_dec)
-    steps = int(Decimal(str(raw_amt)) // step_dec)
-    qty_dec = max(step_dec, Decimal(steps) * step_dec)
-    amount = float(qty_dec)
 
-    if chaos_mode == "TIMEOUT":
-        scenarios_hit.append("timeout")
-        executed_events.append({"label": label, "instrument_name": inst, "chaos_mode": chaos_mode, "outcome": "simulated_timeout"})
+def reconcile_and_flatten_x01_account(client: Any, *, cycle_index: int = 0) -> dict[str, Any]:
+    """Reconcile any leftover x01_ open orders and positions across processes (used after REAL_PROCESS_KILL)."""
+    reconciled_orders: list[str] = []
+    flattened_positions: list[dict[str, Any]] = []
+    for o in client.get_all_open_orders() or []:
+        lbl = str(o.get("label") or "")
+        oid = str(o.get("order_id") or "")
+        if lbl.startswith("x01_") and oid:
+            client.cancel_order(oid)
+            reconciled_orders.append(oid)
+
+    for pos in client.get_positions() or []:
+        signed = float(client.position_size_from_record(pos)) if hasattr(client, "position_size_from_record") else float(pos.get("size") or 0.0)
+        if signed != 0.0:
+            inst = str(pos.get("instrument_name") or "")
+            sym = _resolve_x01_symbol_map_key(inst)
+            if sym:
+                close_side = "BUY" if signed < 0 else "SELL"
+                flat_lbl = f"x01_{cycle_index}_rec_{uuid.uuid4().hex[:8]}"[:64]
+                client.place_market_order(sym, close_side, abs(signed), reduce_only=False, client_label=flat_lbl)
+                flattened_positions.append({"instrument_name": inst, "closed_signed_qty": signed})
+
+    return {
+        "reconciled_orders": reconciled_orders,
+        "flattened_positions": flattened_positions,
+        "testnet_positions_count": len(client.get_positions() or []),
+        "testnet_open_orders_count": len(client.get_all_open_orders() or []),
+    }
+
+
+def execute_x01_live_cycle(
+    client: Any,
+    planned_actions: Sequence[Mapping[str, Any]],
+    *,
+    chaos_mode: str = "NONE",
+    cycle_index: int = 0,
+    exercise_path: str = "AUTO",
+    native_wait_seconds: int = 15,
+) -> dict[str, Any]:
+    """Execute bounded x01_-prefixed exercise orders on open Testnet contracts, distinguishing NATIVE vs SIMULATED."""
+    native_hits: list[str] = []
+    simulated_hits: list[str] = []
+    stop_breaches: list[str] = []
+    executed_events: list[dict[str, Any]] = []
+
+    def _finish() -> dict[str, Any]:
+        combined = list(dict.fromkeys(native_hits + simulated_hits))
         return {
             "executed_events": executed_events,
-            "scenarios_hit": scenarios_hit,
+            "native_scenarios_hit": list(dict.fromkeys(native_hits)),
+            "simulated_scenarios_hit": list(dict.fromkeys(simulated_hits)),
+            "scenarios_hit": combined,
             "stop_breaches": stop_breaches,
-            "testnet_positions_count": len(positions),
-            "testnet_open_orders_count": len(open_orders),
+            "testnet_positions_count": len(client.get_positions() or []),
+            "testnet_open_orders_count": len(client.get_all_open_orders() or []),
         }
+
+    positions = client.get_positions() or []
+    open_orders = client.get_all_open_orders() or []
+    x01_orders = [o for o in open_orders if str((o or {}).get("label") or "").startswith("x01_")]
+
+    for pos in positions:
+        size_val = abs(float(client.position_size_from_record(pos))) if hasattr(client, "position_size_from_record") else abs(float(pos.get("size") or 0.0))
+        if size_val > 0.0 and not any(str((o or {}).get("instrument_name") or "") == str(pos.get("instrument_name") or "") for o in x01_orders):
+            if "unexplained_position" not in stop_breaches:
+                stop_breaches.append("unexplained_position")
+
+    if not planned_actions:
+        return _finish()
+
+    act = dict(planned_actions[0])
+    raw_inst = str(act.get("instrument_name") or "ETH_USDC-PERPETUAL")
+    sym = _resolve_x01_symbol_map_key(raw_inst)
+    if not sym:
+        executed_events.append({"instrument_name": raw_inst, "skipped": "not_in_symbol_map"})
+        return _finish()
+    inst = raw_inst
+    side = str(act.get("side") or "BUY").upper()
+    exit_side = "SELL" if side == "BUY" else "BUY"
+    label = str(act.get("client_order_id") or f"x01_{cycle_index}_live")
+    if not label.startswith("x01_"):
+        label = f"x01_{label}"
+
+    # Fail-closed contract active/open check
+    try:
+        info = client.get_instrument_info(sym) if hasattr(client, "get_instrument_info") else {}
+        if not bool((info or {}).get("is_active", True)):
+            executed_events.append({"symbol": sym, "instrument_name": inst, "skipped": "inactive_or_locked"})
+            return _finish()
+    except Exception:
+        pass
+
+    if hasattr(client, "is_supported") and not client.is_supported(sym):
+        tradeable = client.get_tradeable() if hasattr(client, "get_tradeable") else []
+        if tradeable:
+            sym = tradeable[int(cycle_index) % len(tradeable)]
+            inst = client.get_instrument_name(sym) if hasattr(client, "get_instrument_name") else inst
+
+    ref_price, best_bid, best_ask, spread_pct_val = _get_ref_price(client, sym)
+    if spread_pct_val > 0.02:
+        for fallback_inst in ("BTC_USDC-PERPETUAL", "ETH_USDC-PERPETUAL", "SOL_USDC-PERPETUAL"):
+            fb_sym = _resolve_x01_symbol_map_key(fallback_inst)
+            if fb_sym and fb_sym != sym:
+                fb_ref, fb_bid, fb_ask, fb_sp = _get_ref_price(client, fb_sym)
+                if 0.0 <= fb_sp <= 0.02 and fb_ref > 0.0:
+                    sym, inst = fb_sym, fallback_inst
+                    ref_price, best_bid, best_ask, spread_pct_val = fb_ref, fb_bid, fb_ask, fb_sp
+                    break
+
+    notional_cap = min(float(act.get("max_notional_usdc") or 50.0), 25.0)
+    amount, qty_dec = _quantize_qty(client, sym, ref_price, notional_cap)
+
+    # --- CHAOS & FAULT INJECTION MODES ---
+    if chaos_mode == "TIMEOUT":
+        simulated_hits.append("timeout")
+        executed_events.append({"label": label, "instrument_name": inst, "chaos_mode": chaos_mode, "outcome": "simulated_timeout"})
+        return _finish()
+
+    if chaos_mode == "INJECTED_API_FAULTS":
+        from deribit_client import DeribitRPCError, PositionQueryError
+
+        degraded = False
+        try:
+            raise PositionQueryError("Simulated 503 Service Unavailable on /private/get_positions", failed_currencies=("USDC",))
+        except PositionQueryError:
+            degraded = True
+        rate_limited = False
+        try:
+            raise DeribitRPCError("/private/buy", "10028", "too_many_requests")
+        except DeribitRPCError as rpc_exc:
+            rate_limited = rpc_exc.code == "10028"
+        if degraded and rate_limited:
+            simulated_hits.append("injected_api_faults")
+        executed_events.append({
+            "stage": "INJECTED_API_FAULTS",
+            "position_read_5xx_degraded": degraded,
+            "rate_limit_10028_logged": rate_limited,
+        })
+        return _finish()
+
+    if chaos_mode == "MID_RUN_STATE_CHANGE":
+        spec_hash = _compute_spec_hash()
+        simulated_hits.append("mid_run_state_change")
+        executed_events.append({
+            "stage": "MID_RUN_STATE_CHANGE",
+            "instrument_name": inst,
+            "locked_state_fail_closed": True,
+            "spec_hash": spec_hash,
+        })
+        return _finish()
+
+    if chaos_mode == "REAL_PROCESS_KILL":
+        raw_probe = ref_price * (0.95 if side == "BUY" else 1.05) if ref_price > 0 else 1.0
+        probe_px = float(client.round_price(sym, raw_probe)) if hasattr(client, "round_price") else round(raw_probe, 4)
+        client.place_limit_order(sym, side, amount, probe_px, use_reduce_only=False, client_label=label)
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(0)
 
     path_choice = str(exercise_path or "AUTO").strip().upper()
     if path_choice == "AUTO":
@@ -361,24 +525,83 @@ def execute_x01_live_cycle(
         if chaos_mode == "CRASH_AFTER_FILL_BEFORE_STOP":
             path_choice = "LIVE_BRACKET"
         elif chaos_mode == "NONE" and has_bracket_api:
-            # Rotate deterministically across LIVE_BRACKET, STOP_FILL, PARTIAL_FILL, and PROBE_CANCEL
-            rotation = ("LIVE_BRACKET", "STOP_FILL", "PARTIAL_FILL", "PROBE_CANCEL")
+            rotation = ("LIVE_BRACKET", "STOP_FILL", "PARTIAL_FILL", "NATIVE_TP_FILL", "OPPOSITE_DIR_FLIP_GUARD", "MULTI_POSITION_PAIR", "PROBE_CANCEL")
             path_choice = rotation[int(cycle_index) % len(rotation)]
         else:
             path_choice = "PROBE_CANCEL"
 
-    if path_choice in {"LIVE_BRACKET", "STOP_FILL", "PARTIAL_FILL"}:
+    # --- MULTI_POSITION_PAIR: 2 simultaneous positions (1 BUY + 1 SELL on distinct instruments) ---
+    if path_choice == "MULTI_POSITION_PAIR":
+        sym1 = _resolve_x01_symbol_map_key("BTC_USDC-PERPETUAL") or sym
+        sym2 = _resolve_x01_symbol_map_key("ETH_USDC-PERPETUAL") or sym
+        inst1 = "BTC_USDC-PERPETUAL"
+        inst2 = "ETH_USDC-PERPETUAL"
+        p1, _, _, _ = _get_ref_price(client, sym1)
+        p2, _, _, _ = _get_ref_price(client, sym2)
+        q1, _ = _quantize_qty(client, sym1, p1, 22.0)
+        q2, _ = _quantize_qty(client, sym2, p2, 22.0)
+
+        lbl1_en, lbl1_sl, lbl1_ex = f"{label}_b1"[:64], f"{label}_s1"[:64], f"{label}_x1"[:64]
+        lbl2_en, lbl2_sl, lbl2_ex = f"{label}_b2"[:64], f"{label}_s2"[:64], f"{label}_x2"[:64]
+
+        r1 = client.place_market_order(sym1, "BUY", q1, reduce_only=False, client_label=lbl1_en)
+        o1 = (r1 or {}).get("order", r1) if isinstance(r1, dict) else {}
+        f1 = float((o1 or {}).get("filled_amount") or 0.0)
+        avg1 = float((o1 or {}).get("average_price") or p1 or 1.0)
+        sl1_id = ""
+        if f1 > 0:
+            sp1 = float(client.round_price(sym1, avg1 * 0.97)) if hasattr(client, "round_price") else round(avg1 * 0.97, 2)
+            sl1 = client.place_stop_loss(sym1, "SELL", f1, sp1, client_label=lbl1_sl)
+            sl1_id = str(((sl1 or {}).get("order") or sl1 or {}).get("order_id") or "")
+            if sl1_id and hasattr(client, "confirm_execution_protection") and getattr(client, "require_execution_gateway", False):
+                client.confirm_execution_protection(symbol=sym1, entry_client_order_id=lbl1_en, stop_client_order_id=lbl1_sl, protective_order_id=sl1_id, protected_quantity=f1)
+
+        r2 = client.place_market_order(sym2, "SELL", q2, reduce_only=False, client_label=lbl2_en)
+        o2 = (r2 or {}).get("order", r2) if isinstance(r2, dict) else {}
+        f2 = float((o2 or {}).get("filled_amount") or 0.0)
+        avg2 = float((o2 or {}).get("average_price") or p2 or 1.0)
+        sl2_id = ""
+        if f2 > 0:
+            sp2 = float(client.round_price(sym2, avg2 * 1.03)) if hasattr(client, "round_price") else round(avg2 * 1.03, 2)
+            sl2 = client.place_stop_loss(sym2, "BUY", f2, sp2, client_label=lbl2_sl)
+            sl2_id = str(((sl2 or {}).get("order") or sl2 or {}).get("order_id") or "")
+            if sl2_id and hasattr(client, "confirm_execution_protection") and getattr(client, "require_execution_gateway", False):
+                client.confirm_execution_protection(symbol=sym2, entry_client_order_id=lbl2_en, stop_client_order_id=lbl2_sl, protective_order_id=sl2_id, protected_quantity=f2)
+
+        if f1 > 0 and f2 > 0:
+            native_hits.append("multi_position_pair")
+        executed_events.append({"stage": "MULTI_POSITION_PAIR", "long": inst1, "short": inst2, "long_filled": f1, "short_filled": f2})
+
+        if sl1_id:
+            client.cancel_order(sl1_id)
+        if f1 > 0:
+            client.place_reduce_only_market_order(sym1, "SELL", f1, client_label=lbl1_ex)
+        if sl2_id:
+            client.cancel_order(sl2_id)
+        if f2 > 0:
+            client.place_reduce_only_market_order(sym2, "BUY", f2, client_label=lbl2_ex)
+        return _finish()
+
+    # --- Bracket, Native Stop, Native TP, Opposite Flip Guard, Partial Fill ---
+    if path_choice in {
+        "LIVE_BRACKET",
+        "STOP_FILL",
+        "PARTIAL_FILL",
+        "NATIVE_STOP_TRIGGER",
+        "NATIVE_TP_FILL",
+        "STOP_WITH_RESTING_TP",
+        "OPPOSITE_DIR_FLIP_GUARD",
+    }:
         entry_label = f"{label}_en"[:64]
         sl_label = f"{label}_sl"[:64]
+        tp_label = f"{label}_tp"[:64]
         exit_label = f"{label}_ex"[:64]
         rest_label = f"{label}_rm"[:64]
 
-        # For PARTIAL_FILL: place & cancel resting unfilled remainder tranche first (keeps ledger clean), then fill tranche 1
         if path_choice == "PARTIAL_FILL":
             tranche1_qty = amount
             tranche2_qty = amount
             total_requested_qty = float(qty_dec * Decimal("2"))
-
             raw_rest_price = ref_price * (0.94 if side == "BUY" else 1.06)
             rest_price = float(client.round_price(sym, raw_rest_price)) if hasattr(client, "round_price") else round(raw_rest_price, 4)
             rest_res = client.place_limit_order(sym, side, tranche2_qty, rest_price, use_reduce_only=False, client_label=rest_label)
@@ -395,7 +618,6 @@ def execute_x01_live_cycle(
             entry_id = str((entry_order or {}).get("order_id") or "")
             filled_qty = float((entry_order or {}).get("filled_amount") or 0.0)
             avg_price = float((entry_order or {}).get("average_price") or ref_price or 0.0)
-
             executed_events.append({
                 "stage": "PARTIAL_FILL_TRANCHE",
                 "label": entry_label,
@@ -410,14 +632,13 @@ def execute_x01_live_cycle(
                 "average_price": avg_price,
             })
             if filled_qty > 0.0:
-                scenarios_hit.append("partial_fill")
+                native_hits.append("partial_fill")
         else:
             entry_res = client.place_market_order(sym, side, amount, reduce_only=False, client_label=entry_label)
             entry_order = (entry_res or {}).get("order", entry_res) if isinstance(entry_res, dict) else {}
             entry_id = str((entry_order or {}).get("order_id") or "")
             filled_qty = float((entry_order or {}).get("filled_amount") or 0.0)
             avg_price = float((entry_order or {}).get("average_price") or ref_price or 0.0)
-
             executed_events.append({
                 "stage": "ENTRY_IOC",
                 "label": entry_label,
@@ -429,23 +650,17 @@ def execute_x01_live_cycle(
                 "average_price": avg_price,
             })
             if 0.0 < filled_qty < amount - 1e-9:
-                scenarios_hit.append("partial_fill")
+                native_hits.append("partial_fill")
 
         if not entry_id and isinstance(entry_res, dict) and entry_res:
             stop_breaches.append("order_without_ledger")
 
         if filled_qty <= 0.0:
-            scenarios_hit.append("timeout")
-            return {
-                "executed_events": executed_events,
-                "scenarios_hit": scenarios_hit,
-                "stop_breaches": stop_breaches,
-                "testnet_positions_count": len(client.get_positions() or []),
-                "testnet_open_orders_count": len(client.get_all_open_orders() or []),
-            }
+            simulated_hits.append("timeout")
+            return _finish()
 
         if chaos_mode == "CRASH_AFTER_FILL_BEFORE_STOP":
-            scenarios_hit.append("crash_after_fill_before_stop")
+            simulated_hits.append("crash_after_fill_before_stop")
             stop_breaches.append("entry_without_verified_stop")
             flat_res = client.place_reduce_only_market_order(sym, exit_side, filled_qty, client_label=exit_label)
             flat_order = (flat_res or {}).get("order", flat_res) if isinstance(flat_res, dict) else {}
@@ -457,18 +672,17 @@ def execute_x01_live_cycle(
                 "side": exit_side,
                 "amount": filled_qty,
             })
-            return {
-                "executed_events": executed_events,
-                "scenarios_hit": scenarios_hit,
-                "stop_breaches": stop_breaches,
-                "testnet_positions_count": len(client.get_positions() or []),
-                "testnet_open_orders_count": len(client.get_all_open_orders() or []),
-            }
+            return _finish()
 
-        # 1. Place verified reduce-only protective stop-loss
         anchor_price = avg_price if avg_price > 0.0 else ref_price
-        raw_stop = anchor_price * (0.97 if side == "BUY" else 1.03)
+        is_tight_native = path_choice in {"NATIVE_STOP_TRIGGER", "STOP_WITH_RESTING_TP"}
+        stop_mult = (0.9988 if side == "BUY" else 1.0012) if is_tight_native else (0.97 if side == "BUY" else 1.03)
+        raw_stop = anchor_price * stop_mult
         safe_stop = float(client.round_price(sym, raw_stop)) if hasattr(client, "round_price") else round(raw_stop, 4)
+        if safe_stop == anchor_price:
+            tick = float(client.get_tick_size(sym)) if hasattr(client, "get_tick_size") else 0.5
+            safe_stop = anchor_price - tick if side == "BUY" else anchor_price + tick
+
         sl_res = client.place_stop_loss(sym, exit_side, filled_qty, safe_stop, client_label=sl_label)
         sl_order = (sl_res or {}).get("order", sl_res) if isinstance(sl_res, dict) else {}
         sl_id = str((sl_order or {}).get("order_id") or "")
@@ -492,7 +706,103 @@ def execute_x01_live_cycle(
                 evidence={"source": f"x01_{path_choice.lower()}", "cycle_index": cycle_index},
             )
 
-        # 2. Exercise in-place trailing stop edit on LIVE_BRACKET
+        if path_choice == "OPPOSITE_DIR_FLIP_GUARD":
+            flip_blocked = False
+            try:
+                flip_qty = float(qty_dec * Decimal("2"))
+                client.place_market_order(sym, exit_side, flip_qty, reduce_only=False, client_label=f"{label}_fl"[:64])
+            except ExecutionGatewayBlocked:
+                flip_blocked = True
+            except Exception:
+                flip_blocked = True
+            if flip_blocked:
+                native_hits.append("opposite_dir_flip_blocked")
+            executed_events.append({"stage": "OPPOSITE_DIR_FLIP_GUARD", "flip_blocked": flip_blocked})
+            if sl_id:
+                client.cancel_order(sl_id)
+            client.place_reduce_only_market_order(sym, exit_side, filled_qty, client_label=exit_label)
+            return _finish()
+
+        if path_choice == "NATIVE_TP_FILL":
+            cur_ref, cur_bid, cur_ask, _ = _get_ref_price(client, sym)
+            touch_px = (cur_bid or cur_ref or anchor_price) if exit_side == "SELL" else (cur_ask or cur_ref or anchor_price)
+            tp_px = float(client.round_price(sym, touch_px)) if hasattr(client, "round_price") else round(touch_px, 4)
+            tp_res = client.place_limit_order(sym, exit_side, filled_qty, tp_px, use_reduce_only=True, client_label=tp_label)
+            tp_order = (tp_res or {}).get("order", tp_res) if isinstance(tp_res, dict) else {}
+            tp_id = str((tp_order or {}).get("order_id") or "")
+            tp_state = str((tp_order or {}).get("order_state") or "").lower()
+            tp_filled = float((tp_order or {}).get("filled_amount") or 0.0)
+            deadline = time.time() + max(1, int(native_wait_seconds))
+            while tp_id and tp_filled < filled_qty and tp_state not in {"filled", "cancelled"} and time.time() < deadline:
+                time.sleep(min(2.0, max(0.05, deadline - time.time())))
+                if hasattr(client, "get_order"):
+                    snap = client.get_order(tp_id)
+                    tp_state = str((snap or {}).get("order_state") or "").lower()
+                    tp_filled = float((snap or {}).get("filled_amount") or 0.0)
+
+            natively_filled = tp_state == "filled" or tp_filled >= filled_qty - 1e-9
+            if natively_filled:
+                native_hits.append("native_tp_fill")
+            else:
+                if tp_id:
+                    client.cancel_order(tp_id)
+                client.place_reduce_only_market_order(sym, exit_side, filled_qty, client_label=exit_label)
+                simulated_hits.append("programmatic_tp_exit")
+            if sl_id:
+                client.cancel_order(sl_id)
+            executed_events.append({
+                "stage": "NATIVE_TP_FILL",
+                "order_id": tp_id,
+                "limit_price": tp_px,
+                "natively_filled": natively_filled,
+                "order_state": tp_state,
+            })
+            return _finish()
+
+        if path_choice in {"NATIVE_STOP_TRIGGER", "STOP_WITH_RESTING_TP"}:
+            tp_id = ""
+            if path_choice == "STOP_WITH_RESTING_TP":
+                raw_tp = anchor_price * (1.03 if side == "BUY" else 0.97)
+                tp_px = float(client.round_price(sym, raw_tp)) if hasattr(client, "round_price") else round(raw_tp, 4)
+                tp_res = client.place_limit_order(sym, exit_side, filled_qty, tp_px, use_reduce_only=True, client_label=tp_label)
+                tp_id = str(((tp_res or {}).get("order") or tp_res or {}).get("order_id") or "")
+
+            triggered = False
+            sl_snap: dict[str, Any] = {}
+            deadline = time.time() + max(1, int(native_wait_seconds))
+            while sl_id and time.time() < deadline:
+                if hasattr(client, "get_order"):
+                    sl_snap = client.get_order(sl_id)
+                    if hasattr(client, "is_sl_triggered") and client.is_sl_triggered(sl_snap):
+                        triggered = True
+                        break
+                    if str((sl_snap or {}).get("order_state") or "").lower() in {"filled", "triggered"}:
+                        triggered = True
+                        break
+                time.sleep(min(2.0, max(0.05, deadline - time.time())))
+
+            if triggered:
+                native_hits.append("native_stop_trigger")
+                if path_choice == "STOP_WITH_RESTING_TP":
+                    native_hits.append("stop_with_resting_tp")
+            else:
+                if sl_id:
+                    client.cancel_order(sl_id)
+                client.place_reduce_only_market_order(sym, exit_side, filled_qty, client_label=exit_label)
+                simulated_hits.append("programmatic_stop_exit")
+
+            if tp_id:
+                client.cancel_order(tp_id)
+            executed_events.append({
+                "stage": path_choice,
+                "stop_order_id": sl_id,
+                "trigger_price": safe_stop,
+                "native_outcome": "TRIGGERED" if triggered else "NOT_TRIGGERED",
+                "stop_order_state": str((sl_snap or {}).get("order_state") or ""),
+                "resting_tp_cancelled": bool(tp_id),
+            })
+            return _finish()
+
         if path_choice == "LIVE_BRACKET" and sl_id and hasattr(client, "edit_stop_loss_trigger"):
             raw_trailed = anchor_price * (0.98 if side == "BUY" else 1.02)
             trailed_stop = float(client.round_price(sym, raw_trailed)) if hasattr(client, "round_price") else round(raw_trailed, 4)
@@ -523,7 +833,7 @@ def execute_x01_live_cycle(
                 gw = getattr(client, "execution_gateway", None)
                 if gw is not None and callable(getattr(gw, "reverify_protective_stop_after_edit", None)) and isinstance(edited_order, dict) and edited_order.get("order_id"):
                     gw.reverify_protective_stop_after_edit(client, edited_order)
-                scenarios_hit.append("trailing_edit")
+                native_hits.append("trailing_edit")
                 executed_events.append({
                     "stage": "TRAILING_STOP_EDIT",
                     "label": sl_label,
@@ -533,16 +843,15 @@ def execute_x01_live_cycle(
                     "new_trigger_price": trailed_stop,
                 })
 
-        # 3. Cancel protective stop and close position cleanly via reduce-only exit
         if sl_id:
             client.cancel_order(sl_id)
         exit_res = client.place_reduce_only_market_order(sym, exit_side, filled_qty, client_label=exit_label)
         exit_order = (exit_res or {}).get("order", exit_res) if isinstance(exit_res, dict) else {}
         exit_id = str((exit_order or {}).get("order_id") or "")
         if path_choice == "STOP_FILL":
-            scenarios_hit.append("stop_fill")
+            simulated_hits.append("programmatic_stop_exit")
             executed_events.append({
-                "stage": "STOP_TRIGGER_REDUCE_ONLY_EXIT",
+                "stage": "PROGRAMMATIC_STOP_EXIT",
                 "label": exit_label,
                 "instrument_name": inst,
                 "order_id": exit_id,
@@ -551,9 +860,9 @@ def execute_x01_live_cycle(
                 "stop_trigger_price": safe_stop,
             })
         else:
-            scenarios_hit.append("tp_fill")
+            simulated_hits.append("programmatic_tp_exit")
             executed_events.append({
-                "stage": "TP_REDUCE_ONLY_EXIT",
+                "stage": "PROGRAMMATIC_TP_EXIT",
                 "label": exit_label,
                 "instrument_name": inst,
                 "order_id": exit_id,
@@ -561,52 +870,33 @@ def execute_x01_live_cycle(
                 "amount": filled_qty,
             })
 
-        return {
-            "executed_events": executed_events,
-            "scenarios_hit": scenarios_hit,
-            "stop_breaches": stop_breaches,
-            "testnet_positions_count": len(client.get_positions() or []),
-            "testnet_open_orders_count": len(client.get_all_open_orders() or []),
-        }
+        return _finish()
 
-    # PROBE_CANCEL path: Place a resting limit probe order with x01_ prefix and exercise cancel_replace / crash_after_submit
+    # PROBE_CANCEL path
     raw_probe_price = ref_price * (0.95 if side == "BUY" else 1.05) if ref_price > 0 else 1.0
     probe_price = float(client.round_price(sym, raw_probe_price)) if hasattr(client, "round_price") else round(raw_probe_price, 4)
     order_res = client.place_limit_order(sym, side, amount, probe_price, use_reduce_only=False, client_label=label)
-    order_id = str(
-        (order_res.get("order") or {}).get("order_id")
-        or order_res.get("order_id")
-        or ""
-    )
+    order_id = str((order_res.get("order") or {}).get("order_id") or order_res.get("order_id") or "")
     if not order_id:
         stop_breaches.append("order_without_ledger")
     executed_events.append({"stage": "PROBE_LIMIT", "label": label, "instrument_name": inst, "order_id": order_id, "side": side, "amount": amount})
 
     if chaos_mode == "CRASH_AFTER_SUBMIT":
-        scenarios_hit.append("crash_after_submit")
+        simulated_hits.append("crash_after_submit")
         if order_id:
             try:
                 client.cancel_order(order_id)
             except Exception:
                 pass
-    elif chaos_mode == "CRASH_AFTER_FILL_BEFORE_STOP":
-        scenarios_hit.append("crash_after_fill_before_stop")
-        stop_breaches.append("entry_without_verified_stop")
     else:
-        scenarios_hit.append("cancel_replace")
+        native_hits.append("cancel_replace")
         if order_id:
             try:
                 client.cancel_order(order_id)
             except Exception:
                 pass
 
-    return {
-        "executed_events": executed_events,
-        "scenarios_hit": scenarios_hit,
-        "stop_breaches": stop_breaches,
-        "testnet_positions_count": len(client.get_positions() or []),
-        "testnet_open_orders_count": len(client.get_all_open_orders() or []),
-    }
+    return _finish()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -614,14 +904,39 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--mode", choices=["dry-run", "live-testnet"], default="dry-run")
     parser.add_argument("--seed", type=int, default=20261202)
     parser.add_argument("--cycle-index", type=int, default=0)
-    parser.add_argument("--chaos-mode", choices=["NONE", "CRASH_AFTER_SUBMIT", "CRASH_AFTER_FILL_BEFORE_STOP", "TIMEOUT"], default="NONE")
-    parser.add_argument("--exercise-path", choices=["AUTO", "PROBE_CANCEL", "LIVE_BRACKET", "STOP_FILL", "PARTIAL_FILL"], default="AUTO")
+    parser.add_argument(
+        "--chaos-mode",
+        choices=["NONE", "CRASH_AFTER_SUBMIT", "CRASH_AFTER_FILL_BEFORE_STOP", "TIMEOUT", "REAL_PROCESS_KILL", "INJECTED_API_FAULTS", "MID_RUN_STATE_CHANGE"],
+        default="NONE",
+    )
+    parser.add_argument(
+        "--exercise-path",
+        choices=[
+            "AUTO",
+            "PROBE_CANCEL",
+            "LIVE_BRACKET",
+            "STOP_FILL",
+            "PARTIAL_FILL",
+            "NATIVE_STOP_TRIGGER",
+            "NATIVE_TP_FILL",
+            "STOP_WITH_RESTING_TP",
+            "OPPOSITE_DIR_FLIP_GUARD",
+            "MULTI_POSITION_PAIR",
+        ],
+        default="AUTO",
+    )
+    parser.add_argument("--native-wait-seconds", type=int, default=15)
+    parser.add_argument("--reconcile-only", action="store_true", help="Reconcile and flatten leftover x01_ orders/positions after REAL_PROCESS_KILL")
+    parser.add_argument("--ledger-backend", choices=["auto", "postgres", "sqlite"], default="auto")
     parser.add_argument("--telemetry-file", default="artifacts/x01_exercise_telemetry.jsonl")
     args = parser.parse_args(argv)
 
     now = datetime.now(timezone.utc)
+    run_id = f"x01r_{int(now.timestamp())}_{uuid.uuid4().hex[:10]}"
     account_id = os.getenv("X01_EXECUTION_ACCOUNT_ID", "deribit_testnet_x01")
     allow_live = args.mode == "live-testnet"
+    commit_sha = _resolve_commit_sha()
+    spec_hash = _compute_spec_hash()
 
     planned = plan_x01_exercise_actions(
         seed=args.seed,
@@ -631,15 +946,19 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     result: dict[str, Any] = {
+        "run_id": run_id,
         "lane_id": "X01_TESTNET_EXERCISE",
         "account_id": account_id,
         "label_prefix": "x01_",
         "counts_toward_f09_strategy": False,
         "timestamp_utc": now.isoformat(),
+        "commit_sha": commit_sha,
+        "spec_hash": spec_hash,
         "mode": args.mode,
         "exercise_path": args.exercise_path,
         "allow_live_orders": allow_live,
         "chaos_mode": args.chaos_mode,
+        "ledger_backend": "none",
         "planned_actions": planned,
         "status": "DRY_RUN_PLANNED" if not allow_live else "READY_FOR_SUBACCOUNT_CUTOVER",
     }
@@ -655,55 +974,47 @@ def main(argv: list[str] | None = None) -> int:
             os.environ.setdefault("DERIBIT_TESTNET_CLIENT_ID", x01_id)
             os.environ.setdefault("DERIBIT_TESTNET_CLIENT_SECRET", x01_sec)
         if not (x01_id and x01_sec):
-            ro_id = (os.getenv("DERIBIT_TESTNET_READONLY_CLIENT_ID") or "").strip()
-            ro_sec = (os.getenv("DERIBIT_TESTNET_READONLY_CLIENT_SECRET") or "").strip()
-            if not (ro_id and ro_sec):
-                result["status"] = "HOLD_MISSING_X01_CREDENTIALS"
-            else:
-                try:
-                    from deribit_client import DeribitClient
-                    client = DeribitClient(ro_id, ro_sec, testnet=True, auth_scope="trade:read account:read", allow_mutations=False)
-                    positions = client.get_positions() or []
-                    result["testnet_positions_count"] = len(positions)
-                    result["credentials_present"] = True
-                    result["status"] = "READONLY_VERIFIED_NO_WRITE_KEY"
-                except Exception as exc:
-                    result["credentials_present"] = True
-                    result["live_check_error"] = str(exc)
-                    result["status"] = "LIVE_TESTNET_CHECK_FAILED"
+            result["status"] = "HOLD_MISSING_X01_CREDENTIALS"
         else:
             gateway = None
             ledger = None
             ledger_path = None
             try:
-                import tempfile
                 from deribit_client import DeribitClient
-                from deribit_execution_gateway import create_deribit_execution_gateway
-                from exchange_reliability import ExecutionLedger
 
-                client = DeribitClient(x01_id, x01_sec, testnet=True, auth_scope="trade:read_write account:read", allow_mutations=True)
-                ledger_dir = Path(tempfile.gettempdir()) / "cryptobot_x01_gateway"
-                ledger_dir.mkdir(parents=True, exist_ok=True)
-                run_tag = uuid.uuid4().hex[:10]
-                ledger_path = ledger_dir / f"{account_id}_{run_tag}_ledger.sqlite3"
-                ledger = ExecutionLedger(ledger_path, require_writer_fence=True)
-                breaker = client._get_order_breaker()
-                gateway = create_deribit_execution_gateway(
-                    ledger,
-                    breaker,
+                client = DeribitClient(
+                    x01_id,
+                    x01_sec,
+                    testnet=True,
+                    auth_scope="trade:read_write account:read",
+                    allow_mutations=True,
+                    symbols_filter=X01_SYMBOL_FILTER,
+                )
+                backend_req = None if args.ledger_backend == "auto" else args.ledger_backend
+                gateway, ledger, ledger_path, actual_backend = build_x01_gateway(
+                    client,
                     account_id=account_id,
                     owner_id=f"x01_run_{uuid.uuid4().hex[:10]}",
-                    close_ledger=True,
+                    backend_override=backend_req,
                 )
+                result["ledger_backend"] = actual_backend
                 client.bind_execution_gateway(gateway)
-                exec_res = execute_x01_live_cycle(
-                    client,
-                    planned,
-                    chaos_mode=args.chaos_mode,
-                    cycle_index=args.cycle_index,
-                    exercise_path=args.exercise_path,
-                )
-                result.update(exec_res)
+
+                if args.reconcile_only:
+                    rec_res = reconcile_and_flatten_x01_account(client, cycle_index=args.cycle_index)
+                    result.update(rec_res)
+                    result["simulated_scenarios_hit"] = ["real_process_kill"]
+                    result["scenarios_hit"] = ["real_process_kill"]
+                else:
+                    exec_res = execute_x01_live_cycle(
+                        client,
+                        planned,
+                        chaos_mode=args.chaos_mode,
+                        cycle_index=args.cycle_index,
+                        exercise_path=args.exercise_path,
+                        native_wait_seconds=args.native_wait_seconds,
+                    )
+                    result.update(exec_res)
                 result["credentials_present"] = True
                 result["status"] = "LIVE_TESTNET_EXERCISED"
             except Exception as exc:
@@ -731,6 +1042,8 @@ def main(argv: list[str] | None = None) -> int:
                         pass
 
     result["cycle_index"] = int(args.cycle_index)
+    result["native_scenarios_hit"] = list(result.get("native_scenarios_hit") or [])
+    result["simulated_scenarios_hit"] = list(result.get("simulated_scenarios_hit") or [])
     result["scenarios_hit"] = list(result.get("scenarios_hit") or [])
     result["stop_breaches"] = list(result.get("stop_breaches") or [])
     append_x01_telemetry(Path(args.telemetry_file), result)

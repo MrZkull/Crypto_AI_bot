@@ -1012,6 +1012,11 @@ def api_balance():
 
 @app.route("/api/trades/open")
 def api_open_trades():
+    lane = str(request.args.get("lane") or "F09_LIVE_TESTNET").strip().upper()
+    overview = _query_all_lanes_readonly()
+    lanes = overview.get("lanes") or {}
+    if lane in lanes:
+        return jsonify(lanes[lane].get("open_trades") or [])
     ai_data = get("trades.json", {})
     client = deribit_client()
     if client:
@@ -1113,9 +1118,14 @@ def api_trades_heal():
 
 @app.route("/api/trades/history")
 def api_trade_history():
-    h = get("trade_history.json", [])
-    if not isinstance(h, list): h = []
-    return jsonify(list(reversed([x for x in h if x.get("signal") != "RECOVERED"][-100:])))
+    lane = str(request.args.get("lane") or "F09_LIVE_TESTNET").strip().upper()
+    overview = _query_all_lanes_readonly()
+    lanes = overview.get("lanes") or {}
+    if lane == "LEGACY_SCANNER_ARCHIVED":
+        return jsonify(lanes["LEGACY_SCANNER_ARCHIVED"].get("history") or [])
+    if lane == "F09_SHADOW_GATES":
+        return jsonify(lanes["F09_SHADOW_GATES"].get("shadow_trades") or [])
+    return jsonify(lanes.get("F09_LIVE_TESTNET", {}).get("history") or [])
 
 @app.route("/api/signals")
 def api_signals():
@@ -2021,6 +2031,203 @@ def _query_f09_neon_telemetry() -> dict:
         }
     except Exception as exc:
         return {"ok": False, "reason": type(exc).__name__, "cycles": [], "decisions": []}
+
+
+
+def _query_all_lanes_readonly() -> dict:
+    """Read-only Neon + local archived view for all 4 strictly separated lanes."""
+    now_iso = datetime.now(timezone.utc).isoformat()
+    f09_dsn = os.getenv("EXECUTION_LEDGER_DSN", "").strip()
+    x01_dsn = (os.getenv("X01_NEON_DSN") or f09_dsn).strip()
+    sslmode = os.getenv("EXECUTION_LEDGER_SSLMODE", "verify-full").strip().lower()
+
+    f09_live = {
+        "lane_id": "F09_LIVE_TESTNET",
+        "label": "F09 Live Testnet (LiquidityBot)",
+        "account_id": "deribit_testnet_f09",
+        "label_prefix": "f09_",
+        "freshness_utc": now_iso,
+        "open_trades": [],
+        "history": [],
+        "metrics": {"open_count": 0, "closed_count": 0, "win_rate": None, "total_pnl_usdc": 0.0, "equity_usdc": None},
+        "source": "NEON_POSTGRES",
+        "ok": False,
+    }
+    f09_shadow = {
+        "lane_id": "F09_SHADOW_GATES",
+        "label": "F09 Prospective Shadow & Gate O/E",
+        "account_id": "mainnet_paper_shadow",
+        "label_prefix": "f09_shadow_",
+        "freshness_utc": now_iso,
+        "shadow_trades": [],
+        "gate_status": {},
+        "source": "NEON_POSTGRES_AND_DECISIONS",
+        "ok": False,
+    }
+    x01_monitor = {
+        "lane_id": "X01_PLUMBING_MONITOR",
+        "label": "X01 Testnet Plumbing & Chaos Monitor",
+        "account_id": "deribit_testnet_x01",
+        "label_prefix": "x01_",
+        "freshness_utc": now_iso,
+        "runs": [],
+        "clean_days": 0,
+        "breaches": 0,
+        "source": "NEON_POSTGRES",
+        "ok": False,
+    }
+
+    legacy_hist = get("trade_history.json", [])
+    if not isinstance(legacy_hist, list):
+        legacy_hist = []
+    legacy_real = [h for h in legacy_hist if h.get("signal") != "RECOVERED" and not h.get("pnl_unverified", False)]
+    legacy_wins = [h for h in legacy_real if float(h.get("pnl") or 0) > 0]
+    legacy_pnl = round(sum(float(h.get("pnl") or 0) for h in legacy_real), 4)
+    legacy_wr = round((len(legacy_wins) / len(legacy_real)) * 100.0, 1) if legacy_real else 0.0
+    legacy_lane = {
+        "lane_id": "LEGACY_SCANNER_ARCHIVED",
+        "label": "Legacy 15m Scanner (Archived · PREDICT_ONLY)",
+        "account_id": "legacy_paper_json",
+        "label_prefix": "bot_ (inactive)",
+        "freshness_utc": get("scan_status.json", {}).get("timestamp") or now_iso,
+        "open_trades": [],
+        "history": list(reversed(legacy_real[-100:])),
+        "metrics": {
+            "open_count": 0,
+            "closed_count": len(legacy_real),
+            "wins": len(legacy_wins),
+            "losses": len(legacy_real) - len(legacy_wins),
+            "win_rate": legacy_wr,
+            "total_pnl_usdc": legacy_pnl,
+        },
+        "source": "REPO_JSON_ARCHIVED",
+        "ok": True,
+    }
+
+    try:
+        import psycopg
+        from psycopg.rows import dict_row
+
+        def _conn(dsn_val: str):
+            kw = {"sslmode": sslmode, "connect_timeout": 10, "row_factory": dict_row}
+            if sslmode in {"verify-ca", "verify-full"} and "sslrootcert=" not in dsn_val.lower():
+                try:
+                    import certifi
+                    kw["sslrootcert"] = certifi.where()
+                except Exception:
+                    pass
+            return psycopg.connect(dsn_val, **kw)
+
+        if f09_dsn:
+            with _conn(f09_dsn) as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT cycle_id, account_id, spec_id, commit_sha, mode, status,
+                               risk_equity_usdc, open_positions_count, quarantined_locked_count,
+                               executed_count, trailing_edits_count, is_pre_clock, payload_json, created_at_utc
+                        FROM f09_forward_cycles
+                        ORDER BY created_at_utc DESC
+                        LIMIT 60
+                        """
+                    )
+                    cycles = [dict(r) for r in cur.fetchall()]
+                    if cycles:
+                        latest = cycles[0]
+                        f09_live["freshness_utc"] = latest["created_at_utc"].isoformat() if hasattr(latest["created_at_utc"], "isoformat") else str(latest["created_at_utc"])
+                        f09_live["metrics"]["equity_usdc"] = float(latest["risk_equity_usdc"]) if latest.get("risk_equity_usdc") is not None else None
+                        p_latest = latest.get("payload_json") or {}
+                        if isinstance(p_latest, str):
+                            p_latest = json.loads(p_latest)
+                        for pos in p_latest.get("open_positions") or []:
+                            f09_live["open_trades"].append({
+                                "lane": "F09_LIVE_TESTNET",
+                                "lane_badge": "F09 LIVE TESTNET · f09_",
+                                "symbol": pos.get("symbol") or pos.get("instrument_name"),
+                                "instrument_name": pos.get("instrument_name"),
+                                "signal": str(pos.get("side") or pos.get("direction") or "BUY").upper(),
+                                "entry": float(pos.get("entry_price") or pos.get("average_price") or 0.0),
+                                "live_price": float(pos.get("mark_price") or 0.0),
+                                "stop": float(pos.get("stop_price") or 0.0),
+                                "qty": abs(float(pos.get("quantity") or pos.get("size") or 0.0)),
+                                "unrealised": float(pos.get("unrealized_pnl") or 0.0),
+                                "client_label": pos.get("entry_label") or "f09_",
+                                "opened_at": f09_live["freshness_utc"],
+                            })
+                        f09_live["metrics"]["open_count"] = len(f09_live["open_trades"])
+
+                        for cyc in cycles:
+                            cp = cyc.get("payload_json") or {}
+                            if isinstance(cp, str):
+                                cp = json.loads(cp)
+                            ts_c = cyc["created_at_utc"].isoformat() if hasattr(cyc["created_at_utc"], "isoformat") else str(cyc["created_at_utc"])
+                            for ex in cp.get("executed_entries") or []:
+                                f09_live["history"].append({
+                                    "lane": "F09_LIVE_TESTNET",
+                                    "lane_badge": "F09 LIVE TESTNET · f09_",
+                                    "symbol": ex.get("symbol") or ex.get("instrument_name"),
+                                    "signal": str(ex.get("side") or "BUY").upper(),
+                                    "entry": float(ex.get("entry_price") or ex.get("fill_price") or 0.0),
+                                    "close": float(ex.get("exit_price") or ex.get("fill_price") or 0.0),
+                                    "pnl": float(ex.get("realized_pnl_usdc") or 0.0),
+                                    "close_reason": ex.get("status") or "F09_TESTNET_EXEC",
+                                    "opened_at": ts_c,
+                                    "client_label": ex.get("entry_label") or "f09_",
+                                })
+                        f09_live["metrics"]["closed_count"] = len(f09_live["history"])
+                    f09_live["ok"] = True
+
+        if x01_dsn:
+            with _conn(x01_dsn) as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT run_id, account_id, cycle_index, mode, chaos_mode, status,
+                               commit_sha, spec_hash, ledger_backend, scenarios_json, breaches_json, created_at_utc
+                        FROM x01_exercise_runs
+                        ORDER BY created_at_utc DESC
+                        LIMIT 60
+                        """
+                    )
+                    xrows = [dict(r) for r in cur.fetchall()]
+                    if xrows:
+                        x01_monitor["freshness_utc"] = xrows[0]["created_at_utc"].isoformat() if hasattr(xrows[0]["created_at_utc"], "isoformat") else str(xrows[0]["created_at_utc"])
+                    for xr in xrows:
+                        xr["created_at_utc"] = xr["created_at_utc"].isoformat() if hasattr(xr["created_at_utc"], "isoformat") else str(xr["created_at_utc"])
+                        x01_monitor["runs"].append(xr)
+                    x01_monitor["ok"] = True
+
+        from scripts.check_f09_gate_status import evaluate_all_gates_readonly
+        gate_rep = evaluate_all_gates_readonly()
+        f09_shadow["gate_status"] = gate_rep
+        f09_shadow["ok"] = True
+        x01_monitor["clean_days"] = gate_rep.get("x01_summary", {}).get("x01_clean_days", 0)
+        x01_monitor["breaches"] = gate_rep.get("x01_summary", {}).get("unprovoked_breaches", 0)
+    except Exception as exc:
+        f09_live["error"] = type(exc).__name__
+
+    return {
+        "ok": True,
+        "generated_at_utc": now_iso,
+        "default_lane": "F09_LIVE_TESTNET",
+        "lanes": {
+            "F09_LIVE_TESTNET": f09_live,
+            "F09_SHADOW_GATES": f09_shadow,
+            "X01_PLUMBING_MONITOR": x01_monitor,
+            "LEGACY_SCANNER_ARCHIVED": legacy_lane,
+        },
+    }
+
+
+@app.route("/api/lanes/overview", methods=["GET"])
+def api_lanes_overview():
+    now = time.time()
+    if "lanes_overview" in _cache and (now - _cache_ts.get("lanes_overview", 0)) < 20:
+        return jsonify(_cache["lanes_overview"])
+    payload = _query_all_lanes_readonly()
+    _cache["lanes_overview"] = payload
+    _cache_ts["lanes_overview"] = now
+    return jsonify(payload)
 
 
 @app.route("/api/f09/telemetry", methods=["GET"])
