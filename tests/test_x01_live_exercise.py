@@ -119,8 +119,27 @@ def test_native_vs_simulated_x01_scenarios_and_clean_day_denominator(tmp_path):
     r_pair = execute_x01_live_cycle(c_pair, actions, chaos_mode="NONE", cycle_index=13, exercise_path="MULTI_POSITION_PAIR", native_wait_seconds=1)
     assert "multi_position_pair" in r_pair["native_scenarios_hit"]
 
+    from deribit_execution_gateway import ExecutionGatewayBlocked
+    c_flip = FakeNativeX01Client()
+    orig_place_mkt = c_flip.place_market_order
+    def _guarded_place_mkt(symbol, side, amount, reduce_only=False, *, client_label=None):
+        if str(client_label or "").endswith("_fl"):
+            raise ExecutionGatewayBlocked("Opposite-direction flip blocked by durable gateway")
+        return orig_place_mkt(symbol, side, amount, reduce_only=reduce_only, client_label=client_label)
+    c_flip.place_market_order = _guarded_place_mkt
+    r_flip = execute_x01_live_cycle(c_flip, actions, chaos_mode="NONE", cycle_index=14, exercise_path="OPPOSITE_DIR_FLIP_GUARD")
+    assert "opposite_dir_flip_blocked" in r_flip["native_scenarios_hit"]
+
+    c_prog_tp = FakeNativeX01Client()
+    c_prog_tp.place_limit_order = lambda symbol, side, amount, price, stop_price=None, use_reduce_only=False, *, client_label=None: {
+        "order": {"order_id": "tp_unfilled", "order_state": "open", "filled_amount": 0.0}
+    }
+    r_prog_tp = execute_x01_live_cycle(c_prog_tp, actions, chaos_mode="NONE", cycle_index=15, exercise_path="NATIVE_TP_FILL", native_wait_seconds=1)
+    assert "programmatic_tp_exit" in r_prog_tp["simulated_scenarios_hit"]
+    assert "native_tp_fill" not in r_prog_tp["native_scenarios_hit"]
+
     c_fault = FakeNativeX01Client()
-    r_fault = execute_x01_live_cycle(c_fault, actions, chaos_mode="INJECTED_API_FAULTS", cycle_index=14)
+    r_fault = execute_x01_live_cycle(c_fault, actions, chaos_mode="INJECTED_API_FAULTS", cycle_index=16)
     assert "injected_api_faults" in r_fault["simulated_scenarios_hit"]
 
     tfile = tmp_path / "x01_denom.jsonl"
@@ -156,3 +175,26 @@ def test_gate_status_slot_realization_and_signed_decisions():
     assert stats["expected_slots"] == 6
     assert stats["realized_slots"] == 6
     assert stats["slot_realization_pct"] == 100.0
+
+    from f09_graduation_gates import evaluate_gate_e_bayesian_sequential, evaluate_gate_o_operations
+    small_sample_gate_e = evaluate_gate_e_bayesian_sequential([1.5] * 20)
+    assert small_sample_gate_e["prospective_trades"] == 20
+    assert small_sample_gate_e["unlocked_tier"] == 0
+    assert small_sample_gate_e["verdict"] == "INSUFFICIENT_PROSPECTIVE_TRADES"
+
+    full_sample_gate_e = evaluate_gate_e_bayesian_sequential([0.45] * 80)
+    assert full_sample_gate_e["prospective_trades"] == 80
+    assert full_sample_gate_e["unlocked_tier"] >= 1
+
+    blocked_unprotected = evaluate_gate_o_operations({
+        "x01_clean_days": 14,
+        "f09_forward_days": 28,
+        "unprotected_positions": 1,
+        "unreconciled_positions": 0,
+        "slot_realization_pct": 100.0,
+        "shadow_costs_within_budget": True,
+        "kill_switch_drills_passed": True,
+        "legal_and_tax_checks_done": True,
+    })
+    assert blocked_unprotected["passed"] is False
+    assert "zero_unprotected_positions" in blocked_unprotected["missing"]

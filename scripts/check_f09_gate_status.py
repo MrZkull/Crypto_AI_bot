@@ -106,6 +106,7 @@ def evaluate_all_gates_readonly() -> dict[str, Any]:
 
     x01_rows: list[dict[str, Any]] = []
     f09_cycles: list[dict[str, Any]] = []
+    unprotected_intent_ids: list[str] = []
     shadow_r_multiples: list[float] = []
     db_errors: list[str] = []
 
@@ -143,6 +144,23 @@ def evaluate_all_gates_readonly() -> dict[str, Any]:
                         """
                     )
                     f09_cycles = [dict(r) for r in cur.fetchall()]
+                    cur.execute(
+                        """
+                        SELECT intent_id
+                        FROM order_intents
+                        WHERE exchange = 'DERIBIT'
+                          AND environment = 'testnet'
+                          AND account_id = 'deribit_testnet_f09'
+                          AND reduce_only = FALSE
+                          AND CAST(filled_quantity AS NUMERIC) > 0
+                          AND (
+                              protection_state NOT IN ('PROTECTED', 'FLAT_VERIFIED')
+                              OR (protection_state = 'PROTECTED' AND CAST(protected_quantity AS NUMERIC) < CAST(required_protection_quantity AS NUMERIC))
+                              OR (protection_state = 'FLAT_VERIFIED' AND CAST(required_protection_quantity AS NUMERIC) <> 0)
+                          )
+                        """
+                    )
+                    unprotected_intent_ids = [str(r["intent_id"]) for r in cur.fetchall()]
         except Exception as exc:
             db_errors.append(f"f09_query_failed:{type(exc).__name__}")
     else:
@@ -176,21 +194,51 @@ def evaluate_all_gates_readonly() -> dict[str, Any]:
     slot_stats = compute_slot_realization_from_timestamps(cycle_ts, tolerance_seconds=900)
     latest_open_pos = int(f09_cycles[-1].get("open_positions_count") or 0) if f09_cycles else 0
 
+    spec_path = REPO_ROOT / "config" / "f09_spec_v1.json"
+    max_roundtrip_cost_bps = 25.0
+    max_entry_slippage_bps = 12.5
+    if spec_path.is_file():
+        try:
+            spec_obj = json.loads(spec_path.read_text(encoding="utf-8"))
+            exec_rules = spec_obj.get("execution_and_risk_rule") or {}
+            if exec_rules.get("max_roundtrip_cost_bps") is not None:
+                max_roundtrip_cost_bps = float(exec_rules["max_roundtrip_cost_bps"])
+            if exec_rules.get("max_entry_slippage_bps") is not None:
+                max_entry_slippage_bps = float(exec_rules["max_entry_slippage_bps"])
+        except Exception:
+            pass
+
+    entry_slippages_bps: list[float] = []
+    shadow_roundtrip_costs_bps: list[float] = []
     for r in f09_cycles:
         p = r.get("payload_json") or {}
         if isinstance(p, str):
             p = json.loads(p)
+        for entry in p.get("executed_entries") or []:
+            if entry.get("entry_slippage_bps") is not None:
+                entry_slippages_bps.append(abs(float(entry["entry_slippage_bps"])))
         for tr in p.get("closed_shadow_trades") or []:
             if tr.get("net_r") is not None:
                 shadow_r_multiples.append(float(tr["net_r"]))
+            if tr.get("cost_bps") is not None:
+                shadow_roundtrip_costs_bps.append(float(tr["cost_bps"]))
+
+    mean_entry_slip_bps = round(sum(entry_slippages_bps) / len(entry_slippages_bps), 3) if entry_slippages_bps else 0.0
+    mean_shadow_cost_bps = round(sum(shadow_roundtrip_costs_bps) / len(shadow_roundtrip_costs_bps), 3) if shadow_roundtrip_costs_bps else 0.0
+    costs_ok = (
+        bool(f09_cycles)
+        and not db_errors
+        and mean_entry_slip_bps <= max_entry_slippage_bps
+        and mean_shadow_cost_bps <= max_roundtrip_cost_bps
+    )
 
     gate_o_inputs = {
         "x01_clean_days": len(clean_dates),
         "f09_forward_days": slot_stats["f09_forward_days"],
-        "unprotected_positions": 0 if not db_errors else 1,
+        "unprotected_positions": len(unprotected_intent_ids) if not db_errors else 1,
         "unreconciled_positions": unprovoked_breaches,
         "slot_realization_pct": slot_stats["slot_realization_pct"],
-        "shadow_costs_within_budget": bool(f09_cycles) and not db_errors,
+        "shadow_costs_within_budget": costs_ok,
         "kill_switch_drills_passed": bool(ks_ref and ks_ref.get("status") == "PASSED"),
         "legal_and_tax_checks_done": bool(lt_ref and lt_ref.get("status") == "PASSED"),
     }
@@ -227,6 +275,11 @@ def evaluate_all_gates_readonly() -> dict[str, Any]:
         "f09_slot_realization": {
             **slot_stats,
             "latest_open_positions_count": latest_open_pos,
+            "unprotected_intent_ids": unprotected_intent_ids,
+            "mean_entry_slippage_bps": mean_entry_slip_bps,
+            "mean_shadow_cost_bps": mean_shadow_cost_bps,
+            "max_entry_slippage_bps_budget": max_entry_slippage_bps,
+            "max_roundtrip_cost_bps_budget": max_roundtrip_cost_bps,
         },
         "gate_o": gate_o,
         "gate_e": {

@@ -36,6 +36,7 @@ def evaluate_gate_e_bayesian_sequential(
     prior_sd_r: float = 0.15,
     assumed_obs_sd_r: float = 1.20,
     tier_thresholds: tuple[float, float, float] = (0.80, 0.90, 0.95),
+    min_prospective_trades: int = 80,
 ) -> dict[str, Any]:
     """Evaluate Gate E (Edge) using prospective Mainnet paper-shadow R-multiples only.
 
@@ -71,7 +72,9 @@ def evaluate_gate_e_bayesian_sequential(
     prob_pos = 0.5 * (1.0 + math.erf(z / math.sqrt(2.0)))
 
     t1, t2, t3 = tier_thresholds
-    if prob_pos >= t3:
+    if n < int(min_prospective_trades):
+        tier, verdict = 0, "INSUFFICIENT_PROSPECTIVE_TRADES"
+    elif prob_pos >= t3:
         tier, verdict = 3, "TIER_3_FULL_SCALE"
     elif prob_pos >= t2:
         tier, verdict = 2, "TIER_2_MEDIUM_SCALE"
@@ -83,6 +86,7 @@ def evaluate_gate_e_bayesian_sequential(
     return {
         "gate": "GATE_E_BAYESIAN_SEQUENTIAL",
         "prospective_trades": n,
+        "min_prospective_trades_required": int(min_prospective_trades),
         "sample_mean_r": round(sample_mean, 5),
         "sample_sd_r": round(sample_sd, 5),
         "posterior_mean_r": round(post_mean, 5),

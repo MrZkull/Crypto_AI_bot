@@ -4,14 +4,14 @@
 
 ## 1. Active & Archived Lanes
 
-| Workflow | Lane | Schedule (UTC) | Mode | Subaccount | Label Prefix | Evidence Class | Mutations |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `pipeline_f09_4h_testnet.yml` (ACTIVE) | F09 Live Testnet (LiquidityBot) | `5 */4 * * *` | live-testnet (4H bar close) | `deribit_testnet_f09` | `f09_` | OFFICIAL_FORWARD_TESTNET_PLUMBING_AND_SHADOW | true (Deribit Testnet only; Mainnet blocked) |
-| `pipeline_x01_testnet_exercise.yml` (ACTIVE) | X01 Testnet Exercise (30m Plumbing & Chaos) | `*/30 * * * *` | live-testnet (AUTO rotation + chaos hooks) | `deribit_testnet_x01` | `x01_` | NON_STRATEGY_EXERCISE_TELEMETRY (counts_toward_f09_strategy=False) | true (Deribit Testnet only; flattened every cycle) |
-| `pipeline_x01_native_scenarios.yml` (ACTIVE) | X01 Native Stop/TP Trigger Verification (Hourly) | `17 * * * *` | live-testnet (NATIVE_STOP_TRIGGER / NATIVE_TP_FILL) | `deribit_testnet_x01` | `x01_` | NATIVE_EXCHANGE_TRIGGER_EVIDENCE (counts_toward_f09_strategy=False) | true (Deribit Testnet only; 20m native trigger wait + flatten) |
-| `crypto_bot.yml` (ACTIVE) | Legacy 15m Scanner (Archived) | `4,19,34,49 * * * *` | PREDICT_ONLY (new entries hard-blocked) | `none (read-only / paper JSON state)` | `bot_ (inactive)` | LEGACY_ARCHIVED_SCANNER (not F08; not F09) | false (new entries asserted blocked in workflow preflight) |
-| `testnet_deribit_daily_risk_baseline.yml` (ACTIVE) | Daily USDC Risk Baseline Capture | `2,7,12,17 0 * * *` | read-only (00:02-00:17 UTC) | `deribit_testnet_f09 (read-only key)` | `none` | RISK_BASELINE_CHECKPOINT | false |
-| `testnet_deribit_readonly_preflight.yml` (ACTIVE) | Deribit Testnet Read-Only Preflight | manual | workflow_dispatch read-only | `deribit_testnet_readonly` | `none` | READONLY_PREFLIGHT_EVIDENCE | false |
+| Workflow | Lane | Schedule (UTC) | Mode | Subaccount | Label Prefix | Evidence Class | Mutations | Storage |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `pipeline_f09_4h_testnet.yml` (ACTIVE) | F09 Live Testnet (LiquidityBot) | `5 */4 * * *` | live-testnet (4H bar close) | `deribit_testnet_f09` | `f09_` | OFFICIAL_FORWARD_TESTNET_PLUMBING_AND_SHADOW | true (Deribit Testnet only; Mainnet blocked) | Neon PostgreSQL (f09_forward_cycles, f09_forward_symbol_decisions, order_intents) |
+| `pipeline_x01_testnet_exercise.yml` (ACTIVE) | X01 Testnet Exercise (30m Plumbing & Chaos) | `*/30 * * * *` | live-testnet (AUTO rotation + chaos hooks) | `deribit_testnet_x01` | `x01_` | NON_STRATEGY_EXERCISE_TELEMETRY (counts_toward_f09_strategy=False) | true (Deribit Testnet only; flattened every cycle) | Neon PostgreSQL (x01_exercise_runs + PostgresExecutionLedger) |
+| `pipeline_x01_native_scenarios.yml` (ACTIVE) | X01 Native Stop/TP Trigger Verification (Hourly) | `17 * * * *` | live-testnet (NATIVE_STOP_TRIGGER / NATIVE_TP_FILL) | `deribit_testnet_x01` | `x01_` | NATIVE_EXCHANGE_TRIGGER_EVIDENCE (counts_toward_f09_strategy=False) | true (Deribit Testnet only; 20m native trigger wait + flatten) | Neon PostgreSQL (x01_exercise_runs + PostgresExecutionLedger) |
+| `crypto_bot.yml` (ACTIVE) | Legacy 15m Scanner (Archived) | `4,19,34,49 * * * *` | PREDICT_ONLY (new entries hard-blocked) | `none (read-only / paper JSON state)` | `bot_ (inactive)` | LEGACY_ARCHIVED_SCANNER (not F08; not F09) | false (new entries asserted blocked in workflow preflight) | Repository JSON (trades.json, trade_history.json, signals.json) |
+| `testnet_deribit_daily_risk_baseline.yml` (ACTIVE) | Daily USDC Risk Baseline Capture | `2,7,12,17 0 * * *` | read-only (00:02-00:17 UTC) | `deribit_testnet_f09 (read-only key)` | `none` | RISK_BASELINE_CHECKPOINT | false | Neon PostgreSQL (daily risk baseline) + redacted artifact |
+| `testnet_deribit_readonly_preflight.yml` (ACTIVE) | Deribit Testnet Read-Only Preflight | manual | workflow_dispatch read-only | `deribit_testnet_readonly` | `none` | READONLY_PREFLIGHT_EVIDENCE | false | Redacted workflow artifact |
 
 ## 2. Historical & Governance Boundaries
 

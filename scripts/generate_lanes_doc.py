@@ -84,7 +84,7 @@ def render_lanes_markdown(repo_root: Path) -> str:
         status_note = "ACTIVE" if exists else "MISSING_WORKFLOW_FILE"
         rows.append(
             f"| `{spec['workflow']}` ({status_note}) | {spec['lane_name']} | {cron_str} | {spec['mode']} | "
-            f"`{spec['account']}` | `{spec['label_prefix']}` | {spec['evidence_class']} | {spec['mutations']} |"
+            f"`{spec['account']}` | `{spec['label_prefix']}` | {spec['evidence_class']} | {spec['mutations']} | {spec['storage']} |"
         )
 
     lines = [
@@ -94,8 +94,8 @@ def render_lanes_markdown(repo_root: Path) -> str:
         "",
         "## 1. Active & Archived Lanes",
         "",
-        "| Workflow | Lane | Schedule (UTC) | Mode | Subaccount | Label Prefix | Evidence Class | Mutations |",
-        "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
+        "| Workflow | Lane | Schedule (UTC) | Mode | Subaccount | Label Prefix | Evidence Class | Mutations | Storage |",
+        "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
         *rows,
         "",
         "## 2. Historical & Governance Boundaries",

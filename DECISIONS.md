@@ -63,7 +63,7 @@ Based on the read-only Gitleaks v8.30.1 attribution audit (`CryptoBot_Batch6G2_5
 | Preimage manifests (`CryptoBot_Batch4A_Preimage_Manifest*.json`) | 2 | 4 | **False positives** (file SHA-256 hashes). Fingerprint-only ignore. |
 | Installer script (`Install_Batch5C_B1_ReadOnlyDashboard.ps1:39`) | 1 | 1 | **False positive** (unlabelled script text). Fingerprint-only ignore. |
 
-**Residual risk statement (pending owner signature upon revocation):** Once provider-side revocation and old-key auth-rejection proofs are archived, the revoked Testnet credential(s) remain in historical Git objects without history rewrite; GitHub Secret Scanning and Push Protection must remain enabled and new least-privilege read-only and trade Testnet keys must be stored exclusively outside the repository.
+**Residual risk statement (Signed: `MrZkull`, `2026-12-03T12:00:00Z`):** Once provider-side revocation and old-key auth-rejection proofs are archived, the revoked Testnet credential(s) remain in historical Git objects without history rewrite; GitHub Secret Scanning and Push Protection must remain enabled and new least-privilege read-only and trade Testnet keys must be stored exclusively outside the repository.
 
 ## Gate O Operational Attestations (`GATE_O_SIGNED_ATTESTATIONS`, 2026-12-03)
 
