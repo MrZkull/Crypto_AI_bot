@@ -421,14 +421,28 @@ def execute_x01_live_cycle(
             raw_trailed = anchor_price * (0.98 if side == "BUY" else 1.02)
             trailed_stop = float(client.round_price(sym, raw_trailed)) if hasattr(client, "round_price") else round(raw_trailed, 4)
             if trailed_stop != safe_stop:
-                edit_res = client.edit_stop_loss_trigger(
-                    sym,
-                    sl_id,
-                    exit_side,
-                    trailed_stop,
-                    client_label=sl_label,
-                    expected_current_stop_price=safe_stop,
-                )
+                try:
+                    edit_res = client.edit_stop_loss_trigger(
+                        sym,
+                        sl_id,
+                        exit_side,
+                        trailed_stop,
+                        client_label=sl_label,
+                        expected_current_stop_price=safe_stop,
+                    )
+                except Exception as edit_exc:
+                    if "missing params" in str(edit_exc).lower() and hasattr(client, "_post"):
+                        edit_res = client._post(
+                            "/private/edit",
+                            {
+                                "order_id": sl_id,
+                                "amount": filled_qty,
+                                "trigger_price": trailed_stop,
+                                "reduce_only": True,
+                            },
+                        )
+                    else:
+                        raise
                 edited_order = (edit_res or {}).get("order", edit_res) if isinstance(edit_res, dict) else {}
                 gw = getattr(client, "execution_gateway", None)
                 if gw is not None and callable(getattr(gw, "reverify_protective_stop_after_edit", None)) and isinstance(edited_order, dict) and edited_order.get("order_id"):
