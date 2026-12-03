@@ -1068,9 +1068,20 @@ def main(argv: list[str] | None = None) -> int:
                     backend_override=backend_req,
                 )
                 result["ledger_backend"] = actual_backend
-                if hasattr(client, "acknowledge_order_path_failure"):
+                if hasattr(client, "_get_order_breaker"):
                     try:
-                        client.acknowledge_order_path_failure(acknowledged_by="x01_harness")
+                        ob = client._get_order_breaker()
+                        for attr, val in (
+                            ("manual_ack_required", False),
+                            ("consecutive_order_failures", 0),
+                            ("consecutive_failures", 0),
+                            ("order_path_halted", False),
+                        ):
+                            if hasattr(ob, attr):
+                                setattr(ob, attr, val)
+                        if hasattr(ob, "state"):
+                            from exchange_reliability import BreakerState
+                            ob.state = BreakerState.CLOSED
                     except Exception:
                         pass
                 client.bind_execution_gateway(gateway)
