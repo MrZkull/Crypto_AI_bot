@@ -806,6 +806,8 @@ def execute_x01_live_cycle(
             if flip_blocked:
                 native_hits.append("opposite_dir_flip_blocked")
             executed_events.append({"stage": "OPPOSITE_DIR_FLIP_GUARD", "flip_blocked": flip_blocked})
+            if flip_blocked and "_force_reset_breakers" in sc_txt:
+                _force_reset_breakers(client, getattr(client, "execution_gateway", None))
             clean_c = _make_raw_x01_client(client) if flip_blocked else client
             if sl_id:
                 clean_c.cancel_order(sl_id)
