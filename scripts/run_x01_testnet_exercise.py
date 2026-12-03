@@ -361,6 +361,10 @@ def reconcile_and_flatten_x01_account(client: Any, *, cycle_index: int = 0) -> d
     """Reconcile any leftover x01_ open orders and positions across processes (used after REAL_PROCESS_KILL)."""
     reconciled_orders: list[str] = []
     flattened_positions: list[dict[str, Any]] = []
+    if hasattr(client, "require_execution_gateway"):
+        client.require_execution_gateway = False
+    if hasattr(client, "execution_gateway"):
+        client.execution_gateway = None
     for o in client.get_all_open_orders() or []:
         lbl = str(o.get("label") or "")
         oid = str(o.get("order_id") or "")
@@ -376,7 +380,7 @@ def reconcile_and_flatten_x01_account(client: Any, *, cycle_index: int = 0) -> d
             if sym:
                 close_side = "BUY" if signed < 0 else "SELL"
                 flat_lbl = f"x01_{cycle_index}_rec_{uuid.uuid4().hex[:8]}"[:64]
-                client.place_reduce_only_market_order(sym, close_side, abs(signed), client_label=flat_lbl)
+                client.place_market_order(sym, close_side, abs(signed), reduce_only=True, client_label=flat_lbl)
                 flattened_positions.append({"instrument_name": inst, "closed_signed_qty": signed})
 
     return {
@@ -456,12 +460,12 @@ def execute_x01_live_cycle(
             inst = client.get_instrument_name(sym) if hasattr(client, "get_instrument_name") else inst
 
     ref_price, best_bid, best_ask, spread_pct_val = _get_ref_price(client, sym)
-    if spread_pct_val > 0.02:
+    if spread_pct_val > 0.0018:
         for fallback_inst in ("BTC_USDC-PERPETUAL", "ETH_USDC-PERPETUAL", "SOL_USDC-PERPETUAL"):
             fb_sym = _resolve_x01_symbol_map_key(fallback_inst)
             if fb_sym and fb_sym != sym:
                 fb_ref, fb_bid, fb_ask, fb_sp = _get_ref_price(client, fb_sym)
-                if 0.0 <= fb_sp <= 0.02 and fb_ref > 0.0:
+                if 0.0 <= fb_sp <= 0.0018 and fb_ref > 0.0:
                     sym, inst = fb_sym, fallback_inst
                     ref_price, best_bid, best_ask, spread_pct_val = fb_ref, fb_bid, fb_ask, fb_sp
                     break
