@@ -532,10 +532,19 @@ def execute_x01_live_cycle(
 
     # --- MULTI_POSITION_PAIR: 2 simultaneous positions (1 BUY + 1 SELL on distinct instruments) ---
     if path_choice == "MULTI_POSITION_PAIR":
-        sym1 = _resolve_x01_symbol_map_key("BTC_USDC-PERPETUAL") or sym
-        sym2 = _resolve_x01_symbol_map_key("ETH_USDC-PERPETUAL") or sym
-        inst1 = "BTC_USDC-PERPETUAL"
-        inst2 = "ETH_USDC-PERPETUAL"
+        liquid_pairs = []
+        for cand_inst in ("ETH_USDC-PERPETUAL", "SOL_USDC-PERPETUAL", "BTC_USDC-PERPETUAL", "XRP_USDC-PERPETUAL"):
+            c_sym = _resolve_x01_symbol_map_key(cand_inst)
+            if c_sym:
+                c_ref, _, _, c_sp = _get_ref_price(client, c_sym)
+                if c_ref > 0 and 0.0 <= c_sp <= 0.002:
+                    liquid_pairs.append((c_sym, cand_inst))
+        if len(liquid_pairs) < 2:
+            liquid_pairs = [
+                (_resolve_x01_symbol_map_key("ETH_USDC-PERPETUAL") or sym, "ETH_USDC-PERPETUAL"),
+                (_resolve_x01_symbol_map_key("SOL_USDC-PERPETUAL") or sym, "SOL_USDC-PERPETUAL"),
+            ]
+        (sym1, inst1), (sym2, inst2) = liquid_pairs[0], liquid_pairs[1]
         p1, _, _, _ = _get_ref_price(client, sym1)
         p2, _, _, _ = _get_ref_price(client, sym2)
         q1, _ = _quantize_qty(client, sym1, p1, 22.0)
@@ -717,6 +726,8 @@ def execute_x01_live_cycle(
                 flip_blocked = True
             if flip_blocked:
                 native_hits.append("opposite_dir_flip_blocked")
+                if hasattr(client, "_gateway_halted"):
+                    client._gateway_halted = False
             executed_events.append({"stage": "OPPOSITE_DIR_FLIP_GUARD", "flip_blocked": flip_blocked})
             if sl_id:
                 client.cancel_order(sl_id)
