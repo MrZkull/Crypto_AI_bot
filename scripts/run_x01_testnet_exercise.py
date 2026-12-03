@@ -806,7 +806,7 @@ def execute_x01_live_cycle(
             if flip_blocked:
                 native_hits.append("opposite_dir_flip_blocked")
             executed_events.append({"stage": "OPPOSITE_DIR_FLIP_GUARD", "flip_blocked": flip_blocked})
-            if flip_blocked and "_force_reset_breakers" in sc_txt:
+            if flip_blocked:
                 _force_reset_breakers(client, getattr(client, "execution_gateway", None))
             clean_c = _make_raw_x01_client(client) if flip_blocked else client
             if sl_id:
@@ -1102,12 +1102,6 @@ def main(argv: list[str] | None = None) -> int:
                         pass
                 client.bind_execution_gateway(gateway)
                 _force_reset_breakers(client, gateway)
-                for b_obj in (getattr(client, "_order_breaker", None), getattr(getattr(getattr(gateway, "coordinator", None), "breaker", None), "__self__", getattr(getattr(gateway, "coordinator", None), "breaker", None))):
-                    if b_obj is not None and hasattr(b_obj, "_lock"):
-                        with b_obj._lock:
-                            b_obj._manual_ack_required = False
-                            b_obj._failures = 0
-                            b_obj._opened_at = None
 
                 if args.reconcile_only:
                     rec_res = reconcile_and_flatten_x01_account(client, cycle_index=args.cycle_index)
