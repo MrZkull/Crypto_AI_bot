@@ -1,4 +1,4 @@
-﻿"""Unit tests for X01 live cycle execution, chaos scenarios, and coverage aggregation."""
+"""Unit tests for X01 live cycle execution, live bracket path, chaos scenarios, and coverage aggregation."""
 from __future__ import annotations
 
 from scripts.run_x01_testnet_exercise import execute_x01_live_cycle, summarize_x01_scenario_coverage
@@ -7,7 +7,10 @@ from scripts.run_x01_testnet_exercise import execute_x01_live_cycle, summarize_x
 class FakeX01Client:
     def __init__(self):
         self.placed = []
+        self.stops = []
+        self.edited = []
         self.cancelled = []
+        self.reduced = []
 
     def get_positions(self):
         return []
@@ -22,10 +25,13 @@ class FakeX01Client:
         return {"is_active": True}
 
     def get_order_book_spread(self, symbol):
-        return {"mark_price": 2000.0, "mid_price": 2000.0}
+        return {"best_bid": 1999.5, "best_ask": 2000.5, "spread_pct": 0.0005}
 
     def get_min_trade_amount(self, symbol):
         return 0.001
+
+    def round_price(self, symbol, price):
+        return round(float(price), 2)
 
     def place_limit_order(self, symbol, side, amount, price, stop_price=None, use_reduce_only=False, *, client_label=None):
         assert str(client_label or "").startswith("x01_")
@@ -33,20 +39,43 @@ class FakeX01Client:
         self.placed.append((symbol, side, amount, price, client_label))
         return {"order": {"order_id": oid}}
 
+    def place_market_order(self, symbol, side, amount, reduce_only=False, *, client_label=None):
+        assert str(client_label or "").startswith("x01_")
+        oid = f"mkt_{len(self.placed) + 1}"
+        self.placed.append((symbol, side, amount, 2000.0, client_label))
+        return {"order": {"order_id": oid, "order_state": "filled", "filled_amount": amount, "average_price": 2000.0}}
+
+    def place_stop_loss(self, symbol, side, amount, stop_price, *, client_label=None):
+        assert str(client_label or "").startswith("x01_")
+        oid = f"sl_{len(self.stops) + 1}"
+        self.stops.append((symbol, side, amount, stop_price, client_label))
+        return {"order": {"order_id": oid, "order_state": "untriggered"}}
+
+    def edit_stop_loss_trigger(self, symbol, order_id, side, stop_price, *, client_label, expected_current_stop_price):
+        self.edited.append((symbol, order_id, side, stop_price, expected_current_stop_price))
+        return {"order": {"order_id": order_id, "trigger_price": stop_price}}
+
+    def place_reduce_only_market_order(self, symbol, side, amount, *, client_label=None):
+        assert str(client_label or "").startswith("x01_")
+        oid = f"flat_{len(self.reduced) + 1}"
+        self.reduced.append((symbol, side, amount, client_label))
+        return {"order": {"order_id": oid, "order_state": "filled", "filled_amount": amount}}
+
     def cancel_order(self, order_id):
         self.cancelled.append(order_id)
         return {"result": "cancelled"}
 
 
-def test_x01_live_cycle_places_x01_order_cancels_and_records_coverage(tmp_path):
+def test_x01_probe_cancel_and_coverage(tmp_path):
     client = FakeX01Client()
     actions = [{
+        "action_type": "TIME_EXIT_OR_CANCEL",
         "client_order_id": "x01_1_abc",
         "instrument_name": "ETH_USDC-PERPETUAL",
         "side": "BUY",
         "max_notional_usdc": "50",
     }]
-    res = execute_x01_live_cycle(client, actions, chaos_mode="NONE", cycle_index=1)
+    res = execute_x01_live_cycle(client, actions, chaos_mode="NONE", cycle_index=1, exercise_path="PROBE_CANCEL")
     assert res["stop_breaches"] == []
     assert "cancel_replace" in res["scenarios_hit"]
     assert len(client.placed) == 1
@@ -57,3 +86,42 @@ def test_x01_live_cycle_places_x01_order_cancels_and_records_coverage(tmp_path):
     cov = summarize_x01_scenario_coverage(tfile)
     assert cov["counts"]["cancel_replace"] == 1
     assert cov["halt_required"] is False
+
+
+def test_x01_live_bracket_path_exercises_stop_trail_and_exit():
+    client = FakeX01Client()
+    actions = [{
+        "action_type": "ENTRY_BRACKET",
+        "client_order_id": "x01_2_brk",
+        "instrument_name": "ETH_USDC-PERPETUAL",
+        "side": "BUY",
+        "max_notional_usdc": "50",
+    }]
+    res = execute_x01_live_cycle(client, actions, chaos_mode="NONE", cycle_index=2, exercise_path="LIVE_BRACKET")
+    assert res["stop_breaches"] == []
+    assert "trailing_edit" in res["scenarios_hit"]
+    assert "tp_fill" in res["scenarios_hit"]
+    assert len(client.stops) == 1
+    assert len(client.edited) == 1
+    assert len(client.reduced) == 1
+
+
+def test_x01_chaos_modes_record_scenarios_and_flatten():
+    client = FakeX01Client()
+    actions = [{
+        "action_type": "ENTRY_BRACKET",
+        "client_order_id": "x01_3_ch",
+        "instrument_name": "ETH_USDC-PERPETUAL",
+        "side": "SELL",
+        "max_notional_usdc": "50",
+    }]
+    res_to = execute_x01_live_cycle(client, actions, chaos_mode="TIMEOUT", cycle_index=3)
+    assert res_to["scenarios_hit"] == ["timeout"]
+
+    res_sub = execute_x01_live_cycle(client, actions, chaos_mode="CRASH_AFTER_SUBMIT", cycle_index=4)
+    assert res_sub["scenarios_hit"] == ["crash_after_submit"]
+
+    res_fill = execute_x01_live_cycle(client, actions, chaos_mode="CRASH_AFTER_FILL_BEFORE_STOP", cycle_index=5)
+    assert res_fill["scenarios_hit"] == ["crash_after_fill_before_stop"]
+    assert "entry_without_verified_stop" in res_fill["stop_breaches"]
+    assert len(client.reduced) == 1

@@ -23,6 +23,15 @@ on:
           - CRASH_AFTER_SUBMIT
           - CRASH_AFTER_FILL_BEFORE_STOP
           - TIMEOUT
+      exercise_path:
+        description: "Live exercise order lifecycle path"
+        required: true
+        default: "AUTO"
+        type: choice
+        options:
+          - AUTO
+          - PROBE_CANCEL
+          - LIVE_BRACKET
 
 concurrency:
   group: x01-testnet-exercise-lane
@@ -68,4 +77,5 @@ jobs:
           MODE="${{ github.event.inputs.mode || 'dry-run' }}"
           CHAOS="${{ github.event.inputs.chaos_mode || 'NONE' }}"
           CYCLE_IDX=$(( ($(date +%s) / 1800) ))
-          python scripts/run_x01_testnet_exercise.py --mode "$MODE" --cycle-index "$CYCLE_IDX" --chaos-mode "$CHAOS"
+          EP="${{ github.event.inputs.exercise_path || 'AUTO' }}"
+          python scripts/run_x01_testnet_exercise.py --mode "$MODE" --cycle-index "$CYCLE_IDX" --chaos-mode "$CHAOS" --exercise-path "$EP"

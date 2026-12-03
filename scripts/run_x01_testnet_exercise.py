@@ -217,8 +217,9 @@ def execute_x01_live_cycle(
     *,
     chaos_mode: str = "NONE",
     cycle_index: int = 0,
+    exercise_path: str = "AUTO",
 ) -> dict[str, Any]:
-    """Execute bounded x01_-prefixed exercise orders on open Testnet contracts and track scenario events."""
+    """Execute bounded x01_-prefixed exercise orders (probe/cancel or live bracket) on open Testnet contracts."""
     scenarios_hit: list[str] = []
     stop_breaches: list[str] = []
     executed_events: list[dict[str, Any]] = []
@@ -256,6 +257,7 @@ def execute_x01_live_cycle(
         }
     inst = raw_inst
     side = str(act.get("side") or "BUY").upper()
+    exit_side = "SELL" if side == "BUY" else "BUY"
     label = str(act.get("client_order_id") or f"x01_{cycle_index}_live")
     if not label.startswith("x01_"):
         label = f"x01_{label}"
@@ -315,7 +317,157 @@ def execute_x01_live_cycle(
             "testnet_open_orders_count": len(open_orders),
         }
 
-    # Place a resting post/limit probe order with x01_ prefix and immediately exercise cancel_replace / stop check
+    path_choice = str(exercise_path or "AUTO").strip().upper()
+    if path_choice == "AUTO":
+        has_bracket_api = all(
+            callable(getattr(client, fn, None))
+            for fn in ("place_market_order", "place_stop_loss", "edit_stop_loss_trigger", "place_reduce_only_market_order")
+        )
+        if chaos_mode == "CRASH_AFTER_FILL_BEFORE_STOP" or (
+            chaos_mode == "NONE" and str(act.get("action_type") or "") == "ENTRY_BRACKET" and has_bracket_api
+        ):
+            path_choice = "LIVE_BRACKET"
+        else:
+            path_choice = "PROBE_CANCEL"
+
+    if path_choice == "LIVE_BRACKET":
+        entry_label = f"{label}_en"[:64]
+        sl_label = f"{label}_sl"[:64]
+        exit_label = f"{label}_ex"[:64]
+
+        entry_res = client.place_market_order(sym, side, amount, reduce_only=False, client_label=entry_label)
+        entry_order = (entry_res or {}).get("order", entry_res) if isinstance(entry_res, dict) else {}
+        entry_id = str((entry_order or {}).get("order_id") or "")
+        filled_qty = float((entry_order or {}).get("filled_amount") or 0.0)
+        avg_price = float((entry_order or {}).get("average_price") or ref_price or 0.0)
+
+        if not entry_id:
+            stop_breaches.append("order_without_ledger")
+
+        executed_events.append({
+            "stage": "ENTRY_IOC",
+            "label": entry_label,
+            "instrument_name": inst,
+            "order_id": entry_id,
+            "side": side,
+            "requested_amount": amount,
+            "filled_amount": filled_qty,
+            "average_price": avg_price,
+        })
+
+        if filled_qty <= 0.0:
+            scenarios_hit.append("timeout")
+            return {
+                "executed_events": executed_events,
+                "scenarios_hit": scenarios_hit,
+                "stop_breaches": stop_breaches,
+                "testnet_positions_count": len(client.get_positions() or []),
+                "testnet_open_orders_count": len(client.get_all_open_orders() or []),
+            }
+
+        if 0.0 < filled_qty < amount - 1e-9:
+            scenarios_hit.append("partial_fill")
+
+        if chaos_mode == "CRASH_AFTER_FILL_BEFORE_STOP":
+            scenarios_hit.append("crash_after_fill_before_stop")
+            stop_breaches.append("entry_without_verified_stop")
+            flat_res = client.place_reduce_only_market_order(sym, exit_side, filled_qty, client_label=exit_label)
+            flat_order = (flat_res or {}).get("order", flat_res) if isinstance(flat_res, dict) else {}
+            executed_events.append({
+                "stage": "CHAOS_CLEANUP_FLATTEN",
+                "label": exit_label,
+                "instrument_name": inst,
+                "order_id": str((flat_order or {}).get("order_id") or ""),
+                "side": exit_side,
+                "amount": filled_qty,
+            })
+            return {
+                "executed_events": executed_events,
+                "scenarios_hit": scenarios_hit,
+                "stop_breaches": stop_breaches,
+                "testnet_positions_count": len(client.get_positions() or []),
+                "testnet_open_orders_count": len(client.get_all_open_orders() or []),
+            }
+
+        # 1. Place verified reduce-only protective stop-loss
+        anchor_price = avg_price if avg_price > 0.0 else ref_price
+        raw_stop = anchor_price * (0.97 if side == "BUY" else 1.03)
+        safe_stop = float(client.round_price(sym, raw_stop)) if hasattr(client, "round_price") else round(raw_stop, 4)
+        sl_res = client.place_stop_loss(sym, exit_side, filled_qty, safe_stop, client_label=sl_label)
+        sl_order = (sl_res or {}).get("order", sl_res) if isinstance(sl_res, dict) else {}
+        sl_id = str((sl_order or {}).get("order_id") or "")
+        executed_events.append({
+            "stage": "PROTECTIVE_STOP",
+            "label": sl_label,
+            "instrument_name": inst,
+            "order_id": sl_id,
+            "side": exit_side,
+            "amount": filled_qty,
+            "trigger_price": safe_stop,
+        })
+
+        if sl_id and hasattr(client, "confirm_execution_protection") and getattr(client, "require_execution_gateway", False):
+            client.confirm_execution_protection(
+                symbol=sym,
+                entry_client_order_id=entry_label,
+                stop_client_order_id=sl_label,
+                protective_order_id=sl_id,
+                protected_quantity=filled_qty,
+                evidence={"source": "x01_live_bracket", "cycle_index": cycle_index},
+            )
+
+        # 2. Exercise in-place trailing stop edit
+        if sl_id and hasattr(client, "edit_stop_loss_trigger"):
+            raw_trailed = anchor_price * (0.98 if side == "BUY" else 1.02)
+            trailed_stop = float(client.round_price(sym, raw_trailed)) if hasattr(client, "round_price") else round(raw_trailed, 4)
+            if trailed_stop != safe_stop:
+                edit_res = client.edit_stop_loss_trigger(
+                    sym,
+                    sl_id,
+                    exit_side,
+                    trailed_stop,
+                    client_label=sl_label,
+                    expected_current_stop_price=safe_stop,
+                )
+                edited_order = (edit_res or {}).get("order", edit_res) if isinstance(edit_res, dict) else {}
+                gw = getattr(client, "execution_gateway", None)
+                if gw is not None and callable(getattr(gw, "reverify_protective_stop_after_edit", None)) and isinstance(edited_order, dict) and edited_order.get("order_id"):
+                    gw.reverify_protective_stop_after_edit(client, edited_order)
+                scenarios_hit.append("trailing_edit")
+                executed_events.append({
+                    "stage": "TRAILING_STOP_EDIT",
+                    "label": sl_label,
+                    "instrument_name": inst,
+                    "order_id": sl_id,
+                    "old_trigger_price": safe_stop,
+                    "new_trigger_price": trailed_stop,
+                })
+
+        # 3. Cancel protective stop and close position cleanly via reduce-only exit
+        if sl_id:
+            client.cancel_order(sl_id)
+        exit_res = client.place_reduce_only_market_order(sym, exit_side, filled_qty, client_label=exit_label)
+        exit_order = (exit_res or {}).get("order", exit_res) if isinstance(exit_res, dict) else {}
+        exit_id = str((exit_order or {}).get("order_id") or "")
+        scenarios_hit.append("tp_fill")
+        executed_events.append({
+            "stage": "TP_REDUCE_ONLY_EXIT",
+            "label": exit_label,
+            "instrument_name": inst,
+            "order_id": exit_id,
+            "side": exit_side,
+            "amount": filled_qty,
+        })
+
+        return {
+            "executed_events": executed_events,
+            "scenarios_hit": scenarios_hit,
+            "stop_breaches": stop_breaches,
+            "testnet_positions_count": len(client.get_positions() or []),
+            "testnet_open_orders_count": len(client.get_all_open_orders() or []),
+        }
+
+    # PROBE_CANCEL path: Place a resting limit probe order with x01_ prefix and exercise cancel_replace / crash_after_submit
     raw_probe_price = ref_price * (0.95 if side == "BUY" else 1.05) if ref_price > 0 else 1.0
     probe_price = float(client.round_price(sym, raw_probe_price)) if hasattr(client, "round_price") else round(raw_probe_price, 4)
     order_res = client.place_limit_order(sym, side, amount, probe_price, use_reduce_only=False, client_label=label)
@@ -326,10 +478,15 @@ def execute_x01_live_cycle(
     )
     if not order_id:
         stop_breaches.append("order_without_ledger")
-    executed_events.append({"label": label, "instrument_name": inst, "order_id": order_id, "side": side, "amount": amount})
+    executed_events.append({"stage": "PROBE_LIMIT", "label": label, "instrument_name": inst, "order_id": order_id, "side": side, "amount": amount})
 
     if chaos_mode == "CRASH_AFTER_SUBMIT":
         scenarios_hit.append("crash_after_submit")
+        if order_id:
+            try:
+                client.cancel_order(order_id)
+            except Exception:
+                pass
     elif chaos_mode == "CRASH_AFTER_FILL_BEFORE_STOP":
         scenarios_hit.append("crash_after_fill_before_stop")
         stop_breaches.append("entry_without_verified_stop")
@@ -356,6 +513,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--seed", type=int, default=20261202)
     parser.add_argument("--cycle-index", type=int, default=0)
     parser.add_argument("--chaos-mode", choices=["NONE", "CRASH_AFTER_SUBMIT", "CRASH_AFTER_FILL_BEFORE_STOP", "TIMEOUT"], default="NONE")
+    parser.add_argument("--exercise-path", choices=["AUTO", "PROBE_CANCEL", "LIVE_BRACKET"], default="AUTO")
     parser.add_argument("--telemetry-file", default="artifacts/x01_exercise_telemetry.jsonl")
     args = parser.parse_args(argv)
 
@@ -377,6 +535,7 @@ def main(argv: list[str] | None = None) -> int:
         "counts_toward_f09_strategy": False,
         "timestamp_utc": now.isoformat(),
         "mode": args.mode,
+        "exercise_path": args.exercise_path,
         "allow_live_orders": allow_live,
         "chaos_mode": args.chaos_mode,
         "planned_actions": planned,
@@ -433,7 +592,13 @@ def main(argv: list[str] | None = None) -> int:
                     close_ledger=True,
                 )
                 client.bind_execution_gateway(gateway)
-                exec_res = execute_x01_live_cycle(client, planned, chaos_mode=args.chaos_mode, cycle_index=args.cycle_index)
+                exec_res = execute_x01_live_cycle(
+                    client,
+                    planned,
+                    chaos_mode=args.chaos_mode,
+                    cycle_index=args.cycle_index,
+                    exercise_path=args.exercise_path,
+                )
                 result.update(exec_res)
                 result["credentials_present"] = True
                 result["status"] = "LIVE_TESTNET_EXERCISED"
