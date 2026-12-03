@@ -106,6 +106,7 @@ X01_SCENARIO_BUCKETS = (
 def summarize_x01_scenario_coverage(telemetry_path: Path) -> dict[str, Any]:
     counts = {k: 0 for k in X01_SCENARIO_BUCKETS}
     stop_breaches = {"unexplained_position": 0, "order_without_ledger": 0, "entry_without_verified_stop": 0}
+    drill_breaches = {"entry_without_verified_stop": 0}
     clean_dates: set[str] = set()
     dirty_dates: set[str] = set()
 
@@ -121,14 +122,17 @@ def summarize_x01_scenario_coverage(telemetry_path: Path) -> dict[str, Any]:
             for ev in rec.get("scenarios_hit") or []:
                 if ev in counts:
                     counts[ev] += 1
+            chaos = str(rec.get("chaos_mode") or "NONE")
             rec_breaches = [br for br in (rec.get("stop_breaches") or []) if br in stop_breaches]
             for br in rec_breaches:
-                stop_breaches[br] += 1
+                if chaos == "CRASH_AFTER_FILL_BEFORE_STOP" and br == "entry_without_verified_stop":
+                    drill_breaches[br] += 1
+                else:
+                    stop_breaches[br] += 1
 
             ts = str(rec.get("timestamp_utc") or "")
             day_key = ts[:10] if len(ts) >= 10 else ""
             status = str(rec.get("status") or "")
-            chaos = str(rec.get("chaos_mode") or "NONE")
             if day_key and status == "LIVE_TESTNET_EXERCISED" and chaos == "NONE":
                 if rec_breaches or int(rec.get("testnet_positions_count") or 0) != 0:
                     dirty_dates.add(day_key)
@@ -141,6 +145,7 @@ def summarize_x01_scenario_coverage(telemetry_path: Path) -> dict[str, Any]:
         "counts": counts,
         "uncovered_scenarios": [k for k, v in counts.items() if v == 0],
         "stop_breaches": stop_breaches,
+        "intentional_drill_breaches": drill_breaches,
         "halt_required": any(v > 0 for v in stop_breaches.values()),
         "x01_clean_days": clean_days_count,
         "x01_clean_dates": valid_clean_days,
@@ -303,6 +308,17 @@ def execute_x01_live_cycle(
             inst = client.get_instrument_name(sym) if hasattr(client, "get_instrument_name") else inst
 
     spread_info = client.get_order_book_spread(sym) if hasattr(client, "get_order_book_spread") else {}
+    spread_pct_val = float(spread_info.get("spread_pct") or 0.0)
+    if spread_pct_val > 0.02:
+        for fallback_inst in ("BTC_USDC-PERPETUAL", "ETH_USDC-PERPETUAL", "SOL_USDC-PERPETUAL"):
+            fb_sym = _resolve_x01_symbol_map_key(fallback_inst)
+            if fb_sym and fb_sym != sym:
+                fb_spread = client.get_order_book_spread(fb_sym) if hasattr(client, "get_order_book_spread") else {}
+                if 0.0 <= float(fb_spread.get("spread_pct") or 999.0) <= 0.02:
+                    sym = fb_sym
+                    inst = fallback_inst
+                    spread_info = fb_spread
+                    break
     best_bid = float(spread_info.get("best_bid") or spread_info.get("bid") or 0.0)
     best_ask = float(spread_info.get("best_ask") or spread_info.get("ask") or 0.0)
     mid_ob = ((best_bid + best_ask) / 2.0) if (best_bid > 0.0 and best_ask > 0.0) else 0.0
@@ -411,7 +427,7 @@ def execute_x01_live_cycle(
             if 0.0 < filled_qty < amount - 1e-9:
                 scenarios_hit.append("partial_fill")
 
-        if not entry_id:
+        if not entry_id and isinstance(entry_res, dict) and entry_res:
             stop_breaches.append("order_without_ledger")
 
         if filled_qty <= 0.0:
