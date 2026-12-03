@@ -581,7 +581,8 @@ def main(argv: list[str] | None = None) -> int:
                 client = DeribitClient(x01_id, x01_sec, testnet=True, auth_scope="trade:read_write account:read", allow_mutations=True)
                 ledger_dir = Path(tempfile.gettempdir()) / "cryptobot_x01_gateway"
                 ledger_dir.mkdir(parents=True, exist_ok=True)
-                ledger_path = ledger_dir / f"{account_id}_ledger.sqlite3"
+                run_tag = uuid.uuid4().hex[:10]
+                ledger_path = ledger_dir / f"{account_id}_{run_tag}_ledger.sqlite3"
                 ledger = ExecutionLedger(ledger_path, require_writer_fence=True)
                 breaker = client._get_order_breaker()
                 gateway = create_deribit_execution_gateway(
@@ -617,6 +618,13 @@ def main(argv: list[str] | None = None) -> int:
                         ledger.close()
                     except Exception:
                         pass
+                try:
+                    for suffix in ("", "-wal", "-shm"):
+                        p_clean = Path(f"{ledger_path}{suffix}")
+                        if p_clean.exists():
+                            p_clean.unlink()
+                except Exception:
+                    pass
 
     result["cycle_index"] = int(args.cycle_index)
     result["scenarios_hit"] = list(result.get("scenarios_hit") or [])
