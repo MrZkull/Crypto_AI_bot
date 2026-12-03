@@ -358,7 +358,7 @@ def _get_ref_price(client: Any, sym: str) -> tuple[float, float, float, float]:
 
 
 class _DirectTestnetHelper:
-    """Thin wrapper over an authenticated DeribitClient._post for test-only cleanup and dual-leg steps."""
+    """Thin wrapper over an authenticated DeribitClient._post_direct for test-only cleanup and dual-leg steps."""
 
     def __init__(self, base_client: Any):
         self._c = base_client
@@ -367,7 +367,7 @@ class _DirectTestnetHelper:
         return float(self._c.round_price(sym, px)) if hasattr(self._c, "round_price") else round(float(px), 4)
 
     def place_market_order(self, sym: str, side: str, amount: float, reduce_only: bool = False, *, client_label: str = "") -> dict:
-        if not hasattr(self._c, "_post"):
+        if not hasattr(self._c, "_post_direct"):
             return self._c.place_market_order(sym, side, amount, reduce_only=reduce_only, client_label=client_label)
         inst = self._c.get_instrument_name(sym) if hasattr(self._c, "get_instrument_name") else sym
         method = "/private/buy" if str(side).upper() == "BUY" else "/private/sell"
@@ -379,14 +379,14 @@ class _DirectTestnetHelper:
         }
         if reduce_only:
             body["reduce_only"] = True
-        return self._c._post(method, body)
+        return self._c._post_direct(method, body)
 
     def place_stop_loss(self, sym: str, side: str, amount: float, stop_price: float, *, client_label: str = "") -> dict:
-        if not hasattr(self._c, "_post"):
+        if not hasattr(self._c, "_post_direct"):
             return self._c.place_stop_loss(sym, side, amount, stop_price, client_label=client_label)
         inst = self._c.get_instrument_name(sym) if hasattr(self._c, "get_instrument_name") else sym
         method = "/private/buy" if str(side).upper() == "BUY" else "/private/sell"
-        return self._c._post(
+        return self._c._post_direct(
             method,
             {
                 "instrument_name": inst,
@@ -400,10 +400,10 @@ class _DirectTestnetHelper:
         )
 
     def cancel_order(self, order_id: str) -> dict:
-        if not hasattr(self._c, "_post"):
+        if not hasattr(self._c, "_post_direct"):
             return self._c.cancel_order(order_id)
         try:
-            return self._c._post("/private/cancel", {"order_id": str(order_id)})
+            return self._c._post_direct("/private/cancel", {"order_id": str(order_id)})
         except Exception as exc:
             if "11044" in str(exc).lower() or "not_open_order" in str(exc).lower():
                 return {"result": "already_closed", "order_id": str(order_id)}
@@ -411,7 +411,7 @@ class _DirectTestnetHelper:
 
 
 def _make_raw_x01_client(client: Any):
-    """Return a lightweight cleanup/dual-leg helper over the already-authenticated X01 client."""
+    """Return a _post_direct helper over the already-authenticated X01 client."""
     return _DirectTestnetHelper(client)
 
 
