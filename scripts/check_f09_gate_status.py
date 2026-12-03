@@ -116,12 +116,12 @@ def evaluate_all_gates_readonly() -> dict[str, Any]:
                 with conn.cursor() as cur:
                     cur.execute(
                         """
-                        SELECT DISTINCT ON (run_id)
-                            run_id, account_id, cycle_index, mode, chaos_mode, status,
-                            commit_sha, spec_hash, breaches_json, payload_json, created_at_utc
+                        SELECT
+                            id, account_id, cycle_index, mode, chaos_mode, status,
+                            halt_required, payload_json, created_at_utc
                         FROM x01_exercise_runs
                         WHERE mode = 'live-testnet'
-                        ORDER BY run_id, created_at_utc ASC
+                        ORDER BY created_at_utc ASC, id ASC
                         """
                     )
                     x01_rows = [dict(r) for r in cur.fetchall()]
@@ -169,24 +169,37 @@ def evaluate_all_gates_readonly() -> dict[str, Any]:
     day_runs: dict[str, set[str]] = {}
     dirty_days: set[str] = set()
     unprovoked_breaches = 0
+    seen_run_ids: set[str] = set()
+    deduped_x01_rows: list[dict[str, Any]] = []
     for row in x01_rows:
-        ts = row.get("created_at_utc")
-        day_key = ts.astimezone(timezone.utc).strftime("%Y-%m-%d") if isinstance(ts, datetime) else str(ts)[:10]
-        chaos = str(row.get("chaos_mode") or "NONE")
-        breaches = row.get("breaches_json") or []
         payload = row.get("payload_json") or {}
         if isinstance(payload, str):
             payload = json.loads(payload)
+        run_id = str(row.get("run_id") or payload.get("run_id") or f"{row.get('cycle_index')}_{row.get('id')}")
+        if run_id in seen_run_ids:
+            continue
+        seen_run_ids.add(run_id)
+        row["_resolved_run_id"] = run_id
+        deduped_x01_rows.append(row)
+
+        ts = row.get("created_at_utc")
+        day_key = ts.astimezone(timezone.utc).strftime("%Y-%m-%d") if isinstance(ts, datetime) else str(ts)[:10]
+        chaos = str(row.get("chaos_mode") or "NONE")
+        breaches = row.get("breaches_json") if row.get("breaches_json") is not None else (payload.get("stop_breaches") or [])
+        if isinstance(breaches, str):
+            breaches = json.loads(breaches)
         real_breaches = [
             b for b in breaches
             if not (chaos == "CRASH_AFTER_FILL_BEFORE_STOP" and b == "entry_without_verified_stop")
         ]
+        if chaos == "NONE" and bool(row.get("halt_required") or payload.get("halt_required")):
+            real_breaches = list(real_breaches) + ["halt_required"]
         unprovoked_breaches += len(real_breaches)
         if str(row.get("status")) == "LIVE_TESTNET_EXERCISED":
             if chaos == "NONE" and (real_breaches or int(payload.get("testnet_positions_count") or 0) != 0):
                 dirty_days.add(day_key)
             else:
-                day_runs.setdefault(day_key, set()).add(str(row.get("run_id")))
+                day_runs.setdefault(day_key, set()).add(run_id)
 
     clean_dates = sorted(d for d, rids in day_runs.items() if d not in dirty_days and len(rids) >= 43)
 
@@ -248,7 +261,7 @@ def evaluate_all_gates_readonly() -> dict[str, Any]:
     raw_inputs_digest = hashlib.sha256(
         json.dumps(
             {
-                "x01_run_ids": sorted(str(r.get("run_id")) for r in x01_rows),
+                "x01_run_ids": sorted(str(r.get("_resolved_run_id")) for r in deduped_x01_rows),
                 "f09_cycle_ids": sorted(str(r.get("cycle_id")) for r in f09_cycles),
                 "decisions_refs": decisions_refs,
                 "shadow_r_multiples": shadow_r_multiples,
@@ -266,7 +279,7 @@ def evaluate_all_gates_readonly() -> dict[str, Any]:
             "legal_and_tax_checks": lt_ref,
         },
         "x01_summary": {
-            "total_deduped_live_runs": len(x01_rows),
+            "total_deduped_live_runs": len(deduped_x01_rows),
             "x01_clean_days": len(clean_dates),
             "x01_clean_dates": clean_dates,
             "daily_cycle_counts": {d: len(rids) for d, rids in sorted(day_runs.items())},

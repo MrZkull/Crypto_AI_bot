@@ -198,3 +198,80 @@ def test_gate_status_slot_realization_and_signed_decisions():
     })
     assert blocked_unprotected["passed"] is False
     assert "zero_unprotected_positions" in blocked_unprotected["missing"]
+
+
+def test_evaluate_all_gates_readonly_parses_neon_x01_payload_schema(monkeypatch):
+    from scripts import check_f09_gate_status as mod
+
+    class _FakeCursor:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def execute(self, sql, params=None):
+            if "FROM x01_exercise_runs" in sql:
+                self._result = self._rows["x01"]
+            elif "FROM f09_forward_cycles" in sql:
+                self._result = self._rows["f09_cycles"]
+            else:
+                self._result = self._rows["unprotected"]
+
+        def fetchall(self):
+            return self._result
+
+    class _FakeConn:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def cursor(self):
+            return _FakeCursor(self._rows)
+
+    sample_rows = {
+        "x01": [
+            {
+                "id": 9,
+                "account_id": "deribit_testnet_x01",
+                "cycle_index": 997941,
+                "mode": "live-testnet",
+                "chaos_mode": "NONE",
+                "status": "LIVE_TESTNET_EXERCISED",
+                "halt_required": False,
+                "payload_json": {"stop_breaches": [], "testnet_positions_count": 0},
+                "created_at_utc": datetime(2026, 12, 3, 10, 44, tzinfo=timezone.utc),
+            }
+        ],
+        "f09_cycles": [
+            {
+                "cycle_id": "c1",
+                "status": "OK",
+                "open_positions_count": 1,
+                "quarantined_locked_count": 0,
+                "is_pre_clock": False,
+                "payload_json": {},
+                "created_at_utc": datetime(2026, 12, 3, 12, 5, tzinfo=timezone.utc),
+            }
+        ],
+        "unprotected": [],
+    }
+
+    monkeypatch.setenv("EXECUTION_LEDGER_DSN", "postgresql://user:pass@localhost/f09")
+    monkeypatch.setenv("X01_NEON_DSN", "postgresql://user:pass@localhost/x01")
+    monkeypatch.setattr(mod, "_connect_readonly", lambda dsn, sslmode: _FakeConn(sample_rows))
+
+    report = mod.evaluate_all_gates_readonly()
+    assert report["db_errors"] == []
+    assert report["x01_summary"]["total_deduped_live_runs"] == 1
+    assert report["x01_summary"]["daily_cycle_counts"] == {"2026-12-03": 1}
+    assert report["x01_summary"]["unprovoked_breaches"] == 0
+    assert report["gate_o"]["checks"]["zero_unprotected_positions"] is True
