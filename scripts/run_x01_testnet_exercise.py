@@ -1070,18 +1070,13 @@ def main(argv: list[str] | None = None) -> int:
                 result["ledger_backend"] = actual_backend
                 if hasattr(client, "_get_order_breaker"):
                     try:
+                        from exchange_reliability import BreakerState
                         ob = client._get_order_breaker()
-                        for attr, val in (
-                            ("manual_ack_required", False),
-                            ("consecutive_order_failures", 0),
-                            ("consecutive_failures", 0),
-                            ("order_path_halted", False),
-                        ):
-                            if hasattr(ob, attr):
-                                setattr(ob, attr, val)
-                        if hasattr(ob, "state"):
-                            from exchange_reliability import BreakerState
-                            ob.state = BreakerState.CLOSED
+                        with getattr(ob, "_lock", __import__("threading").RLock()):
+                            ob._manual_ack_required = False
+                            ob._failures = 0
+                            ob._opened_at = None
+                            ob._state = BreakerState.CLOSED
                     except Exception:
                         pass
                 client.bind_execution_gateway(gateway)
