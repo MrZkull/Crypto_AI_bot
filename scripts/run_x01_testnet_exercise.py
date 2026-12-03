@@ -410,6 +410,25 @@ class _DirectTestnetHelper:
             raise
 
 
+
+def _force_reset_breakers(client, gateway=None) -> None:
+    try:
+        from exchange_reliability import BreakerState
+    except Exception:
+        return
+    candidates = [
+        getattr(client, "_order_breaker", None),
+        getattr(getattr(gateway, "coordinator", None), "breaker", None),
+    ]
+    for cb in candidates:
+        if cb is not None and hasattr(cb, "_lock"):
+            with cb._lock:
+                cb._manual_ack_required = False
+                cb._failures = 0
+                cb._opened_at = None
+                cb._state = BreakerState.CLOSED
+
+
 def _make_raw_x01_client(client: Any):
     """Return a _post_direct helper over the already-authenticated X01 client."""
     return _DirectTestnetHelper(client)
@@ -1080,6 +1099,7 @@ def main(argv: list[str] | None = None) -> int:
                     except Exception:
                         pass
                 client.bind_execution_gateway(gateway)
+                _force_reset_breakers(client, gateway)
                 for b_obj in (getattr(client, "_order_breaker", None), getattr(getattr(getattr(gateway, "coordinator", None), "breaker", None), "__self__", getattr(getattr(gateway, "coordinator", None), "breaker", None))):
                     if b_obj is not None and hasattr(b_obj, "_lock"):
                         with b_obj._lock:
