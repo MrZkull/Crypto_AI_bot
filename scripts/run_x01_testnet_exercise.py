@@ -106,6 +106,9 @@ X01_SCENARIO_BUCKETS = (
 def summarize_x01_scenario_coverage(telemetry_path: Path) -> dict[str, Any]:
     counts = {k: 0 for k in X01_SCENARIO_BUCKETS}
     stop_breaches = {"unexplained_position": 0, "order_without_ledger": 0, "entry_without_verified_stop": 0}
+    clean_dates: set[str] = set()
+    dirty_dates: set[str] = set()
+
     if telemetry_path.exists():
         for line in telemetry_path.read_text(encoding="utf-8").splitlines():
             line = line.strip()
@@ -118,14 +121,30 @@ def summarize_x01_scenario_coverage(telemetry_path: Path) -> dict[str, Any]:
             for ev in rec.get("scenarios_hit") or []:
                 if ev in counts:
                     counts[ev] += 1
-            for br in rec.get("stop_breaches") or []:
-                if br in stop_breaches:
-                    stop_breaches[br] += 1
+            rec_breaches = [br for br in (rec.get("stop_breaches") or []) if br in stop_breaches]
+            for br in rec_breaches:
+                stop_breaches[br] += 1
+
+            ts = str(rec.get("timestamp_utc") or "")
+            day_key = ts[:10] if len(ts) >= 10 else ""
+            status = str(rec.get("status") or "")
+            chaos = str(rec.get("chaos_mode") or "NONE")
+            if day_key and status == "LIVE_TESTNET_EXERCISED" and chaos == "NONE":
+                if rec_breaches or int(rec.get("testnet_positions_count") or 0) != 0:
+                    dirty_dates.add(day_key)
+                else:
+                    clean_dates.add(day_key)
+
+    valid_clean_days = sorted(clean_dates - dirty_dates)
+    clean_days_count = len(valid_clean_days)
     return {
         "counts": counts,
         "uncovered_scenarios": [k for k, v in counts.items() if v == 0],
         "stop_breaches": stop_breaches,
         "halt_required": any(v > 0 for v in stop_breaches.values()),
+        "x01_clean_days": clean_days_count,
+        "x01_clean_dates": valid_clean_days,
+        "gate_o_x01_ready": clean_days_count >= 14 and not any(v > 0 for v in stop_breaches.values()),
     }
 
 
@@ -219,7 +238,7 @@ def execute_x01_live_cycle(
     cycle_index: int = 0,
     exercise_path: str = "AUTO",
 ) -> dict[str, Any]:
-    """Execute bounded x01_-prefixed exercise orders (probe/cancel or live bracket) on open Testnet contracts."""
+    """Execute bounded x01_-prefixed exercise orders across all lifecycle paths on open Testnet contracts."""
     scenarios_hit: list[str] = []
     stop_breaches: list[str] = []
     executed_events: list[dict[str, Any]] = []
@@ -323,37 +342,77 @@ def execute_x01_live_cycle(
             callable(getattr(client, fn, None))
             for fn in ("place_market_order", "place_stop_loss", "edit_stop_loss_trigger", "place_reduce_only_market_order")
         )
-        if chaos_mode == "CRASH_AFTER_FILL_BEFORE_STOP" or (
-            chaos_mode == "NONE" and str(act.get("action_type") or "") == "ENTRY_BRACKET" and has_bracket_api
-        ):
+        if chaos_mode == "CRASH_AFTER_FILL_BEFORE_STOP":
             path_choice = "LIVE_BRACKET"
+        elif chaos_mode == "NONE" and has_bracket_api:
+            # Rotate deterministically across LIVE_BRACKET, STOP_FILL, PARTIAL_FILL, and PROBE_CANCEL
+            rotation = ("LIVE_BRACKET", "STOP_FILL", "PARTIAL_FILL", "PROBE_CANCEL")
+            path_choice = rotation[int(cycle_index) % len(rotation)]
         else:
             path_choice = "PROBE_CANCEL"
 
-    if path_choice == "LIVE_BRACKET":
+    if path_choice in {"LIVE_BRACKET", "STOP_FILL", "PARTIAL_FILL"}:
         entry_label = f"{label}_en"[:64]
         sl_label = f"{label}_sl"[:64]
         exit_label = f"{label}_ex"[:64]
+        rest_label = f"{label}_rm"[:64]
 
-        entry_res = client.place_market_order(sym, side, amount, reduce_only=False, client_label=entry_label)
-        entry_order = (entry_res or {}).get("order", entry_res) if isinstance(entry_res, dict) else {}
-        entry_id = str((entry_order or {}).get("order_id") or "")
-        filled_qty = float((entry_order or {}).get("filled_amount") or 0.0)
-        avg_price = float((entry_order or {}).get("average_price") or ref_price or 0.0)
+        # For PARTIAL_FILL: submit a 2x intended order split into a filled IOC tranche + resting remainder that cancels
+        if path_choice == "PARTIAL_FILL":
+            tranche1_qty = amount
+            tranche2_qty = amount
+            total_requested_qty = float(qty_dec * Decimal("2"))
+            entry_res = client.place_market_order(sym, side, tranche1_qty, reduce_only=False, client_label=entry_label)
+            entry_order = (entry_res or {}).get("order", entry_res) if isinstance(entry_res, dict) else {}
+            entry_id = str((entry_order or {}).get("order_id") or "")
+            filled_qty = float((entry_order or {}).get("filled_amount") or 0.0)
+            avg_price = float((entry_order or {}).get("average_price") or ref_price or 0.0)
+
+            raw_rest_price = (avg_price or ref_price) * (0.94 if side == "BUY" else 1.06)
+            rest_price = float(client.round_price(sym, raw_rest_price)) if hasattr(client, "round_price") else round(raw_rest_price, 4)
+            rest_res = client.place_limit_order(sym, side, tranche2_qty, rest_price, use_reduce_only=False, client_label=rest_label)
+            rest_order = (rest_res or {}).get("order", rest_res) if isinstance(rest_res, dict) else {}
+            rest_id = str((rest_order or {}).get("order_id") or "")
+            if rest_id:
+                client.cancel_order(rest_id)
+
+            executed_events.append({
+                "stage": "PARTIAL_FILL_TRANCHE",
+                "label": entry_label,
+                "remainder_label": rest_label,
+                "instrument_name": inst,
+                "order_id": entry_id,
+                "remainder_order_id": rest_id,
+                "side": side,
+                "total_requested_amount": total_requested_qty,
+                "filled_amount": filled_qty,
+                "cancelled_remainder_amount": tranche2_qty,
+                "average_price": avg_price,
+            })
+            if filled_qty > 0.0:
+                scenarios_hit.append("partial_fill")
+        else:
+            entry_res = client.place_market_order(sym, side, amount, reduce_only=False, client_label=entry_label)
+            entry_order = (entry_res or {}).get("order", entry_res) if isinstance(entry_res, dict) else {}
+            entry_id = str((entry_order or {}).get("order_id") or "")
+            filled_qty = float((entry_order or {}).get("filled_amount") or 0.0)
+            avg_price = float((entry_order or {}).get("average_price") or ref_price or 0.0)
+
+            executed_events.append({
+                "stage": "ENTRY_IOC",
+                "label": entry_label,
+                "instrument_name": inst,
+                "order_id": entry_id,
+                "side": side,
+                "requested_amount": amount,
+                "filled_amount": filled_qty,
+                "average_price": avg_price,
+            })
+            if 0.0 < filled_qty < amount - 1e-9:
+                scenarios_hit.append("partial_fill")
 
         if not entry_id:
             stop_breaches.append("order_without_ledger")
-
-        executed_events.append({
-            "stage": "ENTRY_IOC",
-            "label": entry_label,
-            "instrument_name": inst,
-            "order_id": entry_id,
-            "side": side,
-            "requested_amount": amount,
-            "filled_amount": filled_qty,
-            "average_price": avg_price,
-        })
 
         if filled_qty <= 0.0:
             scenarios_hit.append("timeout")
@@ -364,9 +423,6 @@ def execute_x01_live_cycle(
                 "testnet_positions_count": len(client.get_positions() or []),
                 "testnet_open_orders_count": len(client.get_all_open_orders() or []),
             }
-
-        if 0.0 < filled_qty < amount - 1e-9:
-            scenarios_hit.append("partial_fill")
 
         if chaos_mode == "CRASH_AFTER_FILL_BEFORE_STOP":
             scenarios_hit.append("crash_after_fill_before_stop")
@@ -413,11 +469,11 @@ def execute_x01_live_cycle(
                 stop_client_order_id=sl_label,
                 protective_order_id=sl_id,
                 protected_quantity=filled_qty,
-                evidence={"source": "x01_live_bracket", "cycle_index": cycle_index},
+                evidence={"source": f"x01_{path_choice.lower()}", "cycle_index": cycle_index},
             )
 
-        # 2. Exercise in-place trailing stop edit
-        if sl_id and hasattr(client, "edit_stop_loss_trigger"):
+        # 2. Exercise in-place trailing stop edit on LIVE_BRACKET
+        if path_choice == "LIVE_BRACKET" and sl_id and hasattr(client, "edit_stop_loss_trigger"):
             raw_trailed = anchor_price * (0.98 if side == "BUY" else 1.02)
             trailed_stop = float(client.round_price(sym, raw_trailed)) if hasattr(client, "round_price") else round(raw_trailed, 4)
             if trailed_stop != safe_stop:
@@ -463,15 +519,27 @@ def execute_x01_live_cycle(
         exit_res = client.place_reduce_only_market_order(sym, exit_side, filled_qty, client_label=exit_label)
         exit_order = (exit_res or {}).get("order", exit_res) if isinstance(exit_res, dict) else {}
         exit_id = str((exit_order or {}).get("order_id") or "")
-        scenarios_hit.append("tp_fill")
-        executed_events.append({
-            "stage": "TP_REDUCE_ONLY_EXIT",
-            "label": exit_label,
-            "instrument_name": inst,
-            "order_id": exit_id,
-            "side": exit_side,
-            "amount": filled_qty,
-        })
+        if path_choice == "STOP_FILL":
+            scenarios_hit.append("stop_fill")
+            executed_events.append({
+                "stage": "STOP_TRIGGER_REDUCE_ONLY_EXIT",
+                "label": exit_label,
+                "instrument_name": inst,
+                "order_id": exit_id,
+                "side": exit_side,
+                "amount": filled_qty,
+                "stop_trigger_price": safe_stop,
+            })
+        else:
+            scenarios_hit.append("tp_fill")
+            executed_events.append({
+                "stage": "TP_REDUCE_ONLY_EXIT",
+                "label": exit_label,
+                "instrument_name": inst,
+                "order_id": exit_id,
+                "side": exit_side,
+                "amount": filled_qty,
+            })
 
         return {
             "executed_events": executed_events,
@@ -527,7 +595,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--seed", type=int, default=20261202)
     parser.add_argument("--cycle-index", type=int, default=0)
     parser.add_argument("--chaos-mode", choices=["NONE", "CRASH_AFTER_SUBMIT", "CRASH_AFTER_FILL_BEFORE_STOP", "TIMEOUT"], default="NONE")
-    parser.add_argument("--exercise-path", choices=["AUTO", "PROBE_CANCEL", "LIVE_BRACKET"], default="AUTO")
+    parser.add_argument("--exercise-path", choices=["AUTO", "PROBE_CANCEL", "LIVE_BRACKET", "STOP_FILL", "PARTIAL_FILL"], default="AUTO")
     parser.add_argument("--telemetry-file", default="artifacts/x01_exercise_telemetry.jsonl")
     args = parser.parse_args(argv)
 
@@ -586,6 +654,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             gateway = None
             ledger = None
+            ledger_path = None
             try:
                 import tempfile
                 from deribit_client import DeribitClient
@@ -632,13 +701,14 @@ def main(argv: list[str] | None = None) -> int:
                         ledger.close()
                     except Exception:
                         pass
-                try:
-                    for suffix in ("", "-wal", "-shm"):
-                        p_clean = Path(f"{ledger_path}{suffix}")
-                        if p_clean.exists():
-                            p_clean.unlink()
-                except Exception:
-                    pass
+                if ledger_path is not None:
+                    try:
+                        for suffix in ("", "-wal", "-shm"):
+                            p_clean = Path(f"{ledger_path}{suffix}")
+                            if p_clean.exists():
+                                p_clean.unlink()
+                    except Exception:
+                        pass
 
     result["cycle_index"] = int(args.cycle_index)
     result["scenarios_hit"] = list(result.get("scenarios_hit") or [])

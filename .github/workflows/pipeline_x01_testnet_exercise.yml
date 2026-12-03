@@ -32,6 +32,8 @@ on:
           - AUTO
           - PROBE_CANCEL
           - LIVE_BRACKET
+          - STOP_FILL
+          - PARTIAL_FILL
 
 concurrency:
   group: x01-testnet-exercise-lane
@@ -74,7 +76,7 @@ jobs:
           DERIBIT_TESTNET_READONLY_CLIENT_ID: ${{ secrets.DERIBIT_TESTNET_READONLY_CLIENT_ID }}
           DERIBIT_TESTNET_READONLY_CLIENT_SECRET: ${{ secrets.DERIBIT_TESTNET_READONLY_CLIENT_SECRET }}
         run: |
-          MODE="${{ github.event.inputs.mode || 'dry-run' }}"
+          MODE="${{ github.event.inputs.mode || 'live-testnet' }}"
           CHAOS="${{ github.event.inputs.chaos_mode || 'NONE' }}"
           CYCLE_IDX=$(( ($(date +%s) / 1800) ))
           EP="${{ github.event.inputs.exercise_path || 'AUTO' }}"

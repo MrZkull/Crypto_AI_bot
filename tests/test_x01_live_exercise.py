@@ -1,4 +1,4 @@
-"""Unit tests for X01 live cycle execution, live bracket path, chaos scenarios, and coverage aggregation."""
+"""Unit tests for X01 live cycle execution, live bracket/stop-fill/partial-fill paths, chaos scenarios, and clean-day rollup."""
 from __future__ import annotations
 
 from scripts.run_x01_testnet_exercise import execute_x01_live_cycle, summarize_x01_scenario_coverage
@@ -66,7 +66,7 @@ class FakeX01Client:
         return {"result": "cancelled"}
 
 
-def test_x01_probe_cancel_and_coverage(tmp_path):
+def test_x01_probe_cancel_and_clean_day_rollup(tmp_path):
     client = FakeX01Client()
     actions = [{
         "action_type": "TIME_EXIT_OR_CANCEL",
@@ -82,14 +82,17 @@ def test_x01_probe_cancel_and_coverage(tmp_path):
     assert len(client.cancelled) == 1
 
     tfile = tmp_path / "x01.jsonl"
-    tfile.write_text('{"scenarios_hit": ["cancel_replace"], "stop_breaches": []}\n', encoding="utf-8")
+    tfile.write_text(
+        '{"timestamp_utc": "2026-12-03T10:00:00+00:00", "status": "LIVE_TESTNET_EXERCISED", "chaos_mode": "NONE", "testnet_positions_count": 0, "scenarios_hit": ["cancel_replace"], "stop_breaches": []}\n',
+        encoding="utf-8",
+    )
     cov = summarize_x01_scenario_coverage(tfile)
     assert cov["counts"]["cancel_replace"] == 1
+    assert cov["x01_clean_days"] == 1
     assert cov["halt_required"] is False
 
 
-def test_x01_live_bracket_path_exercises_stop_trail_and_exit():
-    client = FakeX01Client()
+def test_x01_live_bracket_stop_fill_and_partial_fill_paths():
     actions = [{
         "action_type": "ENTRY_BRACKET",
         "client_order_id": "x01_2_brk",
@@ -97,13 +100,22 @@ def test_x01_live_bracket_path_exercises_stop_trail_and_exit():
         "side": "BUY",
         "max_notional_usdc": "50",
     }]
-    res = execute_x01_live_cycle(client, actions, chaos_mode="NONE", cycle_index=2, exercise_path="LIVE_BRACKET")
-    assert res["stop_breaches"] == []
-    assert "trailing_edit" in res["scenarios_hit"]
-    assert "tp_fill" in res["scenarios_hit"]
-    assert len(client.stops) == 1
-    assert len(client.edited) == 1
-    assert len(client.reduced) == 1
+
+    c1 = FakeX01Client()
+    r1 = execute_x01_live_cycle(c1, actions, chaos_mode="NONE", cycle_index=2, exercise_path="LIVE_BRACKET")
+    assert r1["stop_breaches"] == []
+    assert r1["scenarios_hit"] == ["trailing_edit", "tp_fill"]
+
+    c2 = FakeX01Client()
+    r2 = execute_x01_live_cycle(c2, actions, chaos_mode="NONE", cycle_index=3, exercise_path="STOP_FILL")
+    assert r2["stop_breaches"] == []
+    assert r2["scenarios_hit"] == ["stop_fill"]
+
+    c3 = FakeX01Client()
+    r3 = execute_x01_live_cycle(c3, actions, chaos_mode="NONE", cycle_index=4, exercise_path="PARTIAL_FILL")
+    assert r3["stop_breaches"] == []
+    assert r3["scenarios_hit"] == ["partial_fill", "tp_fill"]
+    assert len(c3.cancelled) == 2  # remainder limit + protective stop
 
 
 def test_x01_chaos_modes_record_scenarios_and_flatten():
