@@ -1413,9 +1413,12 @@ class DeribitClient:
                 f"Base position quantity is non-finite for {instrument}"
             )
         if base_size < 0:
-            raise PositionQueryError(
-                f"Base position quantity must be non-negative for {instrument}"
-            )
+            if direction_raw == "sell":
+                base_size = abs(base_size)
+            else:
+                raise PositionQueryError(
+                    f"Base position quantity must be non-negative for {instrument}"
+                )
 
         direction = position.get("direction")
         size = abs(size)
