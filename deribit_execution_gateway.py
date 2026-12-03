@@ -262,7 +262,22 @@ class DeribitExecutionGateway:
             raise ExecutionGatewayBlocked("Edited stop is absent from the durable execution ledger")
         parents = self.ledger.active_protection_parent_ids(stop["intent_id"])
         if not parents:
-            return
+            if not bool(stop.get("reduce_only")):
+                return
+            opposite_side = "BUY" if str(stop.get("side") or "").upper() == "SELL" else "SELL"
+            candidates = self.ledger.find_parent_intents_for_instrument(
+                exchange=str(stop["exchange"]),
+                environment=str(stop["environment"]),
+                account_id=str(stop["account_id"]),
+                instrument_id=str(stop["instrument_id"]),
+                side=opposite_side,
+            )
+            if len(candidates) == 1:
+                parents = [str(candidates[0]["intent_id"])]
+            elif len(candidates) > 1:
+                raise ExecutionGatewayBlocked("Edited protective stop has ambiguous unlinked parent intents")
+            else:
+                return
         positions = client.get_positions()
         if not isinstance(positions, list):
             raise ExecutionGatewayBlocked("Complete live-position snapshot is required after protective-stop edit")

@@ -450,3 +450,73 @@ def test_non_transport_validation_error_does_not_trip_read_breaker():
         with pytest.raises(ValueError):
             dummy._get("/public/get_instrument", {"instrument_name": "ALGO_USDC-PERPETUAL"})
     assert dummy._get_read_breaker().allow_read() is True
+
+
+def test_reverify_protective_stop_after_edit_backfills_missing_parent_link(tmp_path):
+    from decimal import Decimal
+    from deribit_execution_gateway import create_deribit_execution_gateway
+    from exchange_reliability import CircuitBreaker, ExecutionLedger, OrderState
+
+    ledger = ExecutionLedger(tmp_path / "backfill.sqlite")
+    gw = create_deribit_execution_gateway(
+        ledger,
+        CircuitBreaker(),
+        account_id="deribit_testnet_f09",
+        owner_id="test_backfill_owner",
+        close_ledger=True,
+    )
+    try:
+        parent = ledger.create_intent(
+            exchange="DERIBIT",
+            environment="testnet",
+            account_id="deribit_testnet_f09",
+            client_order_id="f09e_btcusdt_unlinked",
+            instrument_id="BTC_USDC-PERPETUAL",
+            side="SELL",
+            quantity=Decimal("0.0021"),
+            settlement_currency="USDC",
+            reduce_only=False,
+        )
+        ledger.transition(parent["intent_id"], OrderState.SUBMITTING)
+        ledger.transition(parent["intent_id"], OrderState.ACKNOWLEDGED, exchange_order_id="USDC-EN-1")
+        ledger.record_fill(
+            parent["intent_id"],
+            cumulative_filled_quantity=Decimal("0.0021"),
+            average_fill_price=Decimal("51000.0"),
+            exchange_order_id="USDC-EN-1",
+        )
+
+        stop = ledger.create_intent(
+            exchange="DERIBIT",
+            environment="testnet",
+            account_id="deribit_testnet_f09",
+            client_order_id="f09s_btcusdt_unlinked",
+            instrument_id="BTC_USDC-PERPETUAL",
+            side="BUY",
+            quantity=Decimal("0.0021"),
+            settlement_currency="USDC",
+            reduce_only=True,
+            payload={"type": "stop_market", "order_type": "stop_market", "trigger": "mark_price"},
+        )
+        ledger.transition(stop["intent_id"], OrderState.SUBMITTING)
+        ledger.transition(stop["intent_id"], OrderState.ACKNOWLEDGED, exchange_order_id="USDC-SLMB-263620")
+
+        assert ledger.active_protection_parent_ids(stop["intent_id"]) == []
+
+        class _DummyPosClient:
+            def get_positions(self):
+                return [{"instrument_name": "BTC_USDC-PERPETUAL", "size": -0.0021, "direction": "sell"}]
+
+            def position_size_from_record(self, row):
+                return Decimal(str(row["size"]))
+
+        gw.reverify_protective_stop_after_edit(
+            _DummyPosClient(),
+            {"order_id": "USDC-SLMB-263620", "amount": 0.0021, "filled_amount": 0.0},
+        )
+        refreshed = ledger.get_intent(parent["intent_id"])
+        assert refreshed["protection_state"] == "PROTECTED"
+        assert Decimal(refreshed["protected_quantity"]) == Decimal("0.0021")
+        assert ledger.active_protection_parent_ids(stop["intent_id"]) == [parent["intent_id"]]
+    finally:
+        gw.close()
