@@ -301,6 +301,56 @@ def test_ratchet_open_position_stops_edits_and_reverifies():
     assert len(gw.reverified) == 1
 
 
+def test_ratchet_open_position_stops_reverifies_on_rpc_reject_and_book_lock():
+    from deribit_client import DeribitRPCError
+
+    spec = f09_live.load_f09_spec()
+    existing_stop = {
+        "order_id": "oid_stop_1",
+        "instrument_name": "ETH_USDC-PERPETUAL",
+        "order_type": "stop_market",
+        "reduce_only": True,
+        "direction": "sell",
+        "trigger_price": 1960.0,
+        "amount": 0.05,
+        "filled_amount": 0.0,
+        "label": "f09s_eth_1",
+    }
+    positions = [{
+        "instrument_name": "ETH_USDC-PERPETUAL",
+        "size": 0.05,
+        "direction": "buy",
+        "average_price": 2000.0,
+    }]
+    bars = {"ETH_USDC-PERPETUAL": {"high": 2080.0, "low": 2010.0, "close": 2070.0, "atr": 20.0}}
+
+    for exc, expected_status in (
+        (DeribitRPCError("private/edit", "10001", "explicit reject"), "EDIT_REJECTED_KEEP_EXISTING_STOP"),
+        (RuntimeError("book_closed"), "BOOK_LOCKED_KEEP_EXISTING_STOP"),
+    ):
+        class _DummyGateway:
+            def __init__(self):
+                self.reverified = []
+
+            def reverify_protective_stop_after_edit(self, client, order):
+                self.reverified.append(dict(order))
+
+        gw = _DummyGateway()
+        client = _FakeTestnetClient(gw)
+        client._open_orders = [dict(existing_stop)]
+        client.get_order = lambda oid, snap=existing_stop: dict(snap) if oid == "oid_stop_1" else {}
+        client.edit_stop_loss_trigger = lambda *args, **kwargs: (_ for _ in ()).throw(exc)
+
+        updates = f09_live.ratchet_open_position_stops(
+            client=client, gateway=gw, positions=positions, latest_bar_by_inst=bars, spec=spec, allow_live_orders=True
+        )
+        assert len(updates) == 1
+        assert updates[0]["status"] == expected_status
+        assert len(gw.reverified) == 1
+        assert gw.reverified[0]["order_id"] == "oid_stop_1"
+        assert gw.reverified[0]["trigger_price"] == 1960.0
+
+
 def test_render_config_and_dashboard_fail_closed_auth(monkeypatch):
     render_path = f09_live.REPO / "render.yaml"
     assert render_path.is_file()
