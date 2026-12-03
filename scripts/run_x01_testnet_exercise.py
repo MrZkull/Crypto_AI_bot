@@ -380,7 +380,7 @@ def reconcile_and_flatten_x01_account(client: Any, *, cycle_index: int = 0) -> d
             if sym:
                 close_side = "BUY" if signed < 0 else "SELL"
                 flat_lbl = f"x01_{cycle_index}_rec_{uuid.uuid4().hex[:8]}"[:64]
-                client.place_market_order(sym, close_side, abs(signed), reduce_only=True, client_label=flat_lbl)
+                client.place_market_order(sym, close_side, abs(signed), reduce_only=False, client_label=flat_lbl)
                 flattened_positions.append({"instrument_name": inst, "closed_signed_qty": signed})
 
     return {
