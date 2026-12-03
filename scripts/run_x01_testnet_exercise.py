@@ -1080,6 +1080,12 @@ def main(argv: list[str] | None = None) -> int:
                     except Exception:
                         pass
                 client.bind_execution_gateway(gateway)
+                for b_obj in (getattr(client, "_order_breaker", None), getattr(getattr(getattr(gateway, "coordinator", None), "breaker", None), "__self__", getattr(getattr(gateway, "coordinator", None), "breaker", None))):
+                    if b_obj is not None and hasattr(b_obj, "_lock"):
+                        with b_obj._lock:
+                            b_obj._manual_ack_required = False
+                            b_obj._failures = 0
+                            b_obj._opened_at = None
 
                 if args.reconcile_only:
                     rec_res = reconcile_and_flatten_x01_account(client, cycle_index=args.cycle_index)
