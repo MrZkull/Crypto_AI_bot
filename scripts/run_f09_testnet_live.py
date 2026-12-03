@@ -538,8 +538,22 @@ def ratchet_open_position_stops(
                     gateway.reverify_protective_stop_after_edit(client, updated_order)
                 record["status"] = "EDITED_AND_REVERIFIED"
             except Exception as exc:
-                if "locked" in str(exc).lower() or "book_closed" in str(exc).lower():
-                    record["status"] = "BOOK_LOCKED_KEEP_EXISTING_STOP"
+                err_lower = str(exc).lower()
+                is_book_locked = "locked" in err_lower or "book_closed" in err_lower
+                is_explicit_rpc_reject = type(exc).__name__ == "DeribitRPCError"
+                if is_book_locked or is_explicit_rpc_reject:
+                    if (
+                        gateway is not None
+                        and hasattr(gateway, "reverify_protective_stop_after_edit")
+                        and hasattr(client, "get_order")
+                    ):
+                        existing_stop = client.get_order(record["order_id"])
+                        gateway.reverify_protective_stop_after_edit(client, existing_stop)
+                    record["status"] = (
+                        "BOOK_LOCKED_KEEP_EXISTING_STOP"
+                        if is_book_locked
+                        else "EDIT_REJECTED_KEEP_EXISTING_STOP"
+                    )
                 else:
                     raise
         updates.append(record)

@@ -56,8 +56,7 @@ def test_edit_stop_loss_trigger_modifies_only_trigger_and_preserves_identity_and
     assert client._post.call_count == 1
     path, body = client._post.call_args.args
     assert path == "/private/edit"
-    assert body == {"order_id": "stop-123", "trigger_price": 2000.0, "reduce_only": True}
-    assert "amount" not in body
+    assert body == {"order_id": "stop-123", "amount": 1.0, "trigger_price": 2000.0, "reduce_only": True}
     assert client.get_order.call_count == 2
 
 

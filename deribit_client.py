@@ -694,7 +694,11 @@ class DeribitClient:
     def _verify_instruments(self):
         global TRADEABLE_SYMBOLS
         confirmed = []
-        for sym in SYMBOL_MAP.keys():
+        symbols_to_verify = [
+            sym for sym in SYMBOL_MAP.keys()
+            if not self._symbols_filter or sym in self._symbols_filter
+        ]
+        for sym in symbols_to_verify:
             try:
                 info = self.verify_instrument_contract(sym)
                 target = info["instrument_name"]
@@ -1938,7 +1942,7 @@ class DeribitClient:
             return (amount, filled)
         before = self.get_order(oid)
         before_amount, before_filled = validate_snapshot(before, expected_trigger_price=expected_trigger)
-        body = {'order_id': oid, 'trigger_price': target_trigger, 'reduce_only': True}
+        body = {'order_id': oid, 'amount': before_amount, 'trigger_price': target_trigger, 'reduce_only': True}
         try:
             response = self._post('/private/edit', body)
         except (DeribitRPCError, OrderOutcomeUnknown):
