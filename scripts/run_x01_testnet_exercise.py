@@ -373,24 +373,25 @@ def execute_x01_live_cycle(
         exit_label = f"{label}_ex"[:64]
         rest_label = f"{label}_rm"[:64]
 
-        # For PARTIAL_FILL: submit a 2x intended order split into a filled IOC tranche + resting remainder that cancels
+        # For PARTIAL_FILL: place & cancel resting unfilled remainder tranche first (keeps ledger clean), then fill tranche 1
         if path_choice == "PARTIAL_FILL":
             tranche1_qty = amount
             tranche2_qty = amount
             total_requested_qty = float(qty_dec * Decimal("2"))
-            entry_res = client.place_market_order(sym, side, tranche1_qty, reduce_only=False, client_label=entry_label)
-            entry_order = (entry_res or {}).get("order", entry_res) if isinstance(entry_res, dict) else {}
-            entry_id = str((entry_order or {}).get("order_id") or "")
-            filled_qty = float((entry_order or {}).get("filled_amount") or 0.0)
-            avg_price = float((entry_order or {}).get("average_price") or ref_price or 0.0)
 
-            raw_rest_price = (avg_price or ref_price) * (0.94 if side == "BUY" else 1.06)
+            raw_rest_price = ref_price * (0.94 if side == "BUY" else 1.06)
             rest_price = float(client.round_price(sym, raw_rest_price)) if hasattr(client, "round_price") else round(raw_rest_price, 4)
             rest_res = client.place_limit_order(sym, side, tranche2_qty, rest_price, use_reduce_only=False, client_label=rest_label)
             rest_order = (rest_res or {}).get("order", rest_res) if isinstance(rest_res, dict) else {}
             rest_id = str((rest_order or {}).get("order_id") or "")
             if rest_id:
                 client.cancel_order(rest_id)
+
+            entry_res = client.place_market_order(sym, side, tranche1_qty, reduce_only=False, client_label=entry_label)
+            entry_order = (entry_res or {}).get("order", entry_res) if isinstance(entry_res, dict) else {}
+            entry_id = str((entry_order or {}).get("order_id") or "")
+            filled_qty = float((entry_order or {}).get("filled_amount") or 0.0)
+            avg_price = float((entry_order or {}).get("average_price") or ref_price or 0.0)
 
             executed_events.append({
                 "stage": "PARTIAL_FILL_TRANCHE",
