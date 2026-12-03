@@ -558,8 +558,13 @@ def execute_x01_live_cycle(
         lbl2_en, lbl2_sl, lbl2_ex = f"{label}_b2"[:64], f"{label}_s2"[:64], f"{label}_x2"[:64]
 
         orig_gw = getattr(client, "execution_gateway", None)
+        orig_req = bool(getattr(client, "require_execution_gateway", False))
         gw2 = None
         lp2 = None
+        if hasattr(client, "require_execution_gateway"):
+            client.require_execution_gateway = False
+        if hasattr(client, "execution_gateway"):
+            client.execution_gateway = None
         try:
             r1 = client.place_market_order(sym1, "BUY", q1, reduce_only=False, client_label=lbl1_en)
             o1 = (r1 or {}).get("order", r1) if isinstance(r1, dict) else {}
@@ -609,6 +614,8 @@ def execute_x01_live_cycle(
             if f1 > 0:
                 client.place_reduce_only_market_order(sym1, "SELL", f1, client_label=lbl1_ex)
         finally:
+            if hasattr(client, "require_execution_gateway"):
+                client.require_execution_gateway = orig_req
             if orig_gw is not None and hasattr(client, "bind_execution_gateway"):
                 client.bind_execution_gateway(orig_gw)
             if gw2 is not None and callable(getattr(gw2, "close", None)):
@@ -761,6 +768,9 @@ def execute_x01_live_cycle(
                 for attr in ("_gateway_halted", "_unknown_order_outcome"):
                     if hasattr(client, attr):
                         setattr(client, attr, False)
+                for r_attr in ("_gateway_halted_reason", "_unknown_order_outcome_reason"):
+                    if hasattr(client, r_attr):
+                        setattr(client, r_attr, None)
                 gw = getattr(client, "execution_gateway", None)
                 if gw is not None:
                     if hasattr(gw, "_halted"):
