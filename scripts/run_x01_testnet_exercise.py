@@ -357,34 +357,62 @@ def _get_ref_price(client: Any, sym: str) -> tuple[float, float, float, float]:
     return ref_price, best_bid, best_ask, spread_pct
 
 
-def _make_raw_x01_client(client: Any):
-    """Return a client instance without active gateway/latch locks for test-only cleanup/multi-leg steps."""
-    cid = getattr(client, "client_id", None)
-    csec = getattr(client, "client_secret", None)
-    if cid and csec:
+class _DirectTestnetHelper:
+    """Thin wrapper over an authenticated DeribitClient._post for test-only cleanup and dual-leg steps."""
+
+    def __init__(self, base_client: Any):
+        self._c = base_client
+
+    def round_price(self, sym: str, px: float) -> float:
+        return float(self._c.round_price(sym, px)) if hasattr(self._c, "round_price") else round(float(px), 4)
+
+    def place_market_order(self, sym: str, side: str, amount: float, reduce_only: bool = False, *, client_label: str = "") -> dict:
+        if not hasattr(self._c, "_post"):
+            return self._c.place_market_order(sym, side, amount, reduce_only=reduce_only, client_label=client_label)
+        inst = self._c.get_instrument_name(sym) if hasattr(self._c, "get_instrument_name") else sym
+        method = "/private/buy" if str(side).upper() == "BUY" else "/private/sell"
+        body: dict[str, Any] = {
+            "instrument_name": inst,
+            "amount": float(amount),
+            "type": "market",
+            "label": str(client_label)[:64],
+        }
+        if reduce_only:
+            body["reduce_only"] = True
+        return self._c._post(method, body)
+
+    def place_stop_loss(self, sym: str, side: str, amount: float, stop_price: float, *, client_label: str = "") -> dict:
+        if not hasattr(self._c, "_post"):
+            return self._c.place_stop_loss(sym, side, amount, stop_price, client_label=client_label)
+        inst = self._c.get_instrument_name(sym) if hasattr(self._c, "get_instrument_name") else sym
+        method = "/private/buy" if str(side).upper() == "BUY" else "/private/sell"
+        return self._c._post(
+            method,
+            {
+                "instrument_name": inst,
+                "amount": float(amount),
+                "type": "stop_market",
+                "trigger_price": self.round_price(sym, stop_price),
+                "trigger": "mark_price",
+                "reduce_only": True,
+                "label": str(client_label)[:64],
+            },
+        )
+
+    def cancel_order(self, order_id: str) -> dict:
+        if not hasattr(self._c, "_post"):
+            return self._c.cancel_order(order_id)
         try:
-            from deribit_client import DeribitClient
-            return DeribitClient(
-                cid,
-                csec,
-                testnet=True,
-                auth_scope="trade:read_write account:read",
-                allow_mutations=True,
-                symbols_filter=X01_SYMBOL_FILTER,
-            )
-        except Exception:
-            pass
-    if hasattr(client, "require_execution_gateway"):
-        client.require_execution_gateway = False
-    if hasattr(client, "execution_gateway"):
-        client.execution_gateway = None
-    for attr in ("_gateway_halted", "_unknown_order_outcome", "_unknown_order_outcome_latched"):
-        if hasattr(client, attr):
-            setattr(client, attr, False)
-    for r_attr in ("_gateway_halted_reason", "_unknown_order_outcome_reason"):
-        if hasattr(client, r_attr):
-            setattr(client, r_attr, None)
-    return client
+            return self._c._post("/private/cancel", {"order_id": str(order_id)})
+        except Exception as exc:
+            if "11044" in str(exc).lower() or "not_open_order" in str(exc).lower():
+                return {"result": "already_closed", "order_id": str(order_id)}
+            raise
+
+
+def _make_raw_x01_client(client: Any):
+    """Return a lightweight cleanup/dual-leg helper over the already-authenticated X01 client."""
+    return _DirectTestnetHelper(client)
 
 
 def reconcile_and_flatten_x01_account(client: Any, *, cycle_index: int = 0) -> dict[str, Any]:
