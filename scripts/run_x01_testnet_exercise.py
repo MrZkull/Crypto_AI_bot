@@ -357,6 +357,19 @@ def _get_ref_price(client: Any, sym: str) -> tuple[float, float, float, float]:
     return ref_price, best_bid, best_ask, spread_pct
 
 
+def _make_raw_x01_client(client: Any):
+    """Create a fresh mutation-enabled DeribitClient without gateway state for test-only cleanup/multi-leg steps."""
+    from deribit_client import DeribitClient
+    return DeribitClient(
+        client.client_id,
+        client.client_secret,
+        testnet=True,
+        auth_scope="trade:read_write account:read",
+        allow_mutations=True,
+        symbols_filter=X01_SYMBOL_FILTER,
+    )
+
+
 def reconcile_and_flatten_x01_account(client: Any, *, cycle_index: int = 0) -> dict[str, Any]:
     """Reconcile any leftover x01_ open orders and positions across processes (used after REAL_PROCESS_KILL)."""
     reconciled_orders: list[str] = []
@@ -557,29 +570,26 @@ def execute_x01_live_cycle(
         lbl1_en, lbl1_sl, lbl1_ex = f"{label}_b1"[:64], f"{label}_s1"[:64], f"{label}_x1"[:64]
         lbl2_en, lbl2_sl, lbl2_ex = f"{label}_b2"[:64], f"{label}_s2"[:64], f"{label}_x2"[:64]
 
-        if hasattr(client, "require_execution_gateway"):
-            client.require_execution_gateway = False
-        if hasattr(client, "execution_gateway"):
-            client.execution_gateway = None
+        raw_c = _make_raw_x01_client(client)
 
-        r1 = client.place_market_order(sym1, "BUY", q1, reduce_only=False, client_label=lbl1_en)
+        r1 = raw_c.place_market_order(sym1, "BUY", q1, reduce_only=False, client_label=lbl1_en)
         o1 = (r1 or {}).get("order", r1) if isinstance(r1, dict) else {}
         f1 = float((o1 or {}).get("filled_amount") or 0.0)
         avg1 = float((o1 or {}).get("average_price") or p1 or 1.0)
         sl1_id = ""
         if f1 > 0:
-            sp1 = float(client.round_price(sym1, avg1 * 0.97)) if hasattr(client, "round_price") else round(avg1 * 0.97, 2)
-            sl1 = client.place_stop_loss(sym1, "SELL", f1, sp1, client_label=lbl1_sl)
+            sp1 = float(raw_c.round_price(sym1, avg1 * 0.97)) if hasattr(raw_c, "round_price") else round(avg1 * 0.97, 2)
+            sl1 = raw_c.place_stop_loss(sym1, "SELL", f1, sp1, client_label=lbl1_sl)
             sl1_id = str(((sl1 or {}).get("order") or sl1 or {}).get("order_id") or "")
 
-        r2 = client.place_market_order(sym2, "SELL", q2, reduce_only=False, client_label=lbl2_en)
+        r2 = raw_c.place_market_order(sym2, "SELL", q2, reduce_only=False, client_label=lbl2_en)
         o2 = (r2 or {}).get("order", r2) if isinstance(r2, dict) else {}
         f2 = float((o2 or {}).get("filled_amount") or 0.0)
         avg2 = float((o2 or {}).get("average_price") or p2 or 1.0)
         sl2_id = ""
         if f2 > 0:
-            sp2 = float(client.round_price(sym2, avg2 * 1.03)) if hasattr(client, "round_price") else round(avg2 * 1.03, 2)
-            sl2 = client.place_stop_loss(sym2, "BUY", f2, sp2, client_label=lbl2_sl)
+            sp2 = float(raw_c.round_price(sym2, avg2 * 1.03)) if hasattr(raw_c, "round_price") else round(avg2 * 1.03, 2)
+            sl2 = raw_c.place_stop_loss(sym2, "BUY", f2, sp2, client_label=lbl2_sl)
             sl2_id = str(((sl2 or {}).get("order") or sl2 or {}).get("order_id") or "")
 
         if f1 > 0 and f2 > 0:
@@ -587,13 +597,13 @@ def execute_x01_live_cycle(
         executed_events.append({"stage": "MULTI_POSITION_PAIR", "long": inst1, "short": inst2, "long_filled": f1, "short_filled": f2})
 
         if sl2_id:
-            client.cancel_order(sl2_id)
+            raw_c.cancel_order(sl2_id)
         if f2 > 0:
-            client.place_market_order(sym2, "BUY", f2, reduce_only=False, client_label=lbl2_ex)
+            raw_c.place_market_order(sym2, "BUY", f2, reduce_only=False, client_label=lbl2_ex)
         if sl1_id:
-            client.cancel_order(sl1_id)
+            raw_c.cancel_order(sl1_id)
         if f1 > 0:
-            client.place_market_order(sym1, "SELL", f1, reduce_only=False, client_label=lbl1_ex)
+            raw_c.place_market_order(sym1, "SELL", f1, reduce_only=False, client_label=lbl1_ex)
         return _finish()
 
     # --- Bracket, Native Stop, Native TP, Opposite Flip Guard, Partial Fill ---
@@ -731,20 +741,11 @@ def execute_x01_live_cycle(
                 flip_blocked = True
             if flip_blocked:
                 native_hits.append("opposite_dir_flip_blocked")
-                if hasattr(client, "require_execution_gateway"):
-                    client.require_execution_gateway = False
-                if hasattr(client, "execution_gateway"):
-                    client.execution_gateway = None
-                for attr in ("_gateway_halted", "_unknown_order_outcome", "_unknown_order_outcome_latched"):
-                    if hasattr(client, attr):
-                        setattr(client, attr, False)
-                for r_attr in ("_gateway_halted_reason", "_unknown_order_outcome_reason"):
-                    if hasattr(client, r_attr):
-                        setattr(client, r_attr, None)
             executed_events.append({"stage": "OPPOSITE_DIR_FLIP_GUARD", "flip_blocked": flip_blocked})
+            clean_c = _make_raw_x01_client(client) if flip_blocked else client
             if sl_id:
-                client.cancel_order(sl_id)
-            client.place_market_order(sym, exit_side, filled_qty, reduce_only=False, client_label=exit_label)
+                clean_c.cancel_order(sl_id)
+            clean_c.place_market_order(sym, exit_side, filled_qty, reduce_only=False, client_label=exit_label)
             return _finish()
 
         if path_choice == "NATIVE_TP_FILL":
