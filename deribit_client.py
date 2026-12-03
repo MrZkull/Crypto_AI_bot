@@ -1386,10 +1386,14 @@ class DeribitClient:
             raise PositionQueryError(
                 f"Position size is non-finite for {instrument}"
             )
+        direction_raw = str(position.get("direction") or "").strip().lower()
         if size < 0:
-            raise PositionQueryError(
-                f"Position size must be a non-negative magnitude for {instrument}"
-            )
+            if direction_raw == "sell":
+                size = abs(size)
+            else:
+                raise PositionQueryError(
+                    f"Position size must be a non-negative magnitude for {instrument}"
+                )
 
         # Deribit reports size_currency as a numeric base-currency quantity,
         # not a currency-code string. Use that native quantity for linear orders.
@@ -1703,12 +1707,15 @@ class DeribitClient:
                         raise ValueError("position size is invalid") from exc
                     if not math.isfinite(size):
                         raise ValueError("position size is non-finite")
-                    if size < 0:
-                        raise ValueError("position size must be non-negative")
 
                     direction = position.get("direction")
                     if direction not in ("buy", "sell", "zero"):
                         raise ValueError("position direction is missing or invalid")
+                    if size < 0:
+                        if direction == "sell":
+                            size = abs(size)
+                        else:
+                            raise ValueError("position size must be non-negative")
 
                     raw_base_size = position.get("size_currency")
                     if size == 0 and direction == "zero" and raw_base_size is None:
@@ -1722,7 +1729,10 @@ class DeribitClient:
                     if not math.isfinite(base_size):
                         raise ValueError("position base quantity is non-finite")
                     if base_size < 0:
-                        raise ValueError("position base quantity must be non-negative")
+                        if direction == "sell":
+                            base_size = abs(base_size)
+                        else:
+                            raise ValueError("position base quantity must be non-negative")
 
                     if size == 0 and base_size == 0 and direction == "zero":
                         continue
