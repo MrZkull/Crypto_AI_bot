@@ -254,56 +254,78 @@ def _persist_x01_neon(dsn: str, record: Mapping[str, Any]) -> bool:
         except Exception:
             pass
     try:
+        cov = record.get("scenario_coverage") if isinstance(record.get("scenario_coverage"), Mapping) else {}
+        halt_req = bool(record.get("halt_required") or cov.get("halt_required"))
+        payload_str = json.dumps(dict(record), sort_keys=True, default=str)
         with psycopg.connect(dsn, **conn_kwargs) as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     """
                     CREATE TABLE IF NOT EXISTS x01_exercise_runs (
-                        run_id TEXT PRIMARY KEY,
+                        id BIGSERIAL PRIMARY KEY,
+                        created_at_utc TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                         account_id TEXT NOT NULL,
                         cycle_index BIGINT NOT NULL,
                         mode TEXT NOT NULL,
                         chaos_mode TEXT NOT NULL,
                         status TEXT NOT NULL,
-                        commit_sha TEXT,
-                        spec_hash TEXT,
-                        ledger_backend TEXT,
-                        scenarios_json JSONB NOT NULL,
-                        breaches_json JSONB NOT NULL,
-                        payload_json JSONB NOT NULL,
-                        created_at_utc TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                        halt_required BOOLEAN NOT NULL DEFAULT FALSE,
+                        payload_json JSONB NOT NULL
                     )
                     """
                 )
-                cur.execute("ALTER TABLE x01_exercise_runs ADD COLUMN IF NOT EXISTS commit_sha TEXT")
-                cur.execute("ALTER TABLE x01_exercise_runs ADD COLUMN IF NOT EXISTS spec_hash TEXT")
-                cur.execute("ALTER TABLE x01_exercise_runs ADD COLUMN IF NOT EXISTS ledger_backend TEXT")
                 cur.execute(
                     """
-                    INSERT INTO x01_exercise_runs (
-                        run_id, account_id, cycle_index, mode, chaos_mode, status,
-                        commit_sha, spec_hash, ledger_backend, scenarios_json, breaches_json, payload_json
-                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s::jsonb, %s::jsonb)
-                    ON CONFLICT (run_id) DO NOTHING
-                    """,
-                    (
-                        str(record.get("run_id") or f"x01r_{uuid.uuid4().hex[:16]}"),
-                        str(record.get("account_id") or "deribit_testnet_x01"),
-                        int(record.get("cycle_index") or 0),
-                        str(record.get("mode") or "dry-run"),
-                        str(record.get("chaos_mode") or "NONE"),
-                        str(record.get("status") or "UNKNOWN"),
-                        str(record.get("commit_sha") or "unknown"),
-                        str(record.get("spec_hash") or "unknown"),
-                        str(record.get("ledger_backend") or "sqlite"),
-                        json.dumps({
-                            "native": list(record.get("native_scenarios_hit") or []),
-                            "simulated": list(record.get("simulated_scenarios_hit") or []),
-                        }),
-                        json.dumps(list(record.get("stop_breaches") or [])),
-                        json.dumps(dict(record), sort_keys=True, default=str),
-                    ),
+                    SELECT column_name
+                    FROM information_schema.columns
+                    WHERE table_schema = 'public' AND table_name = 'x01_exercise_runs'
+                    """
                 )
+                cols = {r[0] for r in cur.fetchall()}
+                if "run_id" in cols and "scenarios_json" in cols and "breaches_json" in cols:
+                    cur.execute(
+                        """
+                        INSERT INTO x01_exercise_runs (
+                            run_id, account_id, cycle_index, mode, chaos_mode, status,
+                            commit_sha, spec_hash, ledger_backend, scenarios_json, breaches_json, payload_json
+                        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s::jsonb, %s::jsonb)
+                        ON CONFLICT (run_id) DO NOTHING
+                        """,
+                        (
+                            str(record.get("run_id") or f"x01r_{uuid.uuid4().hex[:16]}"),
+                            str(record.get("account_id") or "deribit_testnet_x01"),
+                            int(record.get("cycle_index") or 0),
+                            str(record.get("mode") or "dry-run"),
+                            str(record.get("chaos_mode") or "NONE"),
+                            str(record.get("status") or "UNKNOWN"),
+                            str(record.get("commit_sha") or "unknown"),
+                            str(record.get("spec_hash") or "unknown"),
+                            str(record.get("ledger_backend") or "sqlite"),
+                            json.dumps({
+                                "native": list(record.get("native_scenarios_hit") or []),
+                                "simulated": list(record.get("simulated_scenarios_hit") or []),
+                            }),
+                            json.dumps(list(record.get("stop_breaches") or [])),
+                            payload_str,
+                        ),
+                    )
+                else:
+                    cur.execute(
+                        """
+                        INSERT INTO x01_exercise_runs (
+                            account_id, cycle_index, mode, chaos_mode, status, halt_required, payload_json
+                        ) VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb)
+                        """,
+                        (
+                            str(record.get("account_id") or "deribit_testnet_x01"),
+                            int(record.get("cycle_index") or 0),
+                            str(record.get("mode") or "dry-run"),
+                            str(record.get("chaos_mode") or "NONE"),
+                            str(record.get("status") or "UNKNOWN"),
+                            halt_req,
+                            payload_str,
+                        ),
+                    )
             conn.commit()
         return True
     except Exception:
@@ -1104,6 +1126,11 @@ def main(argv: list[str] | None = None) -> int:
                 _force_reset_breakers(client, gateway)
 
                 if args.reconcile_only:
+                    if gateway is not None and hasattr(gateway, "reconcile_on_startup"):
+                        try:
+                            gateway.reconcile_on_startup(client)
+                        except Exception:
+                            pass
                     rec_res = reconcile_and_flatten_x01_account(client, cycle_index=args.cycle_index)
                     result.update(rec_res)
                     result["simulated_scenarios_hit"] = ["real_process_kill"]
