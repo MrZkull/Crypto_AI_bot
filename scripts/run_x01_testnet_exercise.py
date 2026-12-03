@@ -1073,7 +1073,7 @@ def main(argv: list[str] | None = None) -> int:
                         client.acknowledge_order_path_failure(acknowledged_by="x01_harness")
                     except Exception:
                         pass
-                                client.bind_execution_gateway(gateway)
+                client.bind_execution_gateway(gateway)
 
                 if args.reconcile_only:
                     rec_res = reconcile_and_flatten_x01_account(client, cycle_index=args.cycle_index)
