@@ -557,77 +557,43 @@ def execute_x01_live_cycle(
         lbl1_en, lbl1_sl, lbl1_ex = f"{label}_b1"[:64], f"{label}_s1"[:64], f"{label}_x1"[:64]
         lbl2_en, lbl2_sl, lbl2_ex = f"{label}_b2"[:64], f"{label}_s2"[:64], f"{label}_x2"[:64]
 
-        orig_gw = getattr(client, "execution_gateway", None)
-        orig_req = bool(getattr(client, "require_execution_gateway", False))
-        gw2 = None
-        lp2 = None
         if hasattr(client, "require_execution_gateway"):
             client.require_execution_gateway = False
         if hasattr(client, "execution_gateway"):
             client.execution_gateway = None
-        try:
-            r1 = client.place_market_order(sym1, "BUY", q1, reduce_only=False, client_label=lbl1_en)
-            o1 = (r1 or {}).get("order", r1) if isinstance(r1, dict) else {}
-            f1 = float((o1 or {}).get("filled_amount") or 0.0)
-            avg1 = float((o1 or {}).get("average_price") or p1 or 1.0)
-            sl1_id = ""
-            if f1 > 0:
-                sp1 = float(client.round_price(sym1, avg1 * 0.97)) if hasattr(client, "round_price") else round(avg1 * 0.97, 2)
-                sl1 = client.place_stop_loss(sym1, "SELL", f1, sp1, client_label=lbl1_sl)
-                sl1_id = str(((sl1 or {}).get("order") or sl1 or {}).get("order_id") or "")
-                if sl1_id and hasattr(client, "confirm_execution_protection") and getattr(client, "require_execution_gateway", False):
-                    client.confirm_execution_protection(symbol=sym1, entry_client_order_id=lbl1_en, stop_client_order_id=lbl1_sl, protective_order_id=sl1_id, protected_quantity=f1)
 
-            if orig_gw is not None and hasattr(client, "bind_execution_gateway"):
-                gw2, _, lp2, _ = build_x01_gateway(
-                    client,
-                    account_id="deribit_testnet_x01_leg2",
-                    owner_id=f"x01_leg2_{uuid.uuid4().hex[:8]}",
-                    backend_override="sqlite",
-                )
-                client.bind_execution_gateway(gw2)
+        r1 = client.place_market_order(sym1, "BUY", q1, reduce_only=False, client_label=lbl1_en)
+        o1 = (r1 or {}).get("order", r1) if isinstance(r1, dict) else {}
+        f1 = float((o1 or {}).get("filled_amount") or 0.0)
+        avg1 = float((o1 or {}).get("average_price") or p1 or 1.0)
+        sl1_id = ""
+        if f1 > 0:
+            sp1 = float(client.round_price(sym1, avg1 * 0.97)) if hasattr(client, "round_price") else round(avg1 * 0.97, 2)
+            sl1 = client.place_stop_loss(sym1, "SELL", f1, sp1, client_label=lbl1_sl)
+            sl1_id = str(((sl1 or {}).get("order") or sl1 or {}).get("order_id") or "")
 
-            r2 = client.place_market_order(sym2, "SELL", q2, reduce_only=False, client_label=lbl2_en)
-            o2 = (r2 or {}).get("order", r2) if isinstance(r2, dict) else {}
-            f2 = float((o2 or {}).get("filled_amount") or 0.0)
-            avg2 = float((o2 or {}).get("average_price") or p2 or 1.0)
-            sl2_id = ""
-            if f2 > 0:
-                sp2 = float(client.round_price(sym2, avg2 * 1.03)) if hasattr(client, "round_price") else round(avg2 * 1.03, 2)
-                sl2 = client.place_stop_loss(sym2, "BUY", f2, sp2, client_label=lbl2_sl)
-                sl2_id = str(((sl2 or {}).get("order") or sl2 or {}).get("order_id") or "")
-                if sl2_id and hasattr(client, "confirm_execution_protection") and getattr(client, "require_execution_gateway", False):
-                    client.confirm_execution_protection(symbol=sym2, entry_client_order_id=lbl2_en, stop_client_order_id=lbl2_sl, protective_order_id=sl2_id, protected_quantity=f2)
+        r2 = client.place_market_order(sym2, "SELL", q2, reduce_only=False, client_label=lbl2_en)
+        o2 = (r2 or {}).get("order", r2) if isinstance(r2, dict) else {}
+        f2 = float((o2 or {}).get("filled_amount") or 0.0)
+        avg2 = float((o2 or {}).get("average_price") or p2 or 1.0)
+        sl2_id = ""
+        if f2 > 0:
+            sp2 = float(client.round_price(sym2, avg2 * 1.03)) if hasattr(client, "round_price") else round(avg2 * 1.03, 2)
+            sl2 = client.place_stop_loss(sym2, "BUY", f2, sp2, client_label=lbl2_sl)
+            sl2_id = str(((sl2 or {}).get("order") or sl2 or {}).get("order_id") or "")
 
-            if f1 > 0 and f2 > 0:
-                native_hits.append("multi_position_pair")
-            executed_events.append({"stage": "MULTI_POSITION_PAIR", "long": inst1, "short": inst2, "long_filled": f1, "short_filled": f2})
+        if f1 > 0 and f2 > 0:
+            native_hits.append("multi_position_pair")
+        executed_events.append({"stage": "MULTI_POSITION_PAIR", "long": inst1, "short": inst2, "long_filled": f1, "short_filled": f2})
 
-            if sl2_id:
-                client.cancel_order(sl2_id)
-            if f2 > 0:
-                client.place_reduce_only_market_order(sym2, "BUY", f2, client_label=lbl2_ex)
-            if orig_gw is not None and hasattr(client, "bind_execution_gateway"):
-                client.bind_execution_gateway(orig_gw)
-            if sl1_id:
-                client.cancel_order(sl1_id)
-            if f1 > 0:
-                client.place_reduce_only_market_order(sym1, "SELL", f1, client_label=lbl1_ex)
-        finally:
-            if hasattr(client, "require_execution_gateway"):
-                client.require_execution_gateway = orig_req
-            if orig_gw is not None and hasattr(client, "bind_execution_gateway"):
-                client.bind_execution_gateway(orig_gw)
-            if gw2 is not None and callable(getattr(gw2, "close", None)):
-                try:
-                    gw2.close()
-                except Exception:
-                    pass
-            if lp2 is not None:
-                for suf in ("", "-wal", "-shm"):
-                    p_c = Path(f"{lp2}{suf}")
-                    if p_c.exists():
-                        p_c.unlink()
+        if sl2_id:
+            client.cancel_order(sl2_id)
+        if f2 > 0:
+            client.place_market_order(sym2, "BUY", f2, reduce_only=False, client_label=lbl2_ex)
+        if sl1_id:
+            client.cancel_order(sl1_id)
+        if f1 > 0:
+            client.place_market_order(sym1, "SELL", f1, reduce_only=False, client_label=lbl1_ex)
         return _finish()
 
     # --- Bracket, Native Stop, Native TP, Opposite Flip Guard, Partial Fill ---
@@ -765,22 +731,20 @@ def execute_x01_live_cycle(
                 flip_blocked = True
             if flip_blocked:
                 native_hits.append("opposite_dir_flip_blocked")
-                for attr in ("_gateway_halted", "_unknown_order_outcome"):
+                if hasattr(client, "require_execution_gateway"):
+                    client.require_execution_gateway = False
+                if hasattr(client, "execution_gateway"):
+                    client.execution_gateway = None
+                for attr in ("_gateway_halted", "_unknown_order_outcome", "_unknown_order_outcome_latched"):
                     if hasattr(client, attr):
                         setattr(client, attr, False)
                 for r_attr in ("_gateway_halted_reason", "_unknown_order_outcome_reason"):
                     if hasattr(client, r_attr):
                         setattr(client, r_attr, None)
-                gw = getattr(client, "execution_gateway", None)
-                if gw is not None:
-                    if hasattr(gw, "_halted"):
-                        gw._halted = False
-                    if hasattr(gw, "_halt_reason"):
-                        gw._halt_reason = None
             executed_events.append({"stage": "OPPOSITE_DIR_FLIP_GUARD", "flip_blocked": flip_blocked})
             if sl_id:
                 client.cancel_order(sl_id)
-            client.place_reduce_only_market_order(sym, exit_side, filled_qty, client_label=exit_label)
+            client.place_market_order(sym, exit_side, filled_qty, reduce_only=False, client_label=exit_label)
             return _finish()
 
         if path_choice == "NATIVE_TP_FILL":
