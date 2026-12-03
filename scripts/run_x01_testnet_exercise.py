@@ -386,6 +386,9 @@ def execute_x01_live_cycle(
             rest_id = str((rest_order or {}).get("order_id") or "")
             if rest_id:
                 client.cancel_order(rest_id)
+                gw = getattr(client, "execution_gateway", None)
+                if gw is not None and hasattr(gw, "observe_order_state"):
+                    gw.observe_order_state({"order_id": rest_id, "order_state": "cancelled", "filled_amount": 0}, client=client)
 
             entry_res = client.place_market_order(sym, side, tranche1_qty, reduce_only=False, client_label=entry_label)
             entry_order = (entry_res or {}).get("order", entry_res) if isinstance(entry_res, dict) else {}
