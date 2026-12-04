@@ -50,6 +50,20 @@ jobs:
           if [ "${{ github.event.inputs.notify_always }}" = "true" ]; then FLAG="--notify-always"; fi
           python scripts/ai_system_eye.py --output eye_report.json $FLAG
 
+
+      - name: Run Read-Only Post-Trade Forensic Autopsy
+        env:
+          X01_LEDGER_READER_DSN: ${{ secrets.X01_LEDGER_READER_DSN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          RENDER_AUTOPSY_PUSH_URL: "https://crypto-ai-bot-v2-dnug.onrender.com/api/autopsy-report"
+          EYE_WEBHOOK_SECRET: ${{ secrets.EYE_WEBHOOK_SECRET }}
+        run: |
+          FLAG=""
+          if [ "${{ github.event.inputs.notify_always }}" = "true" ]; then FLAG="--notify"; fi
+          python scripts/ai_trade_autopsy.py --output autopsy_report.json $FLAG
+
       - name: Upload Watchtower & Alt-Data Artifacts
         if: always()
         uses: actions/upload-artifact@v4
@@ -57,5 +71,6 @@ jobs:
           name: eye-watchtower-${{ github.run_number }}
           path: |
             eye_report.json
+            autopsy_report.json
             data/archives/*.json.gz
           retention-days: 14

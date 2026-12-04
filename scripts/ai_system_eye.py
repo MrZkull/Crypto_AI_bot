@@ -300,7 +300,7 @@ def format_telegram_html(report: dict[str, Any]) -> str:
     render = telemetry.get("agent_c_render", {})
 
     sev = str(verdict.get("severity", "OK")).upper()
-    badge = {"OK": "🟢 OK", "WARN": "🟡 WARN", "CRITICAL": "🔴 CRITICAL"}.get(sev, f"⚪ {sev}")
+    badge = {"OK": "\U0001f7e2 OK", "WARN": "🟡 WARN", "CRITICAL": "🔴 CRITICAL"}.get(sev, f"⚪ {sev}")
 
     now_utc = _utc_now()
     now_ist = now_utc + timedelta(hours=5, minutes=30)

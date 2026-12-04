@@ -41,3 +41,34 @@ def test_trial_registry_increments_monotonically(tmp_path: Path):
     assert t2["trial_id"] == "TRIAL-0002"
     saved = json.loads(reg_file.read_text(encoding="utf-8-sig"))
     assert saved["total_trials"] == 2
+
+
+def test_autopsy_classifies_protection_anomaly_and_builds_report():
+    from scripts.ai_trade_autopsy import build_autopsy_report, format_autopsy_telegram_html
+    sample_trades = [
+        {
+            "intent_id": "c991f414-90fc-548f-a580-56a089e9d3e5",
+            "instrument_id": "SOL_USDC-PERPETUAL",
+            "side": "SELL",
+            "filled_quantity": "0.367",
+            "protection_state": "FLAT_VERIFIED",
+            "events": [{"event_type": "PROTECTION_FAILURE"}, {"event_type": "POSITION_FLAT_VERIFIED"}],
+        },
+        {
+            "intent_id": "a1111111-0000-0000-0000-000000000000",
+            "instrument_id": "ETH_USDC-PERPETUAL",
+            "side": "BUY",
+            "filled_quantity": "0.02",
+            "protection_state": "FLAT_VERIFIED",
+            "entry_price": 2000.0,
+            "exit_price": 2040.0,
+            "events": [{"event_type": "POSITION_FLAT_VERIFIED"}],
+        },
+    ]
+    rep = build_autopsy_report("OK", sample_trades, {"btc_dvol": 55.0})
+    assert rep["summary"]["trades_analyzed"] == 2
+    assert rep["summary"]["dominant_failure_mode"] == "PROTECTION_ANOMALY"
+    assert rep["summary"]["bucket_counts"]["CLEAN_WIN"] == 1
+    msg = format_autopsy_telegram_html(rep)
+    assert "POST-TRADE FORENSIC AUTOPSY" in msg
+    assert "PROTECTION_ANOMALY" in msg
