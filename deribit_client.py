@@ -1269,6 +1269,13 @@ class DeribitClient:
             raise ValueError("Reduce-only market amount must be finite and positive") from None
         if not math.isfinite(amount) or amount <= 0:
             raise ValueError("Reduce-only market amount must be finite and positive")
+        if hasattr(self, "round_amount"):
+            try:
+                rounded = float(self.round_amount(symbol, amount))
+                if math.isfinite(rounded) and rounded > 0:
+                    amount = rounded
+            except Exception:
+                pass
         label = str(client_label or f"bot_flat_{uuid.uuid4().hex[:20]}").strip()
         if not label or len(label) > 64 or any(ord(ch) < 33 or ord(ch) > 126 for ch in label):
             raise ValueError("Order label must be 1-64 printable non-space ASCII characters")

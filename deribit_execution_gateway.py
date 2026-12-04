@@ -697,6 +697,35 @@ class DeribitExecutionGateway:
         if Decimal(str(refreshed.get("filled_quantity", "0"))) > 0:
             self._apply_exit_fill_if_linked(intent["intent_id"])
 
+    def reconcile_unresolved_intents(self, client: Any) -> list[dict]:
+        """Reconcile all unresolved intents for this account against live read-only client state."""
+        self._renew()
+        unresolved = self.ledger.list_unresolved_intents(
+            exchange=self.exchange,
+            environment=self.environment,
+            account_id=self.account_id,
+        )
+        if not unresolved:
+            return []
+        open_orders = list(client.get_all_open_orders() or []) if hasattr(client, "get_all_open_orders") else []
+        results: list[dict] = []
+        for intent in unresolved:
+            cid = str(intent.get("client_order_id") or "")
+            if not cid:
+                continue
+            rows = [o for o in open_orders if str(o.get("label") or "") == cid]
+            if not rows and hasattr(client, "get_order_history_by_instrument"):
+                inst = str(intent.get("instrument_id") or "")
+                try:
+                    hist = client.get_order_history_by_instrument(inst, count=50) or []
+                    rows = [o for o in hist if str(o.get("label") or "") == cid]
+                except Exception:
+                    pass
+            res = self.reconcile_order_label(cid, rows, queries_complete=True)
+            if res is not None:
+                results.append(res)
+        return results
+
     def reconcile_order_label(
         self, client_order_id: str, rows: list[Mapping[str, Any]], *, queries_complete: bool,
     ) -> Optional[dict]:

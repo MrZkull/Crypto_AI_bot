@@ -1160,9 +1160,9 @@ def main(argv: list[str] | None = None) -> int:
                 _force_reset_breakers(client, gateway)
 
                 if args.reconcile_only:
-                    if gateway is not None and hasattr(gateway, "reconcile_on_startup"):
+                    if gateway is not None and hasattr(gateway, "reconcile_unresolved_intents"):
                         try:
-                            gateway.reconcile_on_startup(client)
+                            gateway.reconcile_unresolved_intents(client)
                         except Exception:
                             pass
                     rec_res = reconcile_and_flatten_x01_account(client, cycle_index=args.cycle_index)
@@ -1170,9 +1170,9 @@ def main(argv: list[str] | None = None) -> int:
                     result["simulated_scenarios_hit"] = ["real_process_kill"]
                     result["scenarios_hit"] = ["real_process_kill"]
                 else:
-                    if gateway is not None and hasattr(gateway, "reconcile_on_startup"):
+                    if gateway is not None and hasattr(gateway, "reconcile_unresolved_intents"):
                         try:
-                            gateway.reconcile_on_startup(client)
+                            gateway.reconcile_unresolved_intents(client)
                         except Exception:
                             pass
                     exec_res = execute_x01_live_cycle(
