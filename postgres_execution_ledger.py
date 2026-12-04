@@ -355,8 +355,9 @@ class PostgresExecutionLedger:
                             WHERE exchange=%s AND environment=%s AND account_id=%s
                               AND (state IN ('INTENT_CREATED','SUBMITTING','ACKNOWLEDGED','PARTIALLY_FILLED','UNKNOWN','RECONCILING')
                                    OR (CAST(filled_quantity AS NUMERIC) > 0
-                                       AND (protection_state != 'PROTECTED'
-                                            OR CAST(protected_quantity AS NUMERIC) < CAST(filled_quantity AS NUMERIC))))
+                                       AND (protection_state NOT IN ('PROTECTED','FLAT_VERIFIED')
+                                            OR (protection_state='PROTECTED' AND CAST(protected_quantity AS NUMERIC) < CAST(required_protection_quantity AS NUMERIC))
+                                            OR (protection_state='FLAT_VERIFIED' AND CAST(required_protection_quantity AS NUMERIC) <> 0))))
                             ORDER BY created_at LIMIT 1""",
                             (values["exchange"], values["environment"], values["account_id"]),
                         )
