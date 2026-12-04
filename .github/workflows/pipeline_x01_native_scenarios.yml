@@ -21,7 +21,7 @@ on:
         type: string
 
 concurrency:
-  group: x01-testnet-exercise-lane
+  group: x01-subaccount-lane
   cancel-in-progress: false
 
 permissions:
@@ -63,4 +63,22 @@ jobs:
           EP="${{ github.event.inputs.exercise_path || 'NATIVE_STOP_TRIGGER' }}"
           WAIT_S="${{ github.event.inputs.wait_seconds || '1200' }}"
           CYCLE_IDX=$(( $(date +%s) / 3600 ))
-          python scripts/run_x01_testnet_exercise.py --mode live-testnet --cycle-index "$CYCLE_IDX" --chaos-mode NONE --exercise-path "$EP" --native-wait-seconds "$WAIT_S"
+          exec python scripts/run_x01_testnet_exercise.py --mode live-testnet --cycle-index "$CYCLE_IDX" --chaos-mode NONE --exercise-path "$EP" --native-wait-seconds "$WAIT_S"
+
+      - name: Always reconcile and flatten residual X01 orders/positions
+        if: always()
+        timeout-minutes: 2
+        env:
+          DERIBIT_ENVIRONMENT: "TESTNET"
+          DERIBIT_BASE_URL: "https://test.deribit.com/api/v2"
+          DERIBIT_TESTNET_MUTATIONS_ENABLED: "true"
+          DERIBIT_TESTNET_MUTATION_ACK: "I_ACKNOWLEDGE_DERIBIT_TESTNET_ONLY"
+          X01_EXECUTION_ACCOUNT_ID: "deribit_testnet_x01"
+          X01_NEON_DSN: ${{ secrets.X01_NEON_DSN }}
+          DERIBIT_TESTNET_X01_CLIENT_ID: ${{ secrets.DERIBIT_TESTNET_X01_CLIENT_ID }}
+          DERIBIT_TESTNET_X01_CLIENT_SECRET: ${{ secrets.DERIBIT_TESTNET_X01_CLIENT_SECRET }}
+          DERIBIT_TESTNET_CLIENT_ID: ${{ secrets.DERIBIT_TESTNET_X01_CLIENT_ID }}
+          DERIBIT_TESTNET_CLIENT_SECRET: ${{ secrets.DERIBIT_TESTNET_CLIENT_SECRET }}
+        run: |
+          CYCLE_IDX=$(( ($(date +%s) / 1800) ))
+          exec python scripts/run_x01_testnet_exercise.py --mode live-testnet --cycle-index "$CYCLE_IDX" --reconcile-only || true

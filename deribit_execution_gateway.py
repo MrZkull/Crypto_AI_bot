@@ -272,12 +272,17 @@ class DeribitExecutionGateway:
                 instrument_id=str(stop["instrument_id"]),
                 side=opposite_side,
             )
-            if len(candidates) == 1:
-                parents = [str(candidates[0]["intent_id"])]
-            elif len(candidates) > 1:
-                raise ExecutionGatewayBlocked("Edited protective stop has ambiguous unlinked parent intents")
-            else:
-                return
+            stop_lbl = str(stop.get("client_order_id") or "")
+            has_valid_prefix = stop_lbl.startswith(("x01_", "f09_", "f09e_", "f09s_"))
+            edited_remaining = _decimal(order.get("amount"), "edited_stop_amount") - _decimal(order.get("filled_amount", "0"), "edited_stop_filled", zero_ok=True)
+            exact_candidates = []
+            for cand in candidates:
+                cand_qty = Decimal(str(cand.get("filled_quantity") or cand.get("quantity") or "0"))
+                if edited_remaining >= cand_qty > Decimal("0"):
+                    exact_candidates.append(cand)
+            if not has_valid_prefix or len(candidates) != 1 or len(exact_candidates) != 1:
+                raise ExecutionGatewayBlocked("Edited protective stop lacks unambiguous matching parent intent or valid prefix")
+            parents = [str(exact_candidates[0]["intent_id"])]
         positions = client.get_positions()
         if not isinstance(positions, list):
             raise ExecutionGatewayBlocked("Complete live-position snapshot is required after protective-stop edit")

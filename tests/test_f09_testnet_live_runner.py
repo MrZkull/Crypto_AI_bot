@@ -520,3 +520,124 @@ def test_reverify_protective_stop_after_edit_backfills_missing_parent_link(tmp_p
         assert ledger.active_protection_parent_ids(stop["intent_id"]) == [parent["intent_id"]]
     finally:
         gw.close()
+
+
+def test_reverify_protective_stop_after_edit_rejects_ambiguous_or_foreign_stop(tmp_path):
+    from decimal import Decimal
+    import pytest
+    from deribit_execution_gateway import ExecutionGatewayBlocked, create_deribit_execution_gateway
+    from exchange_reliability import CircuitBreaker, ExecutionLedger, OrderState
+
+    ledger = ExecutionLedger(tmp_path / "backfill_neg.sqlite")
+    gw = create_deribit_execution_gateway(
+        ledger,
+        CircuitBreaker(),
+        account_id="deribit_testnet_f09",
+        owner_id="test_backfill_neg_owner",
+        close_ledger=True,
+    )
+    try:
+        for idx in (1, 2):
+            p = ledger.create_intent(
+                exchange="DERIBIT",
+                environment="testnet",
+                account_id="deribit_testnet_f09",
+                client_order_id=f"f09e_btcusdt_p{idx}",
+                instrument_id="BTC_USDC-PERPETUAL",
+                side="SELL",
+                quantity=Decimal("0.0021"),
+                settlement_currency="USDC",
+                reduce_only=False,
+            )
+            ledger.transition(p["intent_id"], OrderState.SUBMITTING)
+            ledger.transition(p["intent_id"], OrderState.ACKNOWLEDGED, exchange_order_id=f"USDC-EN-{idx}")
+            ledger.record_fill(
+                p["intent_id"],
+                cumulative_filled_quantity=Decimal("0.0021"),
+                average_fill_price=Decimal("51000.0"),
+                exchange_order_id=f"USDC-EN-{idx}",
+            )
+
+        stop = ledger.create_intent(
+            exchange="DERIBIT",
+            environment="testnet",
+            account_id="deribit_testnet_f09",
+            client_order_id="f09s_btcusdt_ambiguous",
+            instrument_id="BTC_USDC-PERPETUAL",
+            side="BUY",
+            quantity=Decimal("0.0021"),
+            settlement_currency="USDC",
+            reduce_only=True,
+            payload={"type": "stop_market", "order_type": "stop_market", "trigger": "mark_price"},
+        )
+        ledger.transition(stop["intent_id"], OrderState.SUBMITTING)
+        ledger.transition(stop["intent_id"], OrderState.ACKNOWLEDGED, exchange_order_id="USDC-SLMB-AMB")
+
+        class _DummyPosClient:
+            def get_positions(self):
+                return [{"instrument_name": "BTC_USDC-PERPETUAL", "size": -0.0042, "direction": "sell"}]
+
+            def position_size_from_record(self, row):
+                return Decimal(str(row["size"]))
+
+        with pytest.raises(ExecutionGatewayBlocked):
+            gw.reverify_protective_stop_after_edit(
+                _DummyPosClient(),
+                {"order_id": "USDC-SLMB-AMB", "amount": 0.0021, "filled_amount": 0.0},
+            )
+        assert ledger.active_protection_parent_ids(stop["intent_id"]) == []
+    finally:
+        gw.close()
+
+
+def test_reconcile_orphan_stop_order_gone_transition(tmp_path):
+    from decimal import Decimal
+    import pytest
+    from execution_coordinator import ExecutionCoordinator
+    from exchange_reliability import CircuitBreaker, ExecutionLedger, InvalidTransition, OrderState
+
+    ledger = ExecutionLedger(tmp_path / "orphan_stop.sqlite")
+    coord = ExecutionCoordinator(
+        ledger,
+        CircuitBreaker(),
+        exchange="DERIBIT",
+        environment="testnet",
+        account_id="deribit_testnet_x01",
+    )
+    try:
+        stop = coord.create_intent(
+            client_order_id="x01_orphan_stop_1",
+            instrument_id="SOL_USDC-PERPETUAL",
+            side="BUY",
+            quantity=Decimal("0.367"),
+            settlement_currency="USDC",
+            reduce_only=True,
+        )
+        coord.mark_submitting(stop["intent_id"])
+        coord.record_acknowledged(stop["intent_id"], exchange_order_id="USDC-SLMB-263966")
+
+        res = coord.reconcile_orphan_stop_order_gone(
+            stop["intent_id"],
+            evidence_ref="deribit_order_history:USDC-SLMB-263966:cancelled",
+            details={"open_orders_count": 0},
+        )
+        assert res["state"] == OrderState.CANCELLED.value
+
+        # Entry (non-reduce-only) intents must be rejected by reconcile_orphan_stop_order_gone
+        entry = coord.create_intent(
+            client_order_id="x01_entry_not_stop",
+            instrument_id="SOL_USDC-PERPETUAL",
+            side="SELL",
+            quantity=Decimal("0.367"),
+            settlement_currency="USDC",
+            reduce_only=False,
+        )
+        coord.mark_submitting(entry["intent_id"])
+        coord.record_acknowledged(entry["intent_id"], exchange_order_id="USDC-EN-999")
+        with pytest.raises(InvalidTransition):
+            coord.reconcile_orphan_stop_order_gone(
+                entry["intent_id"],
+                evidence_ref="deribit_order_history:USDC-EN-999:gone",
+            )
+    finally:
+        ledger.close()

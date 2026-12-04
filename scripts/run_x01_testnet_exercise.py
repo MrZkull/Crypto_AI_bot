@@ -1012,6 +1012,22 @@ def execute_x01_live_cycle(
     return _finish()
 
 
+
+_cancel_requested = False
+
+def _install_signal_handlers() -> None:
+    import signal
+    def _on_sig(signum, _frame):
+        global _cancel_requested
+        _cancel_requested = True
+    for sig_name in ("SIGTERM", "SIGINT"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            try:
+                signal.signal(sig, _on_sig)
+            except Exception:
+                pass
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", choices=["dry-run", "live-testnet"], default="dry-run")
@@ -1039,10 +1055,28 @@ def main(argv: list[str] | None = None) -> int:
         default="AUTO",
     )
     parser.add_argument("--native-wait-seconds", type=int, default=15)
+    parser.add_argument("--scenarios", default="", help="Comma-separated sequential exercise_path/chaos items to run in a single job")
     parser.add_argument("--reconcile-only", action="store_true", help="Reconcile and flatten leftover x01_ orders/positions after REAL_PROCESS_KILL")
     parser.add_argument("--ledger-backend", choices=["auto", "postgres", "sqlite"], default="auto")
     parser.add_argument("--telemetry-file", default="artifacts/x01_exercise_telemetry.jsonl")
     args = parser.parse_args(argv)
+    _install_signal_handlers()
+
+    raw_scenarios = [s.strip() for s in str(getattr(args, "scenarios", "") or "").split(",") if s.strip()]
+    if raw_scenarios and argv is None:
+        seq_results = []
+        for idx_s, token in enumerate(raw_scenarios):
+            sub_argv = ["--mode", args.mode, "--seed", str(args.seed), "--cycle-index", str(int(args.cycle_index) + idx_s), "--native-wait-seconds", str(args.native_wait_seconds), "--ledger-backend", args.ledger_backend, "--telemetry-file", args.telemetry_file]
+            if token in {"CRASH_AFTER_SUBMIT", "CRASH_AFTER_FILL_BEFORE_STOP", "TIMEOUT", "INJECTED_API_FAULTS", "MID_RUN_STATE_CHANGE"}:
+                sub_argv += ["--chaos-mode", token, "--exercise-path", "AUTO"]
+            else:
+                sub_argv += ["--chaos-mode", "NONE", "--exercise-path", token]
+            rc = main(sub_argv)
+            seq_results.append({"scenario": token, "exit_code": rc})
+            if _cancel_requested:
+                break
+        print(json.dumps({"sequential_scenarios": seq_results, "cancelled": _cancel_requested}, indent=2))
+        return 0
 
     now = datetime.now(timezone.utc)
     run_id = f"x01r_{int(now.timestamp())}_{uuid.uuid4().hex[:10]}"
@@ -1179,6 +1213,8 @@ def main(argv: list[str] | None = None) -> int:
     append_x01_telemetry(Path(args.telemetry_file), result)
     result["scenario_coverage"] = summarize_x01_scenario_coverage(Path(args.telemetry_file))
     x01_dsn = (os.getenv("X01_NEON_DSN") or "").strip()
+    if _cancel_requested and result.get("status") not in {"DRY_RUN_PLANNED"}:
+        result["status"] = "NEEDS_RECONCILE"
     result["neon_persisted"] = _persist_x01_neon(x01_dsn, result)
     print(json.dumps(result, indent=2, sort_keys=True))
     return 0

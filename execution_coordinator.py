@@ -180,6 +180,61 @@ class ExecutionCoordinator:
             return self.ledger.transition(intent_id, OrderState.REJECTED, exchange_order_id=str(exchange_order_id) if exchange_order_id else None, event_type='RECONCILED_REJECTED', writer_fence=self.writer_fence)
         return self.ledger.transition(intent_id, OrderState.UNKNOWN, event_type='RECONCILIATION_UNKNOWN_STATE', payload={'observed_status': status or None}, writer_fence=self.writer_fence)
 
+
+    def reconcile_orphan_stop_order_gone(
+        self,
+        intent_id: str,
+        *,
+        evidence_ref: str,
+        exchange_order_id: Optional[str] = None,
+        details: Optional[Mapping[str, Any]] = None,
+    ) -> dict:
+        """Transition a reduce-only stop intent to CANCELLED when read-only exchange evidence confirms the order is gone."""
+        if not str(evidence_ref or "").strip():
+            raise ValueError("evidence_ref is required to reconcile an orphan stop intent")
+        current = self.ledger.get_intent(intent_id)
+        if not bool(current.get("reduce_only")):
+            raise InvalidTransition("Only reduce-only protective stop intents can use reconcile_orphan_stop_order_gone")
+        try:
+            filled_val = Decimal(str(current.get("filled_quantity", "0")))
+        except (InvalidOperation, TypeError, ValueError):
+            filled_val = Decimal("-1")
+        if filled_val > 0:
+            raise InvalidTransition("Orphan stop intent with positive filled_quantity cannot transition directly to CANCELLED")
+        state = str(current.get("state") or "")
+        payload = {
+            "evidence_ref": str(evidence_ref).strip(),
+            "reconciled_reason": "orphan_stop_order_gone",
+            **(dict(details) if isinstance(details, Mapping) else {}),
+        }
+        oid = str(exchange_order_id or current.get("exchange_order_id") or "") or None
+        if state == OrderState.UNKNOWN.value:
+            self.ledger.transition(
+                intent_id,
+                OrderState.RECONCILING,
+                event_type="READ_ONLY_RECONCILIATION_STARTED",
+                payload=payload,
+                **self._lease_kwargs(),
+            )
+            return self.ledger.transition(
+                intent_id,
+                OrderState.CANCELLED,
+                exchange_order_id=oid,
+                event_type="ORPHAN_STOP_ORDER_GONE",
+                payload=payload,
+                **self._lease_kwargs(),
+            )
+        if state in {OrderState.ACKNOWLEDGED.value, OrderState.RECONCILING.value}:
+            return self.ledger.transition(
+                intent_id,
+                OrderState.CANCELLED,
+                exchange_order_id=oid,
+                event_type="ORPHAN_STOP_ORDER_GONE",
+                payload=payload,
+                **self._lease_kwargs(),
+            )
+        raise InvalidTransition(f"Cannot reconcile orphan stop from state {state}")
+
     def verify_protection(self, intent_id: str, *, protected_quantity: Any, required_quantity: Any=None, payload: Optional[Mapping[str, Any]]=None) -> dict:
         try:
             return self.ledger.mark_protected(intent_id, protected_quantity, required_quantity=required_quantity, payload=payload, **self._lease_kwargs())

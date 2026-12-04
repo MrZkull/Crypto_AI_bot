@@ -723,11 +723,17 @@ def execute_f09_testnet_cycle(
         allow_live_orders=allow_live_orders,
     )
 
-    # 2. Evaluate & execute new entries
+    # 2. Evaluate & execute new entries (skip if started >15m after closed 4H bar close)
     planned: list[dict[str, Any]] = []
     executed: list[dict[str, Any]] = []
+    latest_closed_end_ms = max(
+        (int(v.get("timestamp_ms", 0)) + FOUR_HOURS_MS for v in latest_bar_by_inst.values() if v.get("timestamp_ms")),
+        default=0,
+    )
+    late_run_grace_ms = int(float(os.getenv("F09_LATE_RUN_GRACE_SECONDS", "900")) * 1000)
+    late_run_entries_skipped = bool(latest_closed_end_ms > 0 and (now_ms - latest_closed_end_ms) > late_run_grace_ms)
 
-    for cand in candidates:
+    for cand in (candidates if not late_run_entries_skipped else []):
         if len(open_instruments) + len(executed) >= max_positions:
             break
         if cand["instrument_name"] in open_instruments:
@@ -928,6 +934,7 @@ def execute_f09_testnet_cycle(
         "allow_live_orders": allow_live_orders,
         "risk_equity_usdc": round(float(equity_dec), 2),
         "available_funds_usdc": round(float(snap["available_funds"]), 2),
+        "late_run_entries_skipped": late_run_entries_skipped,
         "open_positions_count": len(open_instruments),
         "max_positions": max_positions,
         "quarantined_locked_count": len(quarantined_locked_insts),
