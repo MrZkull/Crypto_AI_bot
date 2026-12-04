@@ -782,7 +782,7 @@ def test_emergency_flatten_reduce_only_succeeds_without_single_parent(tmp_path):
     )
     try:
         res = gw.submit_order(
-            "/api/v2/private/buy",
+            "/private/buy",
             {
                 "instrument_name": "BTC_USDC-PERPETUAL",
                 "amount": 0.0021,
