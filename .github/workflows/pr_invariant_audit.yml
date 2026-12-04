@@ -1,0 +1,27 @@
+name: CryptoBot AI · PR Invariant & Architecture Audit
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  audit-pr:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout PR with history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Run AI & Static Invariant Audit
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: python scripts/ai_mutation_search.py --mode pr-audit --base-ref origin/${{ github.base_ref }}

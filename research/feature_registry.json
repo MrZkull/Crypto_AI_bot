@@ -1,0 +1,26 @@
+{
+  "schema_version": "1.0.0",
+  "features": [
+    {
+      "feature_id": "deribit_dvol_index",
+      "source": "deribit_public_api",
+      "timestamp_semantics": "point_in_time_snapshot_utc",
+      "availability_lag_sec": 5,
+      "purpose": "Implied volatility regime & repricing risk gate (no-trade filter)"
+    },
+    {
+      "feature_id": "hyperliquid_oi_funding",
+      "source": "hyperliquid_info_api",
+      "timestamp_semantics": "point_in_time_snapshot_utc",
+      "availability_lag_sec": 5,
+      "purpose": "On-chain perp open interest & funding crowding filter"
+    },
+    {
+      "feature_id": "polymarket_crypto_repricing",
+      "source": "polymarket_gamma_api",
+      "timestamp_semantics": "point_in_time_snapshot_utc",
+      "availability_lag_sec": 30,
+      "purpose": "Macro/crypto event-contract repricing volatility signal"
+    }
+  ]
+}
