@@ -952,8 +952,7 @@ class ExecutionLedger:
         """Return order intents or filled positions that still block new entries."""
         query = """SELECT * FROM order_intents
             WHERE exchange=? AND environment=? AND account_id=?
-              AND ((reduce_only=0 AND state IN ('INTENT_CREATED','SUBMITTING','ACKNOWLEDGED','PARTIALLY_FILLED','UNKNOWN','RECONCILING'))
-                   OR (reduce_only=1 AND state IN ('INTENT_CREATED','SUBMITTING','UNKNOWN','RECONCILING'))
+              AND (state IN ('INTENT_CREATED','SUBMITTING','ACKNOWLEDGED','PARTIALLY_FILLED','UNKNOWN','RECONCILING')
                    OR (reduce_only=0 AND CAST(filled_quantity AS NUMERIC) > 0
                        AND (protection_state NOT IN ('PROTECTED','FLAT_VERIFIED')
                             OR (protection_state='PROTECTED' AND CAST(protected_quantity AS NUMERIC) < CAST(required_protection_quantity AS NUMERIC))
