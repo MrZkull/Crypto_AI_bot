@@ -738,8 +738,12 @@ class DeribitExecutionGateway:
                 inst_open = [o for o in open_orders if str(o.get("instrument_name") or "") == inst]
                 inst_pos = [p for p in positions if str(p.get("instrument_name") or "") == inst and float(p.get("size") or 0.0) != 0.0]
                 if not rows and hist_ok and not inst_open and not inst_pos:
-                    if state_now == OrderState.SUBMITTING.value:
-                        res = self.coordinator.mark_unknown(intent["intent_id"], reason="startup_reconcile_submitting_absent")
+                    if state_now in {
+                        OrderState.SUBMITTING.value,
+                        OrderState.ACKNOWLEDGED.value,
+                        OrderState.PARTIALLY_FILLED.value,
+                    }:
+                        res = self.coordinator.mark_unknown(intent["intent_id"], reason="startup_reconcile_absent_on_exchange")
                         state_now = str(res.get("state") or "")
                     if state_now == OrderState.UNKNOWN.value:
                         res = self.coordinator.reconcile_unknown(
