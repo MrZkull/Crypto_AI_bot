@@ -349,11 +349,13 @@ class DeribitExecutionGateway:
                 exchange=self.exchange, environment=self.environment,
                 account_id=self.account_id, instrument_id=instrument, side=parent_side,
             )
-            if len(parents) != 1:
+            is_emergency_flatten = label.startswith(("f09f_", "x01_flatten_", "emg_flat_"))
+            if len(parents) == 1:
+                parent_intent = parents[0]
+            elif not is_emergency_flatten:
                 raise ExecutionGatewayBlocked(
                     "Reduce-only order requires exactly one durable filled parent with opposite side"
                 )
-            parent_intent = parents[0]
 
         intent = None
         try:

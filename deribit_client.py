@@ -1220,6 +1220,15 @@ class DeribitClient:
         except OrderOutcomeUnknown:
             raise
         except Exception as exc:
+            if type(exc).__name__ in {
+                "ExecutionGatewayBlocked",
+                "ExecutionGatewayError",
+                "DuplicateExecutionIntent",
+                "EnvironmentGuardError",
+                "CircuitBreakerOpen",
+                "CoordinatorError",
+            }:
+                raise
             # Any unclassified post-send error is conservatively UNKNOWN.
             self._latch_unknown_order_outcome(type(exc).__name__)
             raise OrderOutcomeUnknown(

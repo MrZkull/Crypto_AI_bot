@@ -766,3 +766,49 @@ def test_ratchet_open_position_flattens_unprotected_position_spanning_bar():
     assert len(updates) == 1
     assert updates[0]["status"] == "FLATTENED_UNPROTECTED_SPANNING_BAR"
     assert closed_calls == [("BTCUSDT", "BUY", 0.0021, updates[0]["flatten_label"])]
+
+
+def test_emergency_flatten_reduce_only_succeeds_without_single_parent(tmp_path):
+    from deribit_execution_gateway import create_deribit_execution_gateway
+    from exchange_reliability import CircuitBreaker, ExecutionLedger, OrderState
+
+    ledger = ExecutionLedger(tmp_path / "emg_flat.sqlite")
+    gw = create_deribit_execution_gateway(
+        ledger,
+        CircuitBreaker(),
+        account_id="deribit_testnet_f09",
+        owner_id="test_emg_flat_owner",
+        close_ledger=True,
+    )
+    try:
+        res = gw.submit_order(
+            "/api/v2/private/buy",
+            {
+                "instrument_name": "BTC_USDC-PERPETUAL",
+                "amount": 0.0021,
+                "type": "limit",
+                "price": 52000.0,
+                "time_in_force": "immediate_or_cancel",
+                "label": "f09f_btcusdt_1796379222",
+                "reduce_only": True,
+            },
+            lambda: {
+                "order": {
+                    "order_id": "USDC-FLAT-99",
+                    "order_state": "filled",
+                    "filled_amount": 0.0021,
+                    "average_price": 51100.0,
+                }
+            },
+        )
+        assert res["order"]["order_id"] == "USDC-FLAT-99"
+        intent = ledger.get_intent_by_client_order_id(
+            exchange="DERIBIT",
+            environment="testnet",
+            account_id="deribit_testnet_f09",
+            client_order_id="f09f_btcusdt_1796379222",
+        )
+        assert intent is not None
+        assert intent["state"] == OrderState.FILLED.value
+    finally:
+        gw.close()

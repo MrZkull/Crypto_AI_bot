@@ -1118,8 +1118,8 @@ def main(argv: list[str] | None = None) -> int:
         x01_id = (os.getenv("DERIBIT_TESTNET_X01_CLIENT_ID") or os.getenv("DERIBIT_TESTNET_CLIENT_ID") or "").strip()
         x01_sec = (os.getenv("DERIBIT_TESTNET_X01_CLIENT_SECRET") or os.getenv("DERIBIT_TESTNET_CLIENT_SECRET") or "").strip()
         if x01_id and x01_sec:
-            os.environ.setdefault("DERIBIT_TESTNET_CLIENT_ID", x01_id)
-            os.environ.setdefault("DERIBIT_TESTNET_CLIENT_SECRET", x01_sec)
+            os.environ["DERIBIT_TESTNET_CLIENT_ID"] = x01_id
+            os.environ["DERIBIT_TESTNET_CLIENT_SECRET"] = x01_sec
         if not (x01_id and x01_sec):
             result["status"] = "HOLD_MISSING_X01_CREDENTIALS"
         else:
