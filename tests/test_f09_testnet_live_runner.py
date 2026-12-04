@@ -736,3 +736,33 @@ def test_reverify_protective_stop_cannot_link_stop_owned_by_other_intent(tmp_pat
         assert ledger.active_protection_parent_ids(stop["intent_id"]) == [owner_parent["intent_id"]]
     finally:
         gw.close()
+
+
+def test_ratchet_open_position_flattens_unprotected_position_spanning_bar():
+    from scripts.run_f09_testnet_live import load_f09_spec, ratchet_open_position_stops
+
+    spec = load_f09_spec()
+    closed_calls = []
+
+    class _DummyUnprotectedClient:
+        def get_all_open_orders(self):
+            return []
+
+        def place_reduce_only_market_order(self, sym, side, qty, *, client_label=""):
+            closed_calls.append((sym, side, qty, client_label))
+            return {"order": {"order_id": "FLAT-1", "order_state": "filled"}}
+
+    positions = [{"instrument_name": "BTC_USDC-PERPETUAL", "size": -0.0021, "direction": "sell", "average_price": 51000.0}]
+    latest_bars = {"BTC_USDC-PERPETUAL": {"high": 51200.0, "low": 50800.0, "atr": 400.0}}
+
+    updates = ratchet_open_position_stops(
+        client=_DummyUnprotectedClient(),
+        gateway=None,
+        positions=positions,
+        latest_bar_by_inst=latest_bars,
+        spec=spec,
+        allow_live_orders=True,
+    )
+    assert len(updates) == 1
+    assert updates[0]["status"] == "FLATTENED_UNPROTECTED_SPANNING_BAR"
+    assert closed_calls == [("BTCUSDT", "BUY", 0.0021, updates[0]["flatten_label"])]

@@ -1170,6 +1170,11 @@ def main(argv: list[str] | None = None) -> int:
                     result["simulated_scenarios_hit"] = ["real_process_kill"]
                     result["scenarios_hit"] = ["real_process_kill"]
                 else:
+                    if gateway is not None and hasattr(gateway, "reconcile_on_startup"):
+                        try:
+                            gateway.reconcile_on_startup(client)
+                        except Exception:
+                            pass
                     exec_res = execute_x01_live_cycle(
                         client,
                         planned,
