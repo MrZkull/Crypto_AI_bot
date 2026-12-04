@@ -89,7 +89,10 @@ _SCHEMA_STATEMENTS = (
     "INSERT INTO execution_ledger_schema(version, applied_at) VALUES (1, EXTRACT(EPOCH FROM NOW())) ON CONFLICT (version) DO NOTHING",
 
     "ALTER TABLE order_intents ADD COLUMN IF NOT EXISTS required_protection_quantity TEXT NOT NULL DEFAULT '0'",
-    "UPDATE order_intents SET required_protection_quantity=filled_quantity WHERE reduce_only=FALSE AND CAST(filled_quantity AS NUMERIC)>0 AND CAST(required_protection_quantity AS NUMERIC)=0",
+    "UPDATE order_intents SET required_protection_quantity=filled_quantity WHERE reduce_only=FALSE AND CAST(filled_quantity AS NUMERIC)>0 AND CAST(required_protection_quantity AS NUMERIC)=0 AND protection_state NOT IN ('FLAT_VERIFIED','FLAT_UNEXPLAINED')",
+        "UPDATE order_intents SET required_protection_quantity='0', protected_quantity='0' "
+        "WHERE protection_state IN ('FLAT_VERIFIED','FLAT_UNEXPLAINED') "
+        "AND CAST(required_protection_quantity AS NUMERIC)<>0",
     """CREATE TABLE IF NOT EXISTS execution_mutations (
         mutation_id TEXT PRIMARY KEY, exchange TEXT NOT NULL, environment TEXT NOT NULL, account_id TEXT NOT NULL,
         operation TEXT NOT NULL, resource_id TEXT NOT NULL, request_hash TEXT NOT NULL, payload_json TEXT NOT NULL,
@@ -354,10 +357,11 @@ class PostgresExecutionLedger:
                             """SELECT intent_id FROM order_intents
                             WHERE exchange=%s AND environment=%s AND account_id=%s
                               AND (state IN ('INTENT_CREATED','SUBMITTING','ACKNOWLEDGED','PARTIALLY_FILLED','UNKNOWN','RECONCILING')
-                                   OR (CAST(filled_quantity AS NUMERIC) > 0
-                                       AND (protection_state NOT IN ('PROTECTED','FLAT_VERIFIED')
+                                   OR (reduce_only=FALSE
+                                       AND CAST(filled_quantity AS NUMERIC) > 0
+                                       AND (protection_state NOT IN ('PROTECTED','FLAT_VERIFIED','FLAT_UNEXPLAINED')
                                             OR (protection_state='PROTECTED' AND CAST(protected_quantity AS NUMERIC) < CAST(required_protection_quantity AS NUMERIC))
-                                            OR (protection_state='FLAT_VERIFIED' AND CAST(required_protection_quantity AS NUMERIC) <> 0))))
+                                            OR (protection_state IN ('FLAT_VERIFIED','FLAT_UNEXPLAINED') AND CAST(required_protection_quantity AS NUMERIC) <> 0))))
                             ORDER BY created_at LIMIT 1""",
                             (values["exchange"], values["environment"], values["account_id"]),
                         )
@@ -1083,6 +1087,98 @@ class PostgresExecutionLedger:
             with conn.cursor() as cur:
                 cur.execute('SELECT * FROM execution_protection_links\n                    WHERE parent_intent_id=%s AND active=TRUE ORDER BY created_at', (str(parent_intent_id),))
                 return [dict(row) for row in cur.fetchall()]
+
+    def mark_flat_unexplained(
+        self,
+        intent_id: str,
+        *,
+        evidence: Mapping[str, Any],
+        writer_fence: Optional[WriterFence] = None,
+    ) -> dict:
+        """Mark an entry intent terminal FLAT_UNEXPLAINED (exit_price NULL, excluded from P&L/stats)."""
+        payload = dict(evidence or {})
+        payload["exit_price"] = None
+        payload["excluded_from_stats"] = True
+        now = time.time()
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                self._assert_writer_fence(cur, writer_fence)
+                cur.execute(
+                    "SELECT state, reduce_only, protection_state FROM order_intents WHERE intent_id=%s FOR UPDATE",
+                    (str(intent_id),),
+                )
+                row = cur.fetchone()
+                if row is None:
+                    raise InvalidTransition(f"Unknown intent_id {intent_id}")
+                if bool(row["reduce_only"]):
+                    raise ProtectionInvariantError("FLAT_UNEXPLAINED applies only to entry intents")
+                cur.execute(
+                    "UPDATE order_intents SET protected_quantity='0', required_protection_quantity='0', "
+                    "protection_state='FLAT_UNEXPLAINED', updated_at=%s WHERE intent_id=%s",
+                    (now, str(intent_id)),
+                )
+                cur.execute(
+                    "INSERT INTO order_events(intent_id,state,event_type,payload_json,created_at) VALUES(%s,%s,%s,%s,%s)",
+                    (str(intent_id), str(row["state"]), "POSITION_FLAT_UNEXPLAINED", self._json(payload), now),
+                )
+                cur.execute("SELECT * FROM order_intents WHERE intent_id=%s", (str(intent_id),))
+                return self.get_intent(str(intent_id))
+
+    def resolve_flat_unexplained(
+        self,
+        intent_id: str,
+        *,
+        exit_price: Any,
+        resolved_by: str,
+        fee: Any = "0",
+        fee_currency: str = "USDC",
+        evidence: Optional[Mapping[str, Any]] = None,
+        writer_fence: Optional[WriterFence] = None,
+    ) -> dict:
+        """Operator backfill: attach verified exit evidence to a FLAT_UNEXPLAINED intent."""
+        actor = str(resolved_by or "").strip()
+        if not actor:
+            raise ValueError("resolved_by is required")
+        px = Decimal(str(exit_price))
+        if not px.is_finite() or px <= 0:
+            raise ValueError("exit_price must be a finite positive decimal")
+        fee_dec = Decimal(str(fee))
+        if not fee_dec.is_finite() or fee_dec < 0:
+            raise ValueError("fee must be a finite non-negative decimal")
+        payload = dict(evidence or {})
+        payload.update({
+            "exit_price": str(px),
+            "fee": str(fee_dec),
+            "fee_currency": str(fee_currency or "USDC").upper(),
+            "resolved_by": actor,
+            "excluded_from_stats": False,
+        })
+        now = time.time()
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                self._assert_writer_fence(cur, writer_fence)
+                cur.execute(
+                    "SELECT state, reduce_only, protection_state FROM order_intents WHERE intent_id=%s FOR UPDATE",
+                    (str(intent_id),),
+                )
+                row = cur.fetchone()
+                if row is None:
+                    raise InvalidTransition(f"Unknown intent_id {intent_id}")
+                if str(row["protection_state"]) != "FLAT_UNEXPLAINED":
+                    raise ProtectionInvariantError(
+                        f"Intent {intent_id} is {row['protection_state']}, not FLAT_UNEXPLAINED"
+                    )
+                cur.execute(
+                    "UPDATE order_intents SET protected_quantity='0', required_protection_quantity='0', "
+                    "protection_state='FLAT_VERIFIED', updated_at=%s WHERE intent_id=%s",
+                    (now, str(intent_id)),
+                )
+                cur.execute(
+                    "INSERT INTO order_events(intent_id,state,event_type,payload_json,created_at) VALUES(%s,%s,%s,%s,%s)",
+                    (str(intent_id), str(row["state"]), "POSITION_FLAT_UNEXPLAINED_RESOLVED", self._json(payload), now),
+                )
+                cur.execute("SELECT * FROM order_intents WHERE intent_id=%s", (str(intent_id),))
+                return self.get_intent(str(intent_id))
 
     def mark_flat_verified(self, intent_id: str, *, evidence: Mapping[str, Any], writer_fence: Optional[WriterFence]=None) -> dict:
         if not isinstance(evidence, Mapping):

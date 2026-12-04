@@ -7,6 +7,7 @@ unknown outcomes.
 from __future__ import annotations
 
 import atexit
+import logging
 import hashlib
 import json
 import os
@@ -106,6 +107,9 @@ def _response_id(response: Any) -> Optional[str]:
             value = order.get("order_id")
             return str(value).strip() if value is not None and str(value).strip() else None
     return None
+
+
+log = logging.getLogger(__name__)
 
 
 class DeribitExecutionGateway:
@@ -707,8 +711,13 @@ class DeribitExecutionGateway:
         )
         if not unresolved:
             return []
-        open_orders = list(client.get_all_open_orders() or []) if hasattr(client, "get_all_open_orders") else []
-        positions = list(client.get_positions() or []) if hasattr(client, "get_positions") else []
+        try:
+            open_orders = list(client.get_all_open_orders() or []) if hasattr(client, "get_all_open_orders") else []
+            positions = list(client.get_positions() or []) if hasattr(client, "get_positions") else []
+        except Exception as exc:
+            log.warning("Startup reconcile HOLD: initial exchange snapshot failed (%s)", type(exc).__name__)
+            return []
+        consumed_trade_ids: set[str] = set()
         results: list[dict] = []
         for intent in unresolved:
             cid = str(intent.get("client_order_id") or "")
@@ -761,14 +770,106 @@ class DeribitExecutionGateway:
                 if (
                     not bool(res.get("reduce_only"))
                     and str(res.get("state") or "") == OrderState.FILLED.value
-                    and str(res.get("protection_state") or "") not in {"PROTECTED", "FLAT_VERIFIED"}
+                    and str(res.get("protection_state") or "") not in {"PROTECTED", "FLAT_VERIFIED", "FLAT_UNEXPLAINED"}
                     and not inst_open
                     and not inst_pos
                 ):
+                    # Verify flat on a second independent positions read; any failure -> HOLD
+                    try:
+                        positions_recheck = list(client.get_positions() or []) if hasattr(client, "get_positions") else []
+                    except Exception as exc:
+                        log.warning("Startup reconcile HOLD %s: second positions read failed (%s)", inst, type(exc).__name__)
+                        results.append(res)
+                        continue
+                    inst_pos_recheck = [
+                        p for p in positions_recheck
+                        if str(p.get("instrument_name") or "") == inst and float(p.get("size") or 0.0) != 0.0
+                    ]
+                    if inst_pos_recheck:
+                        results.append(res)
+                        continue
+
                     req_qty = Decimal(str(res.get("required_protection_quantity") or "0"))
-                    if req_qty > 0:
+                    if req_qty > 0 and callable(getattr(client, "get_user_trades_by_instrument_and_time", None)):
+                        created_raw = float(res.get("created_at") or intent.get("created_at") or 0.0)
+                        start_ms = int(created_raw * 1000) if created_raw < 1e11 else int(created_raw)
+                        try:
+                            raw_trades = list(
+                                client.get_user_trades_by_instrument_and_time(
+                                    inst, start_timestamp_ms=start_ms, count=100, strict=True
+                                ) or []
+                            )
+                        except Exception as exc:
+                            log.warning("Startup reconcile HOLD %s: user-trade history failed (%s)", inst, type(exc).__name__)
+                            results.append(res)
+                            continue
+
                         opp_side = "SELL" if str(res.get("side") or "").upper() == "BUY" else "BUY"
-                        flat_cid = f"reconcile_flat_{str(intent['intent_id'])[:24]}"
+                        closing_trades = []
+                        matched_qty = Decimal("0")
+                        for tr in raw_trades:
+                            tid = str(tr.get("trade_id") or "")
+                            if not tid or tid in consumed_trade_ids:
+                                continue
+                            tr_dir = str(tr.get("direction") or tr.get("side") or "").upper()
+                            if tr_dir != opp_side:
+                                continue
+                            tr_amt = Decimal(str(tr.get("amount") or "0"))
+                            tr_px = Decimal(str(tr.get("price") or "0"))
+                            if tr_amt <= 0 or tr_px <= 0:
+                                continue
+                            closing_trades.append(tr)
+                            matched_qty += tr_amt
+                            if matched_qty >= req_qty:
+                                break
+
+                        if matched_qty < req_qty:
+                            if self.ledger.active_protection_links(intent["intent_id"]):
+                                self.ledger.deactivate_protection_links(**self._lease_kwargs())
+                            fu_reason = "no_matching_trade_history" if matched_qty == 0 else "partial_trade_history"
+                            log.critical("FLAT_UNEXPLAINED alert: intent=%s instrument=%s required_qty=%s matched_qty=%s reason=%s", intent["intent_id"], inst, req_qty, matched_qty, fu_reason)
+                            res = self.ledger.mark_flat_unexplained(
+                                intent["intent_id"],
+                                evidence={
+                                    "reason": "trade_history_insufficient_to_explain_close",
+                                    "required_quantity": str(req_qty),
+                                    "matched_trade_quantity": str(matched_qty),
+                                    "matched_trade_ids": [str(t.get("trade_id") or "") for t in closing_trades],
+                                    "positions_verified_flat_reads": 2,
+                                },
+                                **self._lease_kwargs(),
+                            )
+                            results.append(res)
+                            continue
+
+                        # Build real exit allocation from actual trade rows (price, amount, fee)
+                        total_notional = Decimal("0")
+                        total_amt = Decimal("0")
+                        total_fee = Decimal("0")
+                        used_tids = []
+                        first_order_id = ""
+                        for tr in closing_trades:
+                            tid = str(tr.get("trade_id") or "")
+                            consumed_trade_ids.add(tid)
+                            used_tids.append(tid)
+                            if not first_order_id and tr.get("order_id"):
+                                first_order_id = str(tr["order_id"])
+                            amt = Decimal(str(tr.get("amount") or "0"))
+                            px = Decimal(str(tr.get("price") or "0"))
+                            fee = Decimal(str(tr.get("fee") or "0"))
+                            total_notional += amt * px
+                            total_amt += amt
+                            total_fee += fee
+                        vwap_px = total_notional / total_amt
+                        flat_cid = f"reconcile_trd_{str(intent['intent_id'])[:24]}"
+                        ex_order_id = first_order_id or f"trade_{used_tids[0][:24]}"
+                        trade_meta = {
+                            "source": "startup_reconcile_trade_history",
+                            "trade_ids": used_tids,
+                            "vwap_exit_price": str(vwap_px),
+                            "total_fee": str(total_fee),
+                            "matched_trade_quantity": str(total_amt),
+                        }
                         exit_intent = self.ledger.create_intent(
                             exchange=self.exchange,
                             environment=self.environment,
@@ -779,7 +880,7 @@ class DeribitExecutionGateway:
                             quantity=str(req_qty),
                             settlement_currency=str(res.get("settlement_currency") or "USDC"),
                             reduce_only=True,
-                            payload={"source": "startup_reconcile_flat_allocation"},
+                            payload=trade_meta,
                             enforce_unresolved_gate=False,
                             **self._lease_kwargs(),
                         )
@@ -792,30 +893,29 @@ class DeribitExecutionGateway:
                             exit_intent = self.ledger.transition(
                                 eid,
                                 OrderState.ACKNOWLEDGED,
-                                exchange_order_id=f"reconciled_{eid[:20]}",
+                                exchange_order_id=ex_order_id,
                                 event_type="RECONCILE_EXIT_ACK",
                                 **self._lease_kwargs(),
                             )
                         if exit_intent["state"] in {OrderState.ACKNOWLEDGED.value, OrderState.PARTIALLY_FILLED.value}:
-                            fill_px = str(res.get("average_fill_price") or "1")
                             self.ledger.record_fill(
                                 eid,
                                 cumulative_filled_quantity=str(req_qty),
-                                average_fill_price=fill_px,
-                                exchange_order_id=f"reconciled_{eid[:20]}",
-                                payload={"reconciled_flat": True},
+                                average_fill_price=str(vwap_px),
+                                exchange_order_id=ex_order_id,
+                                payload=trade_meta,
                                 **self._lease_kwargs(),
                             )
                         self.ledger.link_exit_order(
                             intent["intent_id"],
                             eid,
-                            payload={"reconciled_flat": True},
+                            payload=trade_meta,
                             **self._lease_kwargs(),
                         )
                         self.ledger.apply_exit_fill(
                             eid,
                             str(req_qty),
-                            payload={"reconciled_flat": True},
+                            payload=trade_meta,
                             **self._lease_kwargs(),
                         )
                     if self.ledger.active_protection_links(intent["intent_id"]):
@@ -824,6 +924,7 @@ class DeribitExecutionGateway:
                         intent["intent_id"],
                         evidence={
                             "positions_snapshot_complete": True,
+                            "positions_verified_flat_reads": 2,
                             "open_orders_snapshot_complete": True,
                             "unresolved_order_intents_empty": True,
                             "signed_position_zero": True,

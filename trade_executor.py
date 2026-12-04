@@ -73,6 +73,9 @@ _SCAN_LIVENESS = {
     "features_zero_filled": 0,
     "feature_validation_rejects": 0,
     "skip_reason": None,
+    "trades_executed": 0,
+    "reconciled_unresolved_intents": 0,
+    "entry_gate_blocks": {},
 }
 STALE_LOCK_MINUTES     = 20
 EXECUTION_SANITY_FLOOR = 35.0          
@@ -4079,7 +4082,10 @@ def execute_trade(deribit: DeribitClient, sig: dict, risk_mult: float, balance: 
                 break
 
     except Exception as e:
-        log.error(f"  Trade error {symbol}: {e}")
+        _reason_key = type(e).__name__
+        _blocks = _SCAN_LIVENESS.setdefault("entry_gate_blocks", {})
+        _blocks[_reason_key] = int(_blocks.get(_reason_key, 0)) + 1
+        log.error(f"  Trade error {symbol} ({_reason_key}): {e}")
         return False
 
     record = {
@@ -5787,8 +5793,16 @@ def _run_execution_scan_locked():
         # is False. If a later reviewed release enables the gate, the shared
         # PostgreSQL fenced gateway is mandatory before any exchange operation.
         from execution_runtime import bind_durable_testnet_gateway
-        bind_durable_testnet_gateway(deribit)
+        _durable_gateway = bind_durable_testnet_gateway(deribit)
         deribit.test_connection()
+        if _durable_gateway is not None and callable(getattr(_durable_gateway, "reconcile_unresolved_intents", None)):
+            try:
+                _reconciled = _durable_gateway.reconcile_unresolved_intents(deribit)
+                _SCAN_LIVENESS["reconciled_unresolved_intents"] = len(_reconciled or [])
+                if _reconciled:
+                    log.info("  [RECONCILE] Processed %d unresolved durable intent(s) before scan", len(_reconciled))
+            except Exception as _rec_exc:
+                log.warning("  [RECONCILE] Durable intent reconciliation deferred (%s)", type(_rec_exc).__name__)
 
     _SCAN_LIVENESS["scan_ran"] = True
     _SCAN_LIVENESS["symbols_attempted"] = len(SYMBOLS)
@@ -5987,6 +6001,7 @@ def _run_execution_scan_locked():
             vol_state,
             base_min_conf=base_hurdle,
         ):
+            _SCAN_LIVENESS["trades_executed"] = int(_SCAN_LIVENESS.get("trades_executed", 0)) + 1
             time.sleep(1.5)
 
     if _execution_allows_management():
@@ -6009,6 +6024,9 @@ def _run_execution_scan_locked():
         "execution_mode": execution_mode,
         "skip_reason": _SCAN_LIVENESS.get("skip_reason"),
         "signals_found": int(found),
+        "trades_executed": int(_SCAN_LIVENESS.get("trades_executed", 0)),
+        "reconciled_unresolved_intents": int(_SCAN_LIVENESS.get("reconciled_unresolved_intents", 0)),
+        "entry_gate_blocks": dict(_SCAN_LIVENESS.get("entry_gate_blocks") or {}),
         "active_buy_conf": round(rec_buy, 1),
         "active_sell_conf": round(rec_sell, 1),
         "probation_offset": float(PROBATION_CONFIDENCE_OFFSET),

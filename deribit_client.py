@@ -1220,10 +1220,27 @@ class DeribitClient:
         except OrderOutcomeUnknown:
             raise
         except Exception as exc:
+            if type(exc).__name__ == "DuplicateExecutionIntent":
+                try:
+                    gw = getattr(self, "_execution_gateway", None)
+                    existing = gw.ledger.get_intent_by_client_order_id(
+                        exchange=gw.exchange,
+                        environment=gw.environment,
+                        account_id=gw.account_id,
+                        client_order_id=label,
+                    ) if gw is not None else None
+                    if existing and str(existing.get("state") or "") == "UNKNOWN":
+                        raise OrderOutcomeUnknown(
+                            "Deribit IOC outcome unknown; reconcile by label/order/position before any retry"
+                        ) from None
+                except OrderOutcomeUnknown:
+                    raise
+                except Exception:
+                    pass
+                raise
             if type(exc).__name__ in {
                 "ExecutionGatewayBlocked",
                 "ExecutionGatewayError",
-                "DuplicateExecutionIntent",
                 "EnvironmentGuardError",
                 "CircuitBreakerOpen",
                 "CoordinatorError",
@@ -2119,6 +2136,66 @@ class DeribitClient:
                 raise ValueError("Malformed Deribit order-history response")
             return result
         except Exception:
+            if strict:
+                raise
+            return []
+
+    def get_user_trades_by_instrument_and_time(
+        self,
+        instrument_name: str,
+        start_timestamp_ms: int,
+        end_timestamp_ms: int = None,
+        *,
+        count: int = 100,
+        historical: bool = None,
+        strict: bool = True,
+    ) -> list:
+        """Read exchange fills for an exact instrument over a millisecond timestamp window.
+
+        When ``historical`` is None (default), queries both recent (<24h, historical=False)
+        and indexed historical (>=24h, historical=True) windows, deduplicating by trade_id
+        and returning rows sorted ascending by timestamp.
+        """
+        instrument = str(instrument_name or "").strip()
+        if not instrument:
+            raise ValueError("Exact instrument_name is required")
+        if isinstance(count, bool) or not 1 <= int(count) <= 1000:
+            raise ValueError("count must be between 1 and 1000")
+        modes = (False, True) if historical is None else (bool(historical),)
+        merged: list[dict] = []
+        seen_ids: set[str] = set()
+        try:
+            for hist_flag in modes:
+                params = {
+                    "instrument_name": instrument,
+                    "start_timestamp": int(start_timestamp_ms),
+                    "count": int(count),
+                    "sorting": "asc",
+                }
+                if end_timestamp_ms is not None:
+                    params["end_timestamp"] = int(end_timestamp_ms)
+                if hist_flag:
+                    params["historical"] = True
+                result = self._get("/private/get_user_trades_by_instrument_and_time", params)
+                if isinstance(result, list):
+                    trades = result
+                elif isinstance(result, dict) and isinstance(result.get("trades"), list):
+                    trades = result["trades"]
+                else:
+                    raise ValueError(f"Malformed trade-history-by-time response for {instrument}")
+                if any(not isinstance(item, dict) for item in trades):
+                    raise ValueError(f"Malformed trade row for {instrument}")
+                for item in trades:
+                    tid = str(item.get("trade_id") or "").strip()
+                    if tid:
+                        if tid in seen_ids:
+                            continue
+                        seen_ids.add(tid)
+                    merged.append(item)
+            merged.sort(key=lambda t: int(t.get("timestamp") or 0))
+            return merged
+        except Exception as exc:
+            log.warning("  Trade history by time %s unavailable (%s)", instrument, type(exc).__name__)
             if strict:
                 raise
             return []
