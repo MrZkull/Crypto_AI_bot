@@ -641,3 +641,98 @@ def test_reconcile_orphan_stop_order_gone_transition(tmp_path):
             )
     finally:
         ledger.close()
+
+
+def test_reverify_protective_stop_cannot_link_stop_owned_by_other_intent(tmp_path):
+    from decimal import Decimal
+    import pytest
+    from deribit_execution_gateway import ExecutionGatewayBlocked, create_deribit_execution_gateway
+    from exchange_reliability import CircuitBreaker, ExecutionLedger, OrderState
+
+    ledger = ExecutionLedger(tmp_path / "backfill_owned.sqlite")
+    gw = create_deribit_execution_gateway(
+        ledger,
+        CircuitBreaker(),
+        account_id="deribit_testnet_f09",
+        owner_id="test_owned_owner",
+        close_ledger=True,
+    )
+    try:
+        owner_parent = ledger.create_intent(
+            exchange="DERIBIT",
+            environment="testnet",
+            account_id="deribit_testnet_f09",
+            client_order_id="f09e_btcusdt_owner",
+            instrument_id="BTC_USDC-PERPETUAL",
+            side="SELL",
+            quantity=Decimal("0.0021"),
+            settlement_currency="USDC",
+            reduce_only=False,
+        )
+        ledger.transition(owner_parent["intent_id"], OrderState.SUBMITTING)
+        ledger.transition(owner_parent["intent_id"], OrderState.ACKNOWLEDGED, exchange_order_id="USDC-EN-OWN")
+        ledger.record_fill(
+            owner_parent["intent_id"],
+            cumulative_filled_quantity=Decimal("0.0021"),
+            average_fill_price=Decimal("51000.0"),
+            exchange_order_id="USDC-EN-OWN",
+        )
+
+        stop = ledger.create_intent(
+            exchange="DERIBIT",
+            environment="testnet",
+            account_id="deribit_testnet_f09",
+            client_order_id="f09s_btcusdt_owned",
+            instrument_id="BTC_USDC-PERPETUAL",
+            side="BUY",
+            quantity=Decimal("0.0021"),
+            settlement_currency="USDC",
+            reduce_only=True,
+            payload={"type": "stop_market", "order_type": "stop_market", "trigger": "mark_price"},
+        )
+        ledger.transition(stop["intent_id"], OrderState.SUBMITTING)
+        ledger.transition(stop["intent_id"], OrderState.ACKNOWLEDGED, exchange_order_id="USDC-SLMB-OWN")
+        gw.confirm_protection(
+            entry_client_order_id="f09e_btcusdt_owner",
+            stop_client_order_id="f09s_btcusdt_owned",
+            protective_order_id="USDC-SLMB-OWN",
+            protected_quantity=Decimal("0.0021"),
+            live_signed_position=Decimal("-0.0021"),
+            evidence={"source": "initial_entry"},
+        )
+
+        other_parent = ledger.create_intent(
+            exchange="DERIBIT",
+            environment="testnet",
+            account_id="deribit_testnet_f09",
+            client_order_id="f09e_btcusdt_other",
+            instrument_id="BTC_USDC-PERPETUAL",
+            side="SELL",
+            quantity=Decimal("0.0021"),
+            settlement_currency="USDC",
+            reduce_only=False,
+        )
+        ledger.transition(other_parent["intent_id"], OrderState.SUBMITTING)
+        ledger.transition(other_parent["intent_id"], OrderState.ACKNOWLEDGED, exchange_order_id="USDC-EN-OTH")
+        ledger.record_fill(
+            other_parent["intent_id"],
+            cumulative_filled_quantity=Decimal("0.0021"),
+            average_fill_price=Decimal("51050.0"),
+            exchange_order_id="USDC-EN-OTH",
+        )
+
+        class _DummyPosClient:
+            def get_positions(self):
+                return [{"instrument_name": "BTC_USDC-PERPETUAL", "size": -0.0042, "direction": "sell"}]
+
+            def position_size_from_record(self, row):
+                return Decimal(str(row["size"]))
+
+        with pytest.raises(ExecutionGatewayBlocked):
+            gw.reverify_protective_stop_after_edit(
+                _DummyPosClient(),
+                {"order_id": "USDC-SLMB-OWN", "amount": 0.0021, "filled_amount": 0.0},
+            )
+        assert ledger.active_protection_parent_ids(stop["intent_id"]) == [owner_parent["intent_id"]]
+    finally:
+        gw.close()
