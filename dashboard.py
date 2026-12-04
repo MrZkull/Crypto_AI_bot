@@ -2378,6 +2378,63 @@ def static_files(path):
     try: return send_from_directory("dashboard_static", path)
     except Exception: return send_from_directory("dashboard_static", "index.html")
 
+
+# --- Eye of the Project Dashboard Endpoint & UI Widget (Zero-Compute JSON Store) ---
+@app.route("/api/eye-report", methods=["GET", "POST"])
+def api_eye_report():
+    from flask import request, jsonify
+    import os, json
+    from pathlib import Path
+    report_file = Path("eye_report.json")
+    if request.method == "POST":
+        expected = os.getenv("EYE_WEBHOOK_SECRET", "").strip()
+        provided = (request.headers.get("X-Eye-Secret") or "").strip()
+        if expected and provided != expected:
+            return jsonify({"ok": False, "error": "unauthorized"}), 401
+        data = request.get_json(silent=True) or {}
+        report_file.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        return jsonify({"ok": True})
+    if report_file.exists():
+        try:
+            return jsonify(json.loads(report_file.read_text(encoding="utf-8")))
+        except Exception:
+            pass
+    return jsonify({"verdict": {"severity": "PENDING", "summary": "Awaiting first Eye Watchtower scan."}, "telemetry": {}})
+
+
+@app.after_request
+def inject_eye_watchtower_widget(response):
+    try:
+        if response.content_type and "text/html" in response.content_type and response.status_code == 200:
+            body = response.get_data(as_text=True)
+            if "</body>" in body and "eye-watchtower-card" not in body:
+                widget = """
+<div id="eye-watchtower-card" style="position:fixed;bottom:14px;right:14px;z-index:9999;background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:10px;padding:12px 14px;max-width:340px;font-family:system-ui,-apple-system,sans-serif;font-size:12px;box-shadow:0 8px 24px rgba(0,0,0,0.35);">
+  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+    <strong style="font-size:13px;">&#128065; Eye of the Project</strong>
+    <span id="eye-sev-badge" style="padding:2px 7px;border-radius:999px;font-weight:700;background:#1e293b;color:#94a3b8;">LOADING</span>
+  </div>
+  <div id="eye-summary" style="color:#cbd5e1;line-height:1.4;margin-bottom:6px;">Fetching watchtower status...</div>
+  <div id="eye-meta" style="color:#64748b;font-size:11px;"></div>
+</div>
+<script>
+fetch('/api/eye-report').then(r=>r.json()).then(d=>{
+  const v=(d&&d.verdict)||{}; const t=(d&&d.telemetry)||{}; const l=t.agent_a_ledger||{};
+  const sev=(v.severity||'PENDING').toUpperCase();
+  const colors={OK:['#064e3b','#6ee7b7'],WARN:['#78350f','#fcd34d'],CRITICAL:['#7f1d1d','#fca5a5'],PENDING:['#1e293b','#94a3b8']};
+  const [bg,fg]=colors[sev]||colors.PENDING;
+  const b=document.getElementById('eye-sev-badge'); b.textContent=sev; b.style.background=bg; b.style.color=fg;
+  document.getElementById('eye-summary').textContent=v.summary||'No report yet.';
+  const blocks=(l.admission_gate_blocking_intents!==undefined)?l.admission_gate_blocking_intents:'-';
+  document.getElementById('eye-meta').textContent=`Gate Blocks: ${blocks} | Engine: ${v.judge_mode||'n/a'}`;
+}).catch(()=>{document.getElementById('eye-summary').textContent='Watchtower status unavailable.';});
+</script>
+</body>"""
+                response.set_data(body.replace("</body>", widget, 1))
+    except Exception:
+        pass
+    return response
+
 if __name__ == "__main__":
     port = int(os.getenv("PORT", 5000))
     app.run(host="0.0.0.0", port=port, debug=False)
