@@ -761,6 +761,61 @@ class DeribitExecutionGateway:
                     and not inst_open
                     and not inst_pos
                 ):
+                    req_qty = Decimal(str(res.get("required_protection_quantity") or "0"))
+                    if req_qty > 0:
+                        opp_side = "SELL" if str(res.get("side") or "").upper() == "BUY" else "BUY"
+                        flat_cid = f"reconcile_flat_{str(intent['intent_id'])[:24]}"
+                        exit_intent = self.ledger.create_intent(
+                            exchange=self.exchange,
+                            environment=self.environment,
+                            account_id=self.account_id,
+                            client_order_id=flat_cid,
+                            instrument_id=inst,
+                            side=opp_side,
+                            quantity=str(req_qty),
+                            settlement_currency=str(res.get("settlement_currency") or "USDC"),
+                            reduce_only=True,
+                            payload={"source": "startup_reconcile_flat_allocation"},
+                            enforce_unresolved_gate=False,
+                            **self._lease_kwargs(),
+                        )
+                        eid = exit_intent["intent_id"]
+                        if exit_intent["state"] == OrderState.INTENT_CREATED.value:
+                            exit_intent = self.ledger.transition(
+                                eid, OrderState.SUBMITTING, event_type="RECONCILE_EXIT_SUBMITTING", **self._lease_kwargs()
+                            )
+                        if exit_intent["state"] == OrderState.SUBMITTING.value:
+                            exit_intent = self.ledger.transition(
+                                eid,
+                                OrderState.ACKNOWLEDGED,
+                                exchange_order_id=f"reconciled_{eid[:20]}",
+                                event_type="RECONCILE_EXIT_ACK",
+                                **self._lease_kwargs(),
+                            )
+                        if exit_intent["state"] in {OrderState.ACKNOWLEDGED.value, OrderState.PARTIALLY_FILLED.value}:
+                            fill_px = str(res.get("average_fill_price") or "1")
+                            self.ledger.record_fill(
+                                eid,
+                                cumulative_filled_quantity=str(req_qty),
+                                average_fill_price=fill_px,
+                                exchange_order_id=f"reconciled_{eid[:20]}",
+                                payload={"reconciled_flat": True},
+                                **self._lease_kwargs(),
+                            )
+                        self.ledger.link_exit_order(
+                            intent["intent_id"],
+                            eid,
+                            payload={"reconciled_flat": True},
+                            **self._lease_kwargs(),
+                        )
+                        self.ledger.apply_exit_fill(
+                            eid,
+                            str(req_qty),
+                            payload={"reconciled_flat": True},
+                            **self._lease_kwargs(),
+                        )
+                    if self.ledger.active_protection_links(intent["intent_id"]):
+                        self.ledger.deactivate_protection_links(**self._lease_kwargs())
                     res = self.ledger.mark_flat_verified(
                         intent["intent_id"],
                         evidence={
@@ -768,6 +823,8 @@ class DeribitExecutionGateway:
                             "open_orders_snapshot_complete": True,
                             "unresolved_order_intents_empty": True,
                             "signed_position_zero": True,
+                            "open_order_count": 0,
+                            "unresolved_child_intents_empty": True,
                         },
                         **self._lease_kwargs(),
                     )
