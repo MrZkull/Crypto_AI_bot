@@ -700,7 +700,7 @@ class DeribitExecutionGateway:
     def reconcile_unresolved_intents(self, client: Any) -> list[dict]:
         """Reconcile all unresolved intents for this account against live read-only client state."""
         self._renew()
-        unresolved = self.ledger.list_unresolved_intents(
+        unresolved = self.ledger.unresolved_intents(
             exchange=self.exchange,
             environment=self.environment,
             account_id=self.account_id,
@@ -717,19 +717,27 @@ class DeribitExecutionGateway:
                 continue
             rows = [o for o in open_orders if str(o.get("label") or "") == cid]
             hist_ok = False
-            if not rows and hasattr(client, "get_order_history_by_instrument") and inst:
-                try:
-                    hist = client.get_order_history_by_instrument(inst, count=50) or []
-                    hist_ok = True
-                    rows = [o for o in hist if str(o.get("label") or "") == cid]
-                except Exception:
-                    hist_ok = False
+            if not rows and inst:
+                if hasattr(client, "get_order_history_by_instrument_name"):
+                    try:
+                        hist = client.get_order_history_by_instrument_name(inst, count=50) or []
+                        hist_ok = True
+                        rows = [o for o in hist if str(o.get("label") or "") == cid]
+                    except Exception:
+                        hist_ok = False
+                elif hasattr(client, "get_order_history_by_instrument"):
+                    try:
+                        hist = client.get_order_history_by_instrument(inst, count=50) or []
+                        hist_ok = True
+                        rows = [o for o in hist if str(o.get("label") or "") == cid]
+                    except Exception:
+                        hist_ok = False
             res = self.reconcile_order_label(cid, rows, queries_complete=True)
-            if res is not None and not rows and hist_ok:
+            if res is not None:
                 state_now = str(res.get("state") or "")
                 inst_open = [o for o in open_orders if str(o.get("instrument_name") or "") == inst]
                 inst_pos = [p for p in positions if str(p.get("instrument_name") or "") == inst and float(p.get("size") or 0.0) != 0.0]
-                if not inst_open and not inst_pos:
+                if not rows and hist_ok and not inst_open and not inst_pos:
                     if state_now == OrderState.UNKNOWN.value:
                         res = self.coordinator.reconcile_unknown(
                             intent["intent_id"],
@@ -743,7 +751,23 @@ class DeribitExecutionGateway:
                             payload={"reason": "absent_in_exchange_history_and_flat"},
                             **self._lease_kwargs(),
                         )
-            if res is not None:
+                if (
+                    not bool(res.get("reduce_only"))
+                    and str(res.get("state") or "") == OrderState.FILLED.value
+                    and str(res.get("protection_state") or "") not in {"PROTECTED", "FLAT_VERIFIED"}
+                    and not inst_open
+                    and not inst_pos
+                ):
+                    res = self.ledger.mark_flat_verified(
+                        intent["intent_id"],
+                        evidence={
+                            "positions_snapshot_complete": True,
+                            "open_orders_snapshot_complete": True,
+                            "unresolved_order_intents_empty": True,
+                            "signed_position_zero": True,
+                        },
+                        **self._lease_kwargs(),
+                    )
                 results.append(res)
         return results
 
