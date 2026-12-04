@@ -2437,6 +2437,34 @@ def api_autopsy_report():
             pass
     return jsonify({"summary": {"status": "PENDING", "trades_analyzed": 0, "dominant_failure_mode": "NONE", "headline": "Awaiting first Post-Trade Autopsy run."}, "trades": []})
 
+@app.route("/api/ai-research-state", methods=["GET"])
+def api_ai_research_state():
+    from flask import jsonify
+    import json
+    from pathlib import Path
+    def _load(path_str, default):
+        p = Path(path_str)
+        if p.exists():
+            try:
+                return json.loads(p.read_text(encoding="utf-8-sig"))
+            except Exception:
+                pass
+        return default
+    trials = _load("research/trial_registry.json", {"total_trials": 0, "trials": []})
+    features = _load("research/feature_registry.json", {"features": []})
+    autopsy = _load("autopsy_report.json", {})
+    eye_rep = _load("eye_report.json", {})
+    alt_ctx = autopsy.get("alt_data_context") or {}
+    arch_info = (eye_rep.get("telemetry") or {}).get("agent_b_workflows", {}).get("alt_data_archive", {})
+    return jsonify({
+        "total_trials": trials.get("total_trials", 0),
+        "latest_trials": (trials.get("trials") or [])[-5:],
+        "features": features.get("features") or [],
+        "alt_data_context": alt_ctx,
+        "alt_data_archive": arch_info,
+    })
+
+
 
 
 if __name__ == "__main__":

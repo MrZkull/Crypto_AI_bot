@@ -1275,7 +1275,7 @@ nav {
     <div id="ai-watchtower-section" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:14px;margin-bottom:16px;">
       <div class="card" style="padding:16px;border:1px solid var(--border,#243044);border-radius:10px;background:var(--card,#111827);">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
-          <div style="font-weight:700;font-size:14px;">&#128065; Eye of the Project ? System Watchtower</div>
+          <div style="font-weight:700;font-size:14px;">&#128065; Eye of the Project &mdash; System Watchtower</div>
           <div style="display:flex;gap:8px;align-items:center;">
             <span id="eye-sev-badge" style="padding:2px 9px;border-radius:999px;font-size:11px;font-weight:700;background:#1e293b;color:#94a3b8;">LOADING</span>
             <button onclick="window.loadAiIntelligencePanel()" style="cursor:pointer;border:1px solid #334155;background:#1e293b;color:#e2e8f0;border-radius:6px;padding:2px 8px;font-size:11px;">Refresh</button>
@@ -1295,6 +1295,16 @@ nav {
         <div id="aut-buckets" style="font-size:11px;color:#94a3b8;margin-bottom:8px;"></div>
         <div id="aut-trades" style="max-height:140px;overflow-y:auto;border-top:1px solid #1e293b;padding-top:6px;font-size:11px;color:#cbd5e1;"></div>
         <div id="aut-rec" style="font-size:11px;color:#38bdf8;margin-top:8px;"></div>
+      </div>
+
+      <div id="research-moat-card" class="card" style="padding:16px;border:1px solid var(--border,#243044);border-radius:10px;background:var(--card,#111827);">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+          <div style="font-weight:700;font-size:14px;">&#129516; Alt-Data Moat &amp; Trial Registry</div>
+          <span id="trial-count-badge" style="padding:2px 9px;border-radius:999px;font-size:11px;font-weight:700;background:#1e293b;color:#38bdf8;">0 TRIALS</span>
+        </div>
+        <div id="moat-alt-line" style="font-size:12px;color:#cbd5e1;margin-bottom:8px;">Loading DVOL / Hyperliquid / Feature registry...</div>
+        <div id="moat-features" style="font-size:11px;color:#94a3b8;margin-bottom:8px;"></div>
+        <div id="moat-trials" style="max-height:120px;overflow-y:auto;border-top:1px solid #1e293b;padding-top:6px;font-size:11px;color:#cbd5e1;"></div>
       </div>
     </div>
   
@@ -3824,6 +3834,35 @@ window.loadAiIntelligencePanel = async function() {
       if (rec) rec.textContent = s.research_recommendation ? ('Offline Research Next: ' + s.research_recommendation) : '';
     }
   } catch (e) { console.warn('Autopsy load error', e); }
+
+  try {
+    const r3 = await fetch('/api/ai-research-state', { credentials: 'same-origin' });
+    if (r3.ok) {
+      const d = await r3.json();
+      const tb = document.getElementById('trial-count-badge');
+      if (tb) tb.textContent = `${d.total_trials || 0} TRIALS`;
+      const alt = d.alt_data_context || {};
+      const arch = d.alt_data_archive || {};
+      const altLine = document.getElementById('moat-alt-line');
+      if (altLine) {
+        const snap = alt.snapshot_file || arch.latest_snapshot || 'pending';
+        const dvol = (alt.btc_dvol !== undefined && alt.btc_dvol !== null) ? `BTC DVOL: ${alt.btc_dvol}` : 'DVOL: synced via archive';
+        altLine.textContent = `Archive: ${snap} | ${dvol}`;
+      }
+      const fEl = document.getElementById('moat-features');
+      if (fEl) {
+        const feats = (d.features || []).map(f => f.feature_id).join(', ') || 'none';
+        fEl.textContent = `Registered Features (${(d.features || []).length}): ${feats}`;
+      }
+      const trEl = document.getElementById('moat-trials');
+      if (trEl) {
+        const trs = d.latest_trials || [];
+        trEl.innerHTML = trs.length
+          ? trs.slice().reverse().map(t => `<div style="margin-bottom:4px;"><code>${t.trial_id}</code> <b>${t.status}</b> &mdash; <span style="color:#94a3b8;">${(t.hypothesis || '').slice(0, 95)}</span></div>`).join('')
+          : 'No offline evolutionary trials logged yet.';
+      }
+    }
+  } catch (e) { console.warn('Research state load error', e); }
 };
 document.addEventListener('DOMContentLoaded', () => { window.loadAiIntelligencePanel(); });
 </script>

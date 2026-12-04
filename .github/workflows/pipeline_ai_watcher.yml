@@ -38,6 +38,7 @@ jobs:
 
       - name: Run Eye of the Project Watchtower
         env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           X01_LEDGER_READER_DSN: ${{ secrets.X01_LEDGER_READER_DSN }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
@@ -52,6 +53,7 @@ jobs:
 
 
       - name: Run Read-Only Post-Trade Forensic Autopsy
+        if: always()
         env:
           X01_LEDGER_READER_DSN: ${{ secrets.X01_LEDGER_READER_DSN }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}

@@ -129,24 +129,38 @@ def agent_a_ledger_auditor(dsn: str) -> dict[str, Any]:
 
                 cur.execute(
                     """
-                    SELECT side, entry_price, exit_price
-                    FROM order_intents
-                    WHERE reduce_only = FALSE
-                      AND protection_state = 'FLAT_VERIFIED'
-                      AND entry_price IS NOT NULL
-                      AND exit_price IS NOT NULL
-                    ORDER BY updated_at DESC
-                    LIMIT 30
+                    SELECT column_name
+                    FROM information_schema.columns
+                    WHERE table_name = 'order_intents'
                     """
                 )
-                closed = cur.fetchall()
-                returns: list[float] = []
-                for c in closed:
-                    ep = float(c["entry_price"])
-                    xp = float(c["exit_price"])
-                    if ep > 0 and xp > 0:
-                        returns.append((xp - ep) / ep if str(c["side"]).upper() == "BUY" else (ep - xp) / ep)
-                findings["cusum_drift"] = compute_cusum_drift(list(reversed(returns)))
+                cols = {r["column_name"] for r in cur.fetchall()}
+                if "entry_price" in cols and "exit_price" in cols:
+                    cur.execute(
+                        """
+                        SELECT side, entry_price, exit_price
+                        FROM order_intents
+                        WHERE reduce_only = FALSE
+                          AND protection_state = 'FLAT_VERIFIED'
+                          AND entry_price IS NOT NULL
+                          AND exit_price IS NOT NULL
+                        ORDER BY updated_at DESC
+                        LIMIT 30
+                        """
+                    )
+                    closed = cur.fetchall()
+                    returns: list[float] = []
+                    for c in closed:
+                        ep = float(c["entry_price"])
+                        xp = float(c["exit_price"])
+                        if ep > 0 and xp > 0:
+                            returns.append((xp - ep) / ep if str(c["side"]).upper() == "BUY" else (ep - xp) / ep)
+                    findings["cusum_drift"] = compute_cusum_drift(list(reversed(returns)))
+                else:
+                    findings["cusum_drift"] = {
+                        **compute_cusum_drift([]),
+                        "note": "price_columns_not_in_order_intents",
+                    }
     except Exception as exc:
         return {"status": "ERROR", "reason": f"Neon read-only audit failed: {exc}"}
 
@@ -382,12 +396,12 @@ def send_telegram_alert(report: dict[str, Any], token: str, chat_id: str) -> boo
     return status == 200
 
 
-def push_to_dashboard(report: dict[str, Any], push_url: str, secret: str) -> bool:
+def push_to_dashboard(report: dict[str, Any], push_url: str, secret: str) -> tuple[bool, int]:
     if not push_url:
-        return False
+        return False, 0
     headers = {"X-Eye-Secret": secret} if secret else {}
     status, _ = _http_json(push_url, headers=headers, payload=report, timeout=12.0)
-    return status in (200, 201, 204)
+    return status in (200, 201, 204), status
 
 
 def main() -> int:
@@ -416,12 +430,12 @@ def main() -> int:
     Path(args.output).write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
     print(json.dumps(report, indent=2, default=str))
 
-    pushed = push_to_dashboard(
+    pushed, push_code = push_to_dashboard(
         report,
         push_url=os.getenv("RENDER_EYE_PUSH_URL", "https://crypto-ai-bot-v2-dnug.onrender.com/api/eye-report").strip(),
         secret=os.getenv("EYE_WEBHOOK_SECRET", "").strip(),
     )
-    print(f"Dashboard report pushed: {pushed}")
+    print(f"Dashboard report pushed: {pushed} (HTTP {push_code})")
 
     if verdict["severity"] in ("WARN", "CRITICAL") or args.notify_always:
         sent = send_telegram_alert(
