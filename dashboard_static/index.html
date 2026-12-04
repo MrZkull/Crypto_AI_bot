@@ -1272,39 +1272,57 @@ nav {
   <!-- 9. INTELLIGENCE PAGE -->
   <div class="page" id="page-intel">
     <!-- Eye of the Project Watchtower & Post-Trade Forensic Autopsy -->
-    <div id="ai-watchtower-section" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:14px;margin-bottom:16px;">
+    <div id="ai-watchtower-section" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(360px,1fr));gap:14px;margin-bottom:16px;">
       <div class="card" style="padding:16px;border:1px solid var(--border,#243044);border-radius:10px;background:var(--card,#111827);">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
-          <div style="font-weight:700;font-size:14px;">&#128065; Eye of the Project &mdash; System Watchtower</div>
-          <div style="display:flex;gap:8px;align-items:center;">
-            <span id="eye-sev-badge" style="padding:2px 9px;border-radius:999px;font-size:11px;font-weight:700;background:#1e293b;color:#94a3b8;">LOADING</span>
-            <button onclick="window.loadAiIntelligencePanel()" style="cursor:pointer;border:1px solid #334155;background:#1e293b;color:#e2e8f0;border-radius:6px;padding:2px 8px;font-size:11px;">Refresh</button>
+          <div style="font-weight:700;font-size:14px;">&#128065; EYE OF THE PROJECT &mdash; <span id="eye-sev-badge" style="padding:2px 9px;border-radius:999px;font-size:11px;font-weight:700;background:#1e293b;color:#94a3b8;">LOADING</span></div>
+          <button onclick="window.loadAiIntelligencePanel()" style="cursor:pointer;border:1px solid #334155;background:#1e293b;color:#e2e8f0;border-radius:6px;padding:3px 9px;font-size:11px;">Refresh</button>
+        </div>
+        <div id="eye-header-meta" style="font-size:11px;color:#94a3b8;margin-bottom:10px;line-height:1.6;">
+          <b>Time:</b> <code id="eye-time">pending</code> &nbsp;|&nbsp; <b>Engine:</b> <code id="eye-engine">n/a</code>
+        </div>
+
+        <div style="border-left:2px solid #334155;padding-left:10px;display:flex;flex-direction:column;gap:8px;font-size:12px;color:#e2e8f0;">
+          <div>
+            <div style="font-weight:700;color:#f8fafc;margin-bottom:3px;">&#128202; 1. X01 Ledger &amp; Risk Gate</div>
+            <div id="eye-sec-ledger" style="color:#cbd5e1;line-height:1.55;">Awaiting watchtower scan...</div>
+          </div>
+          <div>
+            <div style="font-weight:700;color:#f8fafc;margin-bottom:3px;">&#9881; 2. Pipelines &amp; Alt-Data Moat</div>
+            <div id="eye-sec-pipelines" style="color:#cbd5e1;line-height:1.55;">Awaiting workflow telemetry...</div>
+          </div>
+          <div>
+            <div style="font-weight:700;color:#f8fafc;margin-bottom:3px;">&#127760; 3. Render Dashboard</div>
+            <div id="eye-sec-render" style="color:#cbd5e1;line-height:1.55;">Health Probe: <code>pending</code></div>
+          </div>
+          <div style="border-top:1px solid #1e293b;padding-top:7px;line-height:1.5;">
+            <div><b>&#129504; Synthesis:</b> <span id="eye-summary" style="font-style:italic;color:#cbd5e1;">Awaiting first scan.</span></div>
+            <div style="margin-top:4px;"><b>&#127919; Action:</b> <code id="eye-action" style="color:#38bdf8;">None required.</code></div>
           </div>
         </div>
-        <div id="eye-summary" style="font-size:13px;line-height:1.45;margin-bottom:10px;color:#e2e8f0;">Loading watchtower status...</div>
-        <div id="eye-metrics" style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-bottom:8px;font-size:11px;"></div>
-        <div id="eye-meta" style="font-size:11px;color:#94a3b8;"></div>
       </div>
 
-      <div class="card" style="padding:16px;border:1px solid var(--border,#243044);border-radius:10px;background:var(--card,#111827);">
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
-          <div style="font-weight:700;font-size:14px;">&#128300; Post-Trade Forensic Autopsy (Read-Only)</div>
-          <span id="aut-dom-badge" style="padding:2px 9px;border-radius:999px;font-size:11px;font-weight:700;background:#1e293b;color:#94a3b8;">LOADING</span>
+      <div style="display:flex;flex-direction:column;gap:14px;">
+        <div class="card" style="padding:16px;border:1px solid var(--border,#243044);border-radius:10px;background:var(--card,#111827);">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+            <div style="font-weight:700;font-size:14px;">&#128300; Post-Trade Forensic Autopsy (Read-Only)</div>
+            <span id="aut-dom-badge" style="padding:2px 9px;border-radius:999px;font-size:11px;font-weight:700;background:#1e293b;color:#94a3b8;">LOADING</span>
+          </div>
+          <div id="aut-headline" style="font-size:13px;line-height:1.45;margin-bottom:8px;color:#e2e8f0;">Loading forensic autopsy...</div>
+          <div id="aut-buckets" style="font-size:11px;color:#94a3b8;margin-bottom:8px;"></div>
+          <div id="aut-trades" style="max-height:120px;overflow-y:auto;border-top:1px solid #1e293b;padding-top:6px;font-size:11px;color:#cbd5e1;"></div>
+          <div id="aut-rec" style="font-size:11px;color:#38bdf8;margin-top:8px;"></div>
         </div>
-        <div id="aut-headline" style="font-size:13px;line-height:1.45;margin-bottom:8px;color:#e2e8f0;">Loading forensic autopsy...</div>
-        <div id="aut-buckets" style="font-size:11px;color:#94a3b8;margin-bottom:8px;"></div>
-        <div id="aut-trades" style="max-height:140px;overflow-y:auto;border-top:1px solid #1e293b;padding-top:6px;font-size:11px;color:#cbd5e1;"></div>
-        <div id="aut-rec" style="font-size:11px;color:#38bdf8;margin-top:8px;"></div>
-      </div>
 
-      <div id="research-moat-card" class="card" style="padding:16px;border:1px solid var(--border,#243044);border-radius:10px;background:var(--card,#111827);">
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
-          <div style="font-weight:700;font-size:14px;">&#129516; Alt-Data Moat &amp; Trial Registry</div>
-          <span id="trial-count-badge" style="padding:2px 9px;border-radius:999px;font-size:11px;font-weight:700;background:#1e293b;color:#38bdf8;">0 TRIALS</span>
+        <div id="research-moat-card" class="card" style="padding:16px;border:1px solid var(--border,#243044);border-radius:10px;background:var(--card,#111827);">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+            <div style="font-weight:700;font-size:14px;">&#129516; Alt-Data Moat &amp; Trial Registry</div>
+            <span id="trial-count-badge" style="padding:2px 9px;border-radius:999px;font-size:11px;font-weight:700;background:#1e293b;color:#38bdf8;">0 TRIALS</span>
+          </div>
+          <div id="moat-alt-line" style="font-size:12px;color:#cbd5e1;margin-bottom:6px;">Loading DVOL / Hyperliquid / Feature registry...</div>
+          <div id="moat-features" style="font-size:11px;color:#94a3b8;margin-bottom:6px;"></div>
+          <div id="moat-trials" style="max-height:110px;overflow-y:auto;border-top:1px solid #1e293b;padding-top:6px;font-size:11px;color:#cbd5e1;"></div>
         </div>
-        <div id="moat-alt-line" style="font-size:12px;color:#cbd5e1;margin-bottom:8px;">Loading DVOL / Hyperliquid / Feature registry...</div>
-        <div id="moat-features" style="font-size:11px;color:#94a3b8;margin-bottom:8px;"></div>
-        <div id="moat-trials" style="max-height:120px;overflow-y:auto;border-top:1px solid #1e293b;padding-top:6px;font-size:11px;color:#cbd5e1;"></div>
       </div>
     </div>
   
@@ -3772,6 +3790,17 @@ setInterval(() => {
 </script>
 
 <script>
+window._fmtIstUtc = function(iso) {
+  if (!iso) return 'pending';
+  const dt = new Date(iso);
+  if (isNaN(dt.getTime())) return iso;
+  const pad = n => String(n).padStart(2, '0');
+  const ist = new Date(dt.getTime() + 330 * 60000);
+  const istStr = `${ist.getUTCFullYear()}-${pad(ist.getUTCMonth()+1)}-${pad(ist.getUTCDate())} ${pad(ist.getUTCHours())}:${pad(ist.getUTCMinutes())} IST`;
+  const utcStr = `${pad(dt.getUTCHours())}:${pad(dt.getUTCMinutes())} UTC`;
+  return `${istStr} (${utcStr})`;
+};
+
 window.loadAiIntelligencePanel = async function() {
   try {
     const r = await fetch('/api/eye-report', { credentials: 'same-origin' });
@@ -3780,26 +3809,66 @@ window.loadAiIntelligencePanel = async function() {
       const v = (d && d.verdict) || {};
       const t = (d && d.telemetry) || {};
       const l = t.agent_a_ledger || {};
-      const c = l.cusum_drift || {};
+      const w = t.agent_b_workflows || {};
+      const rnd = t.agent_c_render || {};
       const sev = (v.severity || 'PENDING').toUpperCase();
       const colors = { OK: ['#064e3b', '#6ee7b7'], WARN: ['#78350f', '#fcd34d'], CRITICAL: ['#7f1d1d', '#fca5a5'], PENDING: ['#1e293b', '#94a3b8'] };
       const [bg, fg] = colors[sev] || colors.PENDING;
       const b = document.getElementById('eye-sev-badge');
       if (b) { b.textContent = sev; b.style.background = bg; b.style.color = fg; }
+      const tm = document.getElementById('eye-time');
+      if (tm) tm.textContent = window._fmtIstUtc(t.timestamp_utc);
+      const eng = document.getElementById('eye-engine');
+      if (eng) eng.textContent = v.judge_mode || 'n/a';
+
+      const secL = document.getElementById('eye-sec-ledger');
+      if (secL) {
+        if (l.status === 'ERROR') {
+          secL.innerHTML = `&bull; Error: <code style="color:#fca5a5;">${(l.reason || 'unknown').slice(0, 140)}</code>`;
+        } else if (l.status === 'SKIPPED') {
+          secL.innerHTML = `&bull; Status: <code>SKIPPED (X01_LEDGER_READER_DSN unset)</code>`;
+        } else if (l.status) {
+          const c = l.cusum_drift || {};
+          const cTxt = c.decay_alert
+            ? `ALERT (neg=${c.cusum_neg} / thr=${c.threshold})`
+            : `Healthy (neg=${Number(c.cusum_neg || 0).toFixed(2)} / thr=${Number(c.threshold || 0).toFixed(2)})`;
+          secL.innerHTML =
+            `&bull; Gate Blocking Intents: <code>${l.admission_gate_blocking_intents ?? 0}</code> | FLAT_UNEXPLAINED: <code>${l.flat_unexplained_count ?? 0}</code><br>` +
+            `&bull; Unprotected Entries: <code>${l.unprotected_open_entries ?? 0}</code> | 24h Intents: <code>${l.intents_updated_24h ?? 0}</code><br>` +
+            `&bull; CUSUM Signal Decay: <code>${cTxt}</code>`;
+        }
+      }
+
+      const secP = document.getElementById('eye-sec-pipelines');
+      if (secP) {
+        const runs = w.latest_workflow_runs || {};
+        const names = Object.keys(runs);
+        let wfLine = 'Checked via Actions';
+        if (names.length) {
+          const failed = names.filter(k => runs[k].conclusion === 'failure');
+          const shortNames = names.slice(0, 4).map(k => k.replace(/^CryptoBot AI\s*[?\-??]+\s*/i, '')).join(', ');
+          wfLine = `${names.length - failed.length}/${names.length} passing (${shortNames})`;
+        } else if (w.github_api) {
+          wfLine = String(w.github_api);
+        }
+        const arch = w.alt_data_archive || {};
+        const archName = arch.latest_snapshot || 'none';
+        const archState = arch.today_present ? 'Saved' : `total=${arch.total_snapshots || 0}`;
+        secP.innerHTML =
+          `&bull; Workflows: <code>${wfLine}</code><br>` +
+          `&bull; Daily Archive: <code>${archName}</code> (<code>${archState}</code>)`;
+      }
+
+      const secR = document.getElementById('eye-sec-render');
+      if (secR) {
+        const code = rnd.http_status ?? 'N/A';
+        secR.innerHTML = `&bull; Health Probe: <code>HTTP ${code} ${code === 200 ? 'OK' : 'CHECK'}</code>`;
+      }
+
       const s = document.getElementById('eye-summary');
       if (s) s.textContent = v.summary || 'No watchtower report yet.';
-      const m = document.getElementById('eye-metrics');
-      if (m) {
-        const blocks = (l.admission_gate_blocking_intents !== undefined) ? l.admission_gate_blocking_intents : '-';
-        const unexp = (l.flat_unexplained_count !== undefined) ? l.flat_unexplained_count : '-';
-        const cusum = c.decay_alert ? 'DECAY ALERT' : (c.sample_size ? 'Healthy' : 'n/a');
-        m.innerHTML =
-          `<div style="background:#0b1220;padding:6px 8px;border-radius:6px;"><div style="color:#64748b;">Gate Blocks</div><div style="font-weight:700;font-size:13px;">${blocks}</div></div>` +
-          `<div style="background:#0b1220;padding:6px 8px;border-radius:6px;"><div style="color:#64748b;">Unexplained</div><div style="font-weight:700;font-size:13px;">${unexp}</div></div>` +
-          `<div style="background:#0b1220;padding:6px 8px;border-radius:6px;"><div style="color:#64748b;">CUSUM Drift</div><div style="font-weight:700;font-size:13px;">${cusum}</div></div>`;
-      }
-      const meta = document.getElementById('eye-meta');
-      if (meta) meta.textContent = `Engine: ${v.judge_mode || 'n/a'} | Updated: ${t.timestamp_utc || 'pending'}`;
+      const act = document.getElementById('eye-action');
+      if (act) act.textContent = v.recommended_action || 'None required.';
     }
   } catch (e) { console.warn('Eye load error', e); }
 
@@ -3867,4 +3936,3 @@ window.loadAiIntelligencePanel = async function() {
 document.addEventListener('DOMContentLoaded', () => { window.loadAiIntelligencePanel(); });
 </script>
 </body>
-</html>
