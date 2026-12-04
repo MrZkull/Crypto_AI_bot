@@ -414,7 +414,7 @@ class DeribitExecutionGateway:
                 except Exception:
                     self.coordinator.breaker.record_failure(order_path=True)
             raise ExecutionGatewayBlocked(
-                f"Intent persistence/admission failed ({type(exc).__name__}); no exchange request sent"
+                f"Intent persistence/admission failed ({type(exc).__name__}: {exc}); no exchange request sent"
             ) from None
 
         try:
@@ -738,12 +738,15 @@ class DeribitExecutionGateway:
                 inst_open = [o for o in open_orders if str(o.get("instrument_name") or "") == inst]
                 inst_pos = [p for p in positions if str(p.get("instrument_name") or "") == inst and float(p.get("size") or 0.0) != 0.0]
                 if not rows and hist_ok and not inst_open and not inst_pos:
+                    if state_now == OrderState.SUBMITTING.value:
+                        res = self.coordinator.mark_unknown(intent["intent_id"], reason="startup_reconcile_submitting_absent")
+                        state_now = str(res.get("state") or "")
                     if state_now == OrderState.UNKNOWN.value:
                         res = self.coordinator.reconcile_unknown(
                             intent["intent_id"],
                             lambda _: {"status": "cancelled", "exchange_order_id": res.get("exchange_order_id") or f"absent_{cid[:24]}"},
                         )
-                    elif state_now == OrderState.INTENT_CREATED.value:
+                    elif state_now in {OrderState.INTENT_CREATED.value, OrderState.RECONCILING.value}:
                         res = self.ledger.transition(
                             intent["intent_id"],
                             OrderState.CANCELLED,
