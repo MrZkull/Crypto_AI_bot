@@ -196,6 +196,14 @@ def enforce_dashboard_auth():
     if request.endpoint == "health":
         return None
 
+    # Allow GitHub Actions Watchtower/Autopsy POST pushes authenticated via EYE_WEBHOOK_SECRET
+    if request.method == "POST" and request.path in ("/api/eye-report", "/api/autopsy-report"):
+        import hmac as _hmac
+        _expected = os.getenv("EYE_WEBHOOK_SECRET", "").strip()
+        _provided = (request.headers.get("X-Eye-Secret") or "").strip()
+        if _expected and _provided and _hmac.compare_digest(_provided, _expected):
+            return None
+
     settings = _dashboard_auth_settings()
     if settings is None:
         return jsonify({
@@ -1008,7 +1016,13 @@ def api_balance():
             return jsonify({"ok": True, "usdt": round(total, 2), "equity": round(total, 2), "assets": assets, "exchange": "Deribit Testnet"})
         except Exception: pass
     bal = get("balance.json", {})
-    return jsonify({**bal, "ok": True})
+    return jsonify({
+        **bal,
+        "assets": bal.get("assets", []),
+        "exchange": bal.get("exchange", "Cached Fallback (balance.json)"),
+        "stale_fallback": True,
+        "ok": True,
+    })
 
 @app.route("/api/trades/open")
 def api_open_trades():
@@ -2424,72 +2438,6 @@ def api_autopsy_report():
     return jsonify({"summary": {"status": "PENDING", "trades_analyzed": 0, "dominant_failure_mode": "NONE", "headline": "Awaiting first Post-Trade Autopsy run."}, "trades": []})
 
 
-@app.after_request
-def inject_eye_watchtower_widget(response):
-    try:
-        if response.content_type and "text/html" in response.content_type and response.status_code == 200:
-            body = response.get_data(as_text=True)
-            if "</body>" in body and "eye-watchtower-card" not in body:
-                widget = """
-<div id="eye-watchtower-card" style="position:fixed;bottom:14px;right:14px;z-index:9999;background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:10px;padding:12px 14px;width:360px;max-width:92vw;font-family:system-ui,-apple-system,sans-serif;font-size:12px;box-shadow:0 10px 28px rgba(0,0,0,0.42);">
-  <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;gap:6px;">
-    <strong style="font-size:13px;">&#128065; AI Intelligence</strong>
-    <div style="display:flex;gap:4px;align-items:center;">
-      <button id="tab-eye-btn" onclick="window._aiTab('eye')" style="cursor:pointer;border:1px solid #334155;background:#1e293b;color:#f8fafc;border-radius:6px;padding:2px 7px;font-size:11px;">Eye</button>
-      <button id="tab-aut-btn" onclick="window._aiTab('autopsy')" style="cursor:pointer;border:1px solid #334155;background:#0f172a;color:#94a3b8;border-radius:6px;padding:2px 7px;font-size:11px;">Autopsy</button>
-      <span id="eye-sev-badge" style="padding:2px 7px;border-radius:999px;font-weight:700;background:#1e293b;color:#94a3b8;font-size:10px;">LOADING</span>
-    </div>
-  </div>
-  <div id="pane-eye">
-    <div id="eye-summary" style="color:#cbd5e1;line-height:1.4;margin-bottom:6px;">Fetching watchtower status...</div>
-    <div id="eye-meta" style="color:#64748b;font-size:11px;"></div>
-  </div>
-  <div id="pane-autopsy" style="display:none;">
-    <div id="aut-headline" style="color:#cbd5e1;line-height:1.4;margin-bottom:6px;">Fetching forensic autopsy...</div>
-    <div id="aut-buckets" style="color:#94a3b8;font-size:11px;margin-bottom:6px;"></div>
-    <div id="aut-trades" style="max-height:130px;overflow-y:auto;border-top:1px solid #1e293b;padding-top:5px;font-size:11px;color:#cbd5e1;"></div>
-    <div id="aut-rec" style="color:#38bdf8;font-size:11px;margin-top:6px;"></div>
-  </div>
-</div>
-<script>
-window._aiTab=function(t){
-  document.getElementById('pane-eye').style.display=(t==='eye')?'block':'none';
-  document.getElementById('pane-autopsy').style.display=(t==='autopsy')?'block':'none';
-  document.getElementById('tab-eye-btn').style.background=(t==='eye')?'#1e293b':'#0f172a';
-  document.getElementById('tab-eye-btn').style.color=(t==='eye')?'#f8fafc':'#94a3b8';
-  document.getElementById('tab-aut-btn').style.background=(t==='autopsy')?'#1e293b':'#0f172a';
-  document.getElementById('tab-aut-btn').style.color=(t==='autopsy')?'#f8fafc':'#94a3b8';
-};
-fetch('/api/eye-report').then(r=>r.json()).then(d=>{
-  const v=(d&&d.verdict)||{}; const t=(d&&d.telemetry)||{}; const l=t.agent_a_ledger||{};
-  const sev=(v.severity||'PENDING').toUpperCase();
-  const colors={OK:['#064e3b','#6ee7b7'],WARN:['#78350f','#fcd34d'],CRITICAL:['#7f1d1d','#fca5a5'],PENDING:['#1e293b','#94a3b8']};
-  const [bg,fg]=colors[sev]||colors.PENDING;
-  const b=document.getElementById('eye-sev-badge'); b.textContent=sev; b.style.background=bg; b.style.color=fg;
-  document.getElementById('eye-summary').textContent=v.summary||'No report yet.';
-  const blocks=(l.admission_gate_blocking_intents!==undefined)?l.admission_gate_blocking_intents:'-';
-  document.getElementById('eye-meta').textContent=`Gate Blocks: ${blocks} | Engine: ${v.judge_mode||'n/a'}`;
-}).catch(()=>{document.getElementById('eye-summary').textContent='Watchtower unavailable.';});
-fetch('/api/autopsy-report').then(r=>r.json()).then(d=>{
-  const s=(d&&d.summary)||{}; const trades=(d&&d.trades)||[];
-  document.getElementById('aut-headline').textContent=s.headline||'No autopsy report yet.';
-  const b=s.bucket_counts||{};
-  const bStr=Object.keys(b).map(k=>`${k}: ${b[k]}`).join(' | ')||'No closed trades yet';
-  document.getElementById('aut-buckets').textContent=`Dominant: ${s.dominant_failure_mode||'NONE'} | ${bStr}`;
-  const listEl=document.getElementById('aut-trades');
-  if(trades.length){
-    listEl.innerHTML=trades.slice(0,5).map(x=>`<div style="margin-bottom:3px;"><code>${x.instrument_id}</code> ${x.side} &rarr; <b>${x.root_cause}</b></div>`).join('');
-  }else{
-    listEl.textContent='No closed trades logged yet.';
-  }
-  if(s.research_recommendation){document.getElementById('aut-rec').textContent='Next Test: '+s.research_recommendation;}
-}).catch(()=>{document.getElementById('aut-headline').textContent='Autopsy unavailable.';});
-</script>
-</body>"""
-                response.set_data(body.replace("</body>", widget, 1))
-    except Exception:
-        pass
-    return response
 
 if __name__ == "__main__":
     port = int(os.getenv("PORT", 5000))

@@ -1270,7 +1270,34 @@ nav {
   </div>
 
   <!-- 9. INTELLIGENCE PAGE -->
-  <div class="page" id="page-intel">  
+  <div class="page" id="page-intel">
+    <!-- Eye of the Project Watchtower & Post-Trade Forensic Autopsy -->
+    <div id="ai-watchtower-section" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:14px;margin-bottom:16px;">
+      <div class="card" style="padding:16px;border:1px solid var(--border,#243044);border-radius:10px;background:var(--card,#111827);">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+          <div style="font-weight:700;font-size:14px;">&#128065; Eye of the Project ? System Watchtower</div>
+          <div style="display:flex;gap:8px;align-items:center;">
+            <span id="eye-sev-badge" style="padding:2px 9px;border-radius:999px;font-size:11px;font-weight:700;background:#1e293b;color:#94a3b8;">LOADING</span>
+            <button onclick="window.loadAiIntelligencePanel()" style="cursor:pointer;border:1px solid #334155;background:#1e293b;color:#e2e8f0;border-radius:6px;padding:2px 8px;font-size:11px;">Refresh</button>
+          </div>
+        </div>
+        <div id="eye-summary" style="font-size:13px;line-height:1.45;margin-bottom:10px;color:#e2e8f0;">Loading watchtower status...</div>
+        <div id="eye-metrics" style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-bottom:8px;font-size:11px;"></div>
+        <div id="eye-meta" style="font-size:11px;color:#94a3b8;"></div>
+      </div>
+
+      <div class="card" style="padding:16px;border:1px solid var(--border,#243044);border-radius:10px;background:var(--card,#111827);">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+          <div style="font-weight:700;font-size:14px;">&#128300; Post-Trade Forensic Autopsy (Read-Only)</div>
+          <span id="aut-dom-badge" style="padding:2px 9px;border-radius:999px;font-size:11px;font-weight:700;background:#1e293b;color:#94a3b8;">LOADING</span>
+        </div>
+        <div id="aut-headline" style="font-size:13px;line-height:1.45;margin-bottom:8px;color:#e2e8f0;">Loading forensic autopsy...</div>
+        <div id="aut-buckets" style="font-size:11px;color:#94a3b8;margin-bottom:8px;"></div>
+        <div id="aut-trades" style="max-height:140px;overflow-y:auto;border-top:1px solid #1e293b;padding-top:6px;font-size:11px;color:#cbd5e1;"></div>
+        <div id="aut-rec" style="font-size:11px;color:#38bdf8;margin-top:8px;"></div>
+      </div>
+    </div>
+  
     <div class="stats-row">    
       <div class="stat-card c-purple"><div class="stat-label">Prediction Ledger</div><div class="stat-value purple" id="intel-total-preds">—</div><div class="stat-sub" id="intel-unaudited">— unaudited</div></div>    
       <div class="stat-card c-green"><div class="stat-label">Overall Hit Rate</div><div class="stat-value green" id="intel-hitrate">—</div><div class="stat-sub">audited predictions</div></div>    
@@ -3732,6 +3759,73 @@ setInterval(() => {
   const lu = document.getElementById('lastUpd');
   if (lu) lu.textContent = t+' UTC';
 }, 1000);
+</script>
+
+<script>
+window.loadAiIntelligencePanel = async function() {
+  try {
+    const r = await fetch('/api/eye-report', { credentials: 'same-origin' });
+    if (r.ok) {
+      const d = await r.json();
+      const v = (d && d.verdict) || {};
+      const t = (d && d.telemetry) || {};
+      const l = t.agent_a_ledger || {};
+      const c = l.cusum_drift || {};
+      const sev = (v.severity || 'PENDING').toUpperCase();
+      const colors = { OK: ['#064e3b', '#6ee7b7'], WARN: ['#78350f', '#fcd34d'], CRITICAL: ['#7f1d1d', '#fca5a5'], PENDING: ['#1e293b', '#94a3b8'] };
+      const [bg, fg] = colors[sev] || colors.PENDING;
+      const b = document.getElementById('eye-sev-badge');
+      if (b) { b.textContent = sev; b.style.background = bg; b.style.color = fg; }
+      const s = document.getElementById('eye-summary');
+      if (s) s.textContent = v.summary || 'No watchtower report yet.';
+      const m = document.getElementById('eye-metrics');
+      if (m) {
+        const blocks = (l.admission_gate_blocking_intents !== undefined) ? l.admission_gate_blocking_intents : '-';
+        const unexp = (l.flat_unexplained_count !== undefined) ? l.flat_unexplained_count : '-';
+        const cusum = c.decay_alert ? 'DECAY ALERT' : (c.sample_size ? 'Healthy' : 'n/a');
+        m.innerHTML =
+          `<div style="background:#0b1220;padding:6px 8px;border-radius:6px;"><div style="color:#64748b;">Gate Blocks</div><div style="font-weight:700;font-size:13px;">${blocks}</div></div>` +
+          `<div style="background:#0b1220;padding:6px 8px;border-radius:6px;"><div style="color:#64748b;">Unexplained</div><div style="font-weight:700;font-size:13px;">${unexp}</div></div>` +
+          `<div style="background:#0b1220;padding:6px 8px;border-radius:6px;"><div style="color:#64748b;">CUSUM Drift</div><div style="font-weight:700;font-size:13px;">${cusum}</div></div>`;
+      }
+      const meta = document.getElementById('eye-meta');
+      if (meta) meta.textContent = `Engine: ${v.judge_mode || 'n/a'} | Updated: ${t.timestamp_utc || 'pending'}`;
+    }
+  } catch (e) { console.warn('Eye load error', e); }
+
+  try {
+    const r2 = await fetch('/api/autopsy-report', { credentials: 'same-origin' });
+    if (r2.ok) {
+      const d = await r2.json();
+      const s = (d && d.summary) || {};
+      const trades = (d && d.trades) || [];
+      const dom = s.dominant_failure_mode || 'NONE';
+      const db = document.getElementById('aut-dom-badge');
+      if (db) {
+        db.textContent = dom;
+        db.style.background = (dom === 'NONE') ? '#064e3b' : '#78350f';
+        db.style.color = (dom === 'NONE') ? '#6ee7b7' : '#fcd34d';
+      }
+      const hl = document.getElementById('aut-headline');
+      if (hl) hl.textContent = s.headline || 'No autopsy report yet.';
+      const b = s.bucket_counts || {};
+      const bEl = document.getElementById('aut-buckets');
+      if (bEl) {
+        const bStr = Object.keys(b).map(k => `${k}: ${b[k]}`).join(' | ') || 'No closed trades analyzed yet';
+        bEl.textContent = `Analyzed: ${s.trades_analyzed || 0} | ${bStr}`;
+      }
+      const tEl = document.getElementById('aut-trades');
+      if (tEl) {
+        tEl.innerHTML = trades.length
+          ? trades.slice(0, 6).map(x => `<div style="margin-bottom:4px;"><code>${x.instrument_id}</code> ${x.side} &rarr; <b>${x.root_cause}</b> <span style="color:#64748b;">(${x.note || ''})</span></div>`).join('')
+          : 'No closed trades logged yet.';
+      }
+      const rec = document.getElementById('aut-rec');
+      if (rec) rec.textContent = s.research_recommendation ? ('Offline Research Next: ' + s.research_recommendation) : '';
+    }
+  } catch (e) { console.warn('Autopsy load error', e); }
+};
+document.addEventListener('DOMContentLoaded', () => { window.loadAiIntelligencePanel(); });
 </script>
 </body>
 </html>
