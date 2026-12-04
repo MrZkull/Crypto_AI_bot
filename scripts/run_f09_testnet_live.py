@@ -505,12 +505,20 @@ def ratchet_open_position_stops(
             }
             if allow_live_orders:
                 flat_lbl = f"f09f_{sym.lower()}_{int(datetime.now(timezone.utc).timestamp())}"[:64]
-                if hasattr(client, "place_reduce_only_market_order"):
-                    client.place_reduce_only_market_order(sym, close_side, size, client_label=flat_lbl)
-                elif hasattr(client, "place_market_order"):
-                    client.place_market_order(sym, close_side, size, reduce_only=True, client_label=flat_lbl)
-                flat_rec["status"] = "FLATTENED_UNPROTECTED_SPANNING_BAR"
-                flat_rec["flatten_label"] = flat_lbl
+                try:
+                    if hasattr(client, "place_reduce_only_market_order"):
+                        client.place_reduce_only_market_order(sym, close_side, size, client_label=flat_lbl)
+                    elif hasattr(client, "place_market_order"):
+                        client.place_market_order(sym, close_side, size, reduce_only=True, client_label=flat_lbl)
+                    flat_rec["status"] = "FLATTENED_UNPROTECTED_SPANNING_BAR"
+                    flat_rec["flatten_label"] = flat_lbl
+                except Exception as exc:
+                    err_low = str(exc).lower()
+                    if "locked" in err_low or "book_closed" in err_low or "10019" in err_low:
+                        flat_rec["status"] = "BOOK_LOCKED_UNPROTECTED_POSITION"
+                        flat_rec["flatten_error"] = str(exc)
+                    else:
+                        raise
             updates.append(flat_rec)
             continue
         if len(stops) != 1:

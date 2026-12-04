@@ -708,20 +708,41 @@ class DeribitExecutionGateway:
         if not unresolved:
             return []
         open_orders = list(client.get_all_open_orders() or []) if hasattr(client, "get_all_open_orders") else []
+        positions = list(client.get_positions() or []) if hasattr(client, "get_positions") else []
         results: list[dict] = []
         for intent in unresolved:
             cid = str(intent.get("client_order_id") or "")
+            inst = str(intent.get("instrument_id") or "")
             if not cid:
                 continue
             rows = [o for o in open_orders if str(o.get("label") or "") == cid]
-            if not rows and hasattr(client, "get_order_history_by_instrument"):
-                inst = str(intent.get("instrument_id") or "")
+            hist_ok = False
+            if not rows and hasattr(client, "get_order_history_by_instrument") and inst:
                 try:
                     hist = client.get_order_history_by_instrument(inst, count=50) or []
+                    hist_ok = True
                     rows = [o for o in hist if str(o.get("label") or "") == cid]
                 except Exception:
-                    pass
+                    hist_ok = False
             res = self.reconcile_order_label(cid, rows, queries_complete=True)
+            if res is not None and not rows and hist_ok:
+                state_now = str(res.get("state") or "")
+                inst_open = [o for o in open_orders if str(o.get("instrument_name") or "") == inst]
+                inst_pos = [p for p in positions if str(p.get("instrument_name") or "") == inst and float(p.get("size") or 0.0) != 0.0]
+                if not inst_open and not inst_pos:
+                    if state_now == OrderState.UNKNOWN.value:
+                        res = self.coordinator.reconcile_unknown(
+                            intent["intent_id"],
+                            lambda _: {"status": "cancelled", "exchange_order_id": res.get("exchange_order_id") or f"absent_{cid[:24]}"},
+                        )
+                    elif state_now == OrderState.INTENT_CREATED.value:
+                        res = self.ledger.transition(
+                            intent["intent_id"],
+                            OrderState.CANCELLED,
+                            event_type="STARTUP_RECONCILE_ABSENT_INTENT",
+                            payload={"reason": "absent_in_exchange_history_and_flat"},
+                            **self._lease_kwargs(),
+                        )
             if res is not None:
                 results.append(res)
         return results
