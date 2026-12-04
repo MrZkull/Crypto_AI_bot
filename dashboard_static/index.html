@@ -3934,5 +3934,34 @@ window.loadAiIntelligencePanel = async function() {
   } catch (e) { console.warn('Research state load error', e); }
 };
 document.addEventListener('DOMContentLoaded', () => { window.loadAiIntelligencePanel(); });
+
+window._checkDashboardDeploy = async function() {
+  try {
+    const r = await fetch('/api/version?t=' + Date.now(), { credentials: 'same-origin', cache: 'no-store' });
+    if (!r.ok) return;
+    const { build_id } = await r.json();
+    if (!build_id) return;
+    const prev = localStorage.getItem('cb_build_id');
+    if (prev && prev !== build_id) {
+      localStorage.setItem('cb_build_id', build_id);
+      if ('caches' in window) {
+        const keys = await caches.keys();
+        await Promise.all(keys.map(k => caches.delete(k)));
+      }
+      if ('serviceWorker' in navigator) {
+        const regs = await navigator.serviceWorker.getRegistrations();
+        await Promise.all(regs.map(reg => reg.unregister()));
+      }
+      window.location.reload();
+      return;
+    }
+    localStorage.setItem('cb_build_id', build_id);
+  } catch (e) {}
+};
+document.addEventListener('DOMContentLoaded', () => {
+  window._checkDashboardDeploy();
+  setInterval(window._checkDashboardDeploy, 60000);
+});
+
 </script>
 </body>

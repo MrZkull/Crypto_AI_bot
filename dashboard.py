@@ -2467,6 +2467,37 @@ def api_ai_research_state():
 
 
 
+
+# --- Zero-Cache Headers & Render Deploy Version Detection ---
+app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 0
+
+def _compute_dashboard_build_id() -> str:
+    import hashlib
+    commit = (os.getenv("RENDER_GIT_COMMIT") or "").strip()[:12]
+    idx = Path("dashboard_static/index.html")
+    h = hashlib.sha256(idx.read_bytes()).hexdigest()[:10] if idx.exists() else "nohtml"
+    return f"{commit}-{h}" if commit else h
+
+_DASHBOARD_BUILD_ID = _compute_dashboard_build_id()
+
+
+@app.route("/api/version", methods=["GET"])
+def api_dashboard_version():
+    return jsonify({"build_id": _DASHBOARD_BUILD_ID})
+
+
+@app.after_request
+def prevent_stale_dashboard_cache(response):
+    try:
+        ct = (response.content_type or "").lower()
+        if any(t in ct for t in ("text/html", "javascript", "text/css")) or request.path.startswith("/api/"):
+            response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+            response.headers["Pragma"] = "no-cache"
+            response.headers["Expires"] = "0"
+    except Exception:
+        pass
+    return response
+
 if __name__ == "__main__":
     port = int(os.getenv("PORT", 5000))
     app.run(host="0.0.0.0", port=port, debug=False)
