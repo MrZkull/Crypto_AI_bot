@@ -275,35 +275,43 @@ def gemini_judge(bundle: dict[str, Any], api_key: str, model: str = "gemini-3.8-
         return base_verdict
 
     prompt = (
-        "You are the 'Eye of the Project' — an institutional quantitative trading risk and operations watchtower "
+        "You are the 'Eye of the Project' ? an institutional quantitative trading risk and operations watchtower "
         "for Crypto_AI_bot (Deribit perp execution + Neon Postgres ledger + GitHub Actions + Render dashboard).\n"
         "Analyze the structured telemetry below from Agents A, B, and C. Correlate cross-system mismatches.\n"
         "Never downgrade a deterministic CRITICAL issue. Return ONLY valid JSON with keys:\n"
         '{"severity":"OK|WARN|CRITICAL","summary":"1-2 sentence synthesis","issues":["..."],"recommended_action":"concrete step"}\n\n'
         f"TELEMETRY:\n{json.dumps(bundle, default=str)}"
     )
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={urllib.parse.quote(api_key)}"
-    status, resp = _http_json(
-        url,
-        payload={
-            "contents": [{"parts": [{"text": prompt}]}],
-            "generationConfig": {"temperature": 0.1, "responseMimeType": "application/json"},
-        },
-        timeout=20.0,
-    )
-    if status == 200 and isinstance(resp, dict):
-        try:
-            text = resp["candidates"][0]["content"]["parts"][0]["text"]
-            parsed = json.loads(text)
-            rank = {"OK": 0, "WARN": 1, "CRITICAL": 2}
-            if rank.get(parsed.get("severity"), 0) < rank[base_verdict["severity"]]:
-                parsed["severity"] = base_verdict["severity"]
-                parsed["issues"] = list(dict.fromkeys(base_verdict["issues"] + parsed.get("issues", [])))
-            parsed["judge_mode"] = f"gemini:{model}"
-            return parsed
-        except Exception:
-            pass
+    candidates = list(dict.fromkeys([model, "gemini-3.5-flash-lite"]))
+    last_err = ""
+    for cand in candidates:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{cand}:generateContent?key={urllib.parse.quote(api_key)}"
+        status, resp = _http_json(
+            url,
+            payload={
+                "contents": [{"parts": [{"text": prompt}]}],
+                "generationConfig": {"temperature": 0.1, "responseMimeType": "application/json"},
+            },
+            timeout=20.0,
+        )
+        if status == 200 and isinstance(resp, dict):
+            try:
+                text = resp["candidates"][0]["content"]["parts"][0]["text"]
+                parsed = json.loads(text)
+                rank = {"OK": 0, "WARN": 1, "CRITICAL": 2}
+                if rank.get(parsed.get("severity"), 0) < rank[base_verdict["severity"]]:
+                    parsed["severity"] = base_verdict["severity"]
+                    parsed["issues"] = list(dict.fromkeys(base_verdict["issues"] + parsed.get("issues", [])))
+                parsed["judge_mode"] = f"gemini:{cand}"
+                return parsed
+            except Exception as exc:
+                last_err = f"{cand}:parse_error:{exc}"
+        else:
+            last_err = f"{cand}:HTTP_{status}"
+    if last_err:
+        print(f"Gemini watchtower fallback triggered ({last_err}); using deterministic rules.")
     return base_verdict
+
 
 
 def format_telegram_html(report: dict[str, Any]) -> str:

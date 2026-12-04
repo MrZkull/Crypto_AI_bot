@@ -262,26 +262,33 @@ def build_autopsy_report(
             'Return ONLY valid JSON: {"headline":"1 concise sentence","research_recommendation":"1 concrete offline test"}\n\n'
             f"DATA:\n{json.dumps({'summary': summary, 'alt_data': alt_ctx, 'trades': audited[:10]}, default=str)}"
         )
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={urllib.parse.quote(api_key)}"
-        code, resp = _http_json(
-            url,
-            payload={
-                "contents": [{"parts": [{"text": prompt}]}],
-                "generationConfig": {"temperature": 0.15, "responseMimeType": "application/json"},
-            },
-            timeout=20.0,
-        )
-        if code == 200 and isinstance(resp, dict):
-            try:
-                parsed = json.loads(resp["candidates"][0]["content"]["parts"][0]["text"])
-                if parsed.get("headline"):
-                    summary["headline"] = str(parsed["headline"])
-                if parsed.get("research_recommendation"):
-                    summary["research_recommendation"] = str(parsed["research_recommendation"])
-                summary["engine"] = f"gemini:{model}"
-            except Exception:
-                pass
-
+        last_err = ""
+        for cand in list(dict.fromkeys([model, "gemini-3.5-flash-lite"])):
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{cand}:generateContent?key={urllib.parse.quote(api_key)}"
+            code, resp = _http_json(
+                url,
+                payload={
+                    "contents": [{"parts": [{"text": prompt}]}],
+                    "generationConfig": {"temperature": 0.15, "responseMimeType": "application/json"},
+                },
+                timeout=20.0,
+            )
+            if code == 200 and isinstance(resp, dict):
+                try:
+                    parsed = json.loads(resp["candidates"][0]["content"]["parts"][0]["text"])
+                    if parsed.get("headline"):
+                        summary["headline"] = str(parsed["headline"])
+                    if parsed.get("research_recommendation"):
+                        summary["research_recommendation"] = str(parsed["research_recommendation"])
+                    summary["engine"] = f"gemini:{cand}"
+                    last_err = ""
+                    break
+                except Exception as exc:
+                    last_err = f"{cand}:parse_error:{exc}"
+            else:
+                last_err = f"{cand}:HTTP_{code}"
+        if last_err:
+            print(f"Gemini autopsy fallback triggered ({last_err}); using deterministic forensics.")
     return {
         "timestamp_utc": _utc_now().isoformat(),
         "summary": summary,

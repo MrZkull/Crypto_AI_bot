@@ -35,10 +35,27 @@ def _fetch_json(url: str, payload: dict[str, Any] | None = None, timeout: float 
 
 def collect_deribit_dvol() -> dict[str, Any]:
     out: dict[str, Any] = {}
+    end_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    start_ms = end_ms - (6 * 3600 * 1000)
     for ccy in ("BTC", "ETH"):
         try:
-            url = f"https://www.deribit.com/api/v2/public/get_index_price?index_name={ccy.lower()}_dvol"
-            out[ccy] = _fetch_json(url).get("result", {})
+            url = (
+                "https://www.deribit.com/api/v2/public/get_volatility_index_data"
+                f"?currency={ccy}&start_timestamp={start_ms}&end_timestamp={end_ms}&resolution=3600"
+            )
+            data = _fetch_json(url).get("result", {}).get("data", [])
+            if data:
+                latest = data[-1]  # [timestamp_ms, open, high, low, close]
+                out[ccy] = {
+                    "index_price": latest[4],
+                    "open": latest[1],
+                    "high": latest[2],
+                    "low": latest[3],
+                    "close": latest[4],
+                    "timestamp_ms": latest[0],
+                }
+            else:
+                out[ccy] = {"error": "empty_volatility_index_data"}
         except Exception as exc:
             out[ccy] = {"error": str(exc)}
     return out
