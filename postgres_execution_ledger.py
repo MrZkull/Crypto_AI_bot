@@ -200,7 +200,7 @@ class PostgresExecutionLedger:
                     for statement in _SCHEMA_STATEMENTS:
                         cur.execute(statement)
                     cur.execute(
-                        """COALESCE(
+                        """SELECT COALESCE(
                                (SELECT EXISTS (
                                    SELECT 1
                                    FROM pg_catalog.pg_attribute a
