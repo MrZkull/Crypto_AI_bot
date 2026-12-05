@@ -42,7 +42,7 @@ jobs:
       - name: Compile & run dashboard regression tests
         run: |
           python -m py_compile dashboard.py
-          pytest tests/test_dashboard_auth.py tests/test_ai_intelligence_stack.py -q
+          python -m pytest tests/test_dashboard_auth.py tests/test_ai_intelligence_stack.py -q
 
       - name: Trigger Render Deploy Hook
         env:
