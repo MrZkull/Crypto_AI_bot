@@ -1258,3 +1258,233 @@ class PostgresExecutionLedger:
                     (str(intent_id),),
                 )
                 return [dict(row) for row in cur.fetchall()]
+
+    # --- Isolated Daily Risk Baseline Capture Lease & Snapshot API ---
+
+    def acquire_fenced_risk_capture_lease(
+        self,
+        lease_key: str,
+        owner_id: str,
+        *,
+        ttl_seconds: float = 180.0,
+    ) -> Optional[int]:
+        """Acquire or take over an expired risk-capture lease with a monotonic fencing token."""
+        if not lease_key or not owner_id:
+            raise ValueError("lease_key and owner_id are required")
+        ttl = max(5.0, float(ttl_seconds))
+        now = time.time()
+        expires_at = now + ttl
+        try:
+            with self._connect() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        INSERT INTO risk_capture_leases (lease_key, owner_id, expires_at, updated_at, fencing_token)
+                        VALUES (%s, %s, %s, %s, 1)
+                        ON CONFLICT (lease_key) DO UPDATE
+                        SET owner_id = EXCLUDED.owner_id,
+                            expires_at = EXCLUDED.expires_at,
+                            updated_at = EXCLUDED.updated_at,
+                            fencing_token = risk_capture_leases.fencing_token + 1
+                        WHERE risk_capture_leases.expires_at <= %s
+                           OR risk_capture_leases.owner_id = EXCLUDED.owner_id
+                        RETURNING fencing_token
+                        """,
+                        (lease_key, owner_id, expires_at, now, now),
+                    )
+                    row = cur.fetchone()
+                conn.commit()
+            return int(row["fencing_token"]) if row else None
+        except Exception as exc:
+            raise ReliabilityError(
+                f"Failed to acquire risk-capture lease ({type(exc).__name__})"
+            ) from exc
+
+    def renew_fenced_risk_capture_lease(
+        self,
+        lease_key: str,
+        owner_id: str,
+        fencing_token: int,
+        *,
+        ttl_seconds: float = 180.0,
+    ) -> bool:
+        """Renew an active fenced risk-capture lease if owner and fencing_token still match."""
+        ttl = max(5.0, float(ttl_seconds))
+        now = time.time()
+        expires_at = now + ttl
+        try:
+            with self._connect() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        UPDATE risk_capture_leases
+                        SET expires_at = %s, updated_at = %s
+                        WHERE lease_key = %s
+                          AND owner_id = %s
+                          AND fencing_token = %s
+                          AND expires_at > %s
+                        RETURNING fencing_token
+                        """,
+                        (expires_at, now, lease_key, owner_id, int(fencing_token), now),
+                    )
+                    row = cur.fetchone()
+                conn.commit()
+            return bool(row)
+        except Exception as exc:
+            raise ReliabilityError(
+                f"Failed to renew risk-capture lease ({type(exc).__name__})"
+            ) from exc
+
+    def release_fenced_risk_capture_lease(
+        self,
+        lease_key: str,
+        owner_id: str,
+        fencing_token: int,
+    ) -> bool:
+        """Expire a held risk-capture lease via UPDATE (preserving monotonic fencing_token, no DELETE needed)."""
+        now = time.time()
+        try:
+            with self._connect() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        UPDATE risk_capture_leases
+                        SET expires_at = 0.0, updated_at = %s
+                        WHERE lease_key = %s
+                          AND owner_id = %s
+                          AND fencing_token = %s
+                        RETURNING fencing_token
+                        """,
+                        (now, lease_key, owner_id, int(fencing_token)),
+                    )
+                    row = cur.fetchone()
+                conn.commit()
+            return bool(row)
+        except Exception as exc:
+            raise ReliabilityError(
+                f"Failed to release risk-capture lease ({type(exc).__name__})"
+            ) from exc
+
+    def first_account_risk_snapshot_between(
+        self,
+        *,
+        exchange: str,
+        environment: str,
+        account_id: str,
+        currency: str,
+        start: float,
+        end: float,
+    ) -> Optional[dict]:
+        """Return the earliest immutable account_risk_snapshots row within [start, end]."""
+        try:
+            with self._connect() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT exchange, environment, account_id, currency, observed_at, equity, source
+                        FROM account_risk_snapshots
+                        WHERE exchange = %s
+                          AND environment = %s
+                          AND account_id = %s
+                          AND currency = %s
+                          AND observed_at >= %s
+                          AND observed_at <= %s
+                        ORDER BY observed_at ASC
+                        LIMIT 1
+                        """,
+                        (exchange, environment, account_id, currency, float(start), float(end)),
+                    )
+                    row = cur.fetchone()
+            return dict(row) if row else None
+        except Exception as exc:
+            raise ReliabilityError(
+                f"Failed to query account risk snapshots ({type(exc).__name__})"
+            ) from exc
+
+    def record_account_risk_snapshot_with_capture_lease(
+        self,
+        *,
+        exchange: str,
+        environment: str,
+        account_id: str,
+        currency: str,
+        equity: str,
+        observed_at: float,
+        source: str,
+        risk_capture_lease_key: str,
+        risk_capture_lease_owner_id: str,
+        risk_capture_fencing_token: int,
+    ) -> dict:
+        """Atomically verify the fenced risk-capture lease and insert an immutable risk snapshot."""
+        now = time.time()
+        try:
+            with self._connect() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT fencing_token
+                        FROM risk_capture_leases
+                        WHERE lease_key = %s
+                          AND owner_id = %s
+                          AND fencing_token = %s
+                          AND expires_at > %s
+                        FOR UPDATE
+                        """,
+                        (
+                            risk_capture_lease_key,
+                            risk_capture_lease_owner_id,
+                            int(risk_capture_fencing_token),
+                            now,
+                        ),
+                    )
+                    if not cur.fetchone():
+                        raise ReliabilityError(
+                            "Risk-capture lease is inactive or fencing token is stale"
+                        )
+
+                    cur.execute(
+                        """
+                        INSERT INTO account_risk_snapshots
+                            (exchange, environment, account_id, currency, observed_at, equity, source)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s)
+                        ON CONFLICT (exchange, environment, account_id, currency, observed_at)
+                        DO NOTHING
+                        RETURNING exchange, environment, account_id, currency, observed_at, equity, source
+                        """,
+                        (
+                            exchange,
+                            environment,
+                            account_id,
+                            currency,
+                            float(observed_at),
+                            str(equity),
+                            str(source),
+                        ),
+                    )
+                    row = cur.fetchone()
+                    if not row:
+                        cur.execute(
+                            """
+                            SELECT exchange, environment, account_id, currency, observed_at, equity, source
+                            FROM account_risk_snapshots
+                            WHERE exchange = %s
+                              AND environment = %s
+                              AND account_id = %s
+                              AND currency = %s
+                              AND observed_at = %s
+                            """,
+                            (exchange, environment, account_id, currency, float(observed_at)),
+                        )
+                        row = cur.fetchone()
+                conn.commit()
+            return dict(row)
+        except ReliabilityError:
+            raise
+        except Exception as exc:
+            raise ReliabilityError(
+                f"Failed to record account risk snapshot ({type(exc).__name__})"
+            ) from exc
+
+    def close(self) -> None:
+        """No-op close for compatibility with callers expecting a closeable ledger."""
+        return None
