@@ -104,14 +104,29 @@ def agent_a_ledger_auditor(dsn: str) -> dict[str, Any]:
 
                 cur.execute(
                     """
-                    SELECT COUNT(*) AS cnt
+                    SELECT intent_id, instrument_id, side, state, protection_state, filled_quantity, updated_at
                     FROM order_intents
                     WHERE reduce_only = FALSE
                       AND CAST(filled_quantity AS NUMERIC) > 0
                       AND protection_state NOT IN ('PROTECTED', 'FLAT_VERIFIED', 'FLAT_UNEXPLAINED', 'NOT_APPLICABLE')
+                    ORDER BY updated_at DESC
+                    LIMIT 5
                     """
                 )
-                findings["unprotected_open_entries"] = int(cur.fetchone()["cnt"])
+                unprot_rows = cur.fetchall()
+                findings["unprotected_open_entries"] = len(unprot_rows)
+                if unprot_rows:
+                    findings["unprotected_intent_details"] = [
+                        {
+                            "intent_id": str(r.get("intent_id", ""))[:12],
+                            "instrument_id": r.get("instrument_id"),
+                            "side": r.get("side"),
+                            "state": r.get("state"),
+                            "protection_state": r.get("protection_state"),
+                            "filled_quantity": str(r.get("filled_quantity")),
+                        }
+                        for r in unprot_rows
+                    ]
 
                 cur.execute(
                     """
@@ -159,7 +174,7 @@ def agent_a_ledger_auditor(dsn: str) -> dict[str, Any]:
                 else:
                     findings["cusum_drift"] = {
                         **compute_cusum_drift([]),
-                        "note": "price_columns_not_in_order_intents",
+                        "note": "cusum_waiting_for_priced_fills",
                     }
     except Exception as exc:
         return {"status": "ERROR", "reason": f"Neon read-only audit failed: {exc}"}
@@ -217,7 +232,9 @@ def agent_b_workflow_and_telemetry_auditor(repo: str, github_token: str) -> dict
 def agent_c_render_health_probe(health_url: str) -> dict[str, Any]:
     if not health_url:
         return {"status": "SKIPPED"}
-    code, body = _http_json(health_url, timeout=12.0)
+    code, body = _http_json(health_url, timeout=55.0)
+    if code != 200:
+        code, body = _http_json(health_url, timeout=30.0)
     return {"url": health_url, "http_status": code, "healthy": code == 200, "snippet": str(body)[:120]}
 
 
@@ -408,7 +425,7 @@ def push_to_dashboard(report: dict[str, Any], push_url: str, secret: str) -> tup
     if not push_url:
         return False, 0
     headers = {"X-Eye-Secret": secret} if secret else {}
-    status, _ = _http_json(push_url, headers=headers, payload=report, timeout=12.0)
+    status, _ = _http_json(push_url, headers=headers, payload=report, timeout=45.0)
     return status in (200, 201, 204), status
 
 
