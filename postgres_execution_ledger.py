@@ -200,16 +200,26 @@ class PostgresExecutionLedger:
                     for statement in _SCHEMA_STATEMENTS:
                         cur.execute(statement)
                     cur.execute(
-                        """SELECT EXISTS (
-                               SELECT 1
-                               FROM pg_catalog.pg_attribute a
-                               JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
-                               JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-                               WHERE n.nspname = current_schema()
-                                 AND c.relname = 'run_leases'
-                                 AND a.attname = 'generation'
-                                 AND a.attnum > 0
-                                 AND NOT a.attisdropped
+                        """COALESCE(
+                               (SELECT EXISTS (
+                                   SELECT 1
+                                   FROM pg_catalog.pg_attribute a
+                                   JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+                                   JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                                   WHERE n.nspname = current_schema()
+                                     AND c.relname = 'run_leases'
+                                     AND a.attname = 'generation'
+                                     AND a.attnum > 0
+                                     AND NOT a.attisdropped
+                               )),
+                               (SELECT EXISTS (
+                                   SELECT 1
+                                   FROM information_schema.columns
+                                   WHERE table_schema = current_schema()
+                                     AND table_name = 'run_leases'
+                                     AND column_name = 'generation'
+                               )),
+                               FALSE
                            ) AS generation_column_present"""
                     )
                     generation_row = cur.fetchone()
@@ -222,21 +232,36 @@ class PostgresExecutionLedger:
                     if not row or int(row["version"] or 0) < 2:
                         raise ReliabilityError("Unsupported execution-ledger schema version")
                     cur.execute("""SELECT
-                        (SELECT COUNT(*)
-                         FROM pg_catalog.pg_attribute a
-                         JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
-                         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-                         WHERE n.nspname = current_schema()
-                           AND c.relname = 'order_intents'
-                           AND a.attname = 'required_protection_quantity'
-                           AND a.attnum > 0
-                           AND NOT a.attisdropped) AS residual_column,
-                        (SELECT COUNT(*)
-                         FROM pg_catalog.pg_class c
-                         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-                         WHERE n.nspname = current_schema()
-                           AND c.relkind IN ('r', 'p')
-                           AND c.relname IN ('execution_mutations','execution_mutation_events','execution_protection_links','execution_exit_links')) AS lifecycle_tables
+                        COALESCE(
+                            (SELECT COUNT(*)
+                             FROM pg_catalog.pg_attribute a
+                             JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+                             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                             WHERE n.nspname = current_schema()
+                               AND c.relname = 'order_intents'
+                               AND a.attname = 'required_protection_quantity'
+                               AND a.attnum > 0
+                               AND NOT a.attisdropped),
+                            (SELECT COUNT(*)
+                             FROM information_schema.columns
+                             WHERE table_schema = current_schema()
+                               AND table_name = 'order_intents'
+                               AND column_name = 'required_protection_quantity'),
+                            0
+                        ) AS residual_column,
+                        COALESCE(
+                            (SELECT COUNT(*)
+                             FROM pg_catalog.pg_class c
+                             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                             WHERE n.nspname = current_schema()
+                               AND c.relkind IN ('r', 'p')
+                               AND c.relname IN ('execution_mutations','execution_mutation_events','execution_protection_links','execution_exit_links')),
+                            (SELECT COUNT(*)
+                             FROM information_schema.tables
+                             WHERE table_schema = current_schema()
+                               AND table_name IN ('execution_mutations','execution_mutation_events','execution_protection_links','execution_exit_links')),
+                            0
+                        ) AS lifecycle_tables
                     """)
                     extension = cur.fetchone()
                     if not extension or int(extension["residual_column"] or 0) != 1 or int(extension["lifecycle_tables"] or 0) != 4:
@@ -254,16 +279,26 @@ class PostgresExecutionLedger:
             with self._connect() as conn:
                 with conn.cursor() as cur:
                     cur.execute(
-                        """SELECT EXISTS (
-                               SELECT 1
-                               FROM pg_catalog.pg_attribute a
-                               JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
-                               JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-                               WHERE n.nspname = current_schema()
-                                 AND c.relname = 'run_leases'
-                                 AND a.attname = 'generation'
-                                 AND a.attnum > 0
-                                 AND NOT a.attisdropped
+                        """COALESCE(
+                               (SELECT EXISTS (
+                                   SELECT 1
+                                   FROM pg_catalog.pg_attribute a
+                                   JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+                                   JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                                   WHERE n.nspname = current_schema()
+                                     AND c.relname = 'run_leases'
+                                     AND a.attname = 'generation'
+                                     AND a.attnum > 0
+                                     AND NOT a.attisdropped
+                               )),
+                               (SELECT EXISTS (
+                                   SELECT 1
+                                   FROM information_schema.columns
+                                   WHERE table_schema = current_schema()
+                                     AND table_name = 'run_leases'
+                                     AND column_name = 'generation'
+                               )),
+                               FALSE
                            ) AS generation_column_present"""
                     )
                     generation_row = cur.fetchone()
@@ -276,21 +311,36 @@ class PostgresExecutionLedger:
                     if not row or int(row["version"] or 0) < 2:
                         raise ReliabilityError("Unsupported execution-ledger schema version")
                     cur.execute("""SELECT
-                        (SELECT COUNT(*)
-                         FROM pg_catalog.pg_attribute a
-                         JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
-                         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-                         WHERE n.nspname = current_schema()
-                           AND c.relname = 'order_intents'
-                           AND a.attname = 'required_protection_quantity'
-                           AND a.attnum > 0
-                           AND NOT a.attisdropped) AS residual_column,
-                        (SELECT COUNT(*)
-                         FROM pg_catalog.pg_class c
-                         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-                         WHERE n.nspname = current_schema()
-                           AND c.relkind IN ('r', 'p')
-                           AND c.relname IN ('execution_mutations','execution_mutation_events','execution_protection_links','execution_exit_links')) AS lifecycle_tables
+                        COALESCE(
+                            (SELECT COUNT(*)
+                             FROM pg_catalog.pg_attribute a
+                             JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+                             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                             WHERE n.nspname = current_schema()
+                               AND c.relname = 'order_intents'
+                               AND a.attname = 'required_protection_quantity'
+                               AND a.attnum > 0
+                               AND NOT a.attisdropped),
+                            (SELECT COUNT(*)
+                             FROM information_schema.columns
+                             WHERE table_schema = current_schema()
+                               AND table_name = 'order_intents'
+                               AND column_name = 'required_protection_quantity'),
+                            0
+                        ) AS residual_column,
+                        COALESCE(
+                            (SELECT COUNT(*)
+                             FROM pg_catalog.pg_class c
+                             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                             WHERE n.nspname = current_schema()
+                               AND c.relkind IN ('r', 'p')
+                               AND c.relname IN ('execution_mutations','execution_mutation_events','execution_protection_links','execution_exit_links')),
+                            (SELECT COUNT(*)
+                             FROM information_schema.tables
+                             WHERE table_schema = current_schema()
+                               AND table_name IN ('execution_mutations','execution_mutation_events','execution_protection_links','execution_exit_links')),
+                            0
+                        ) AS lifecycle_tables
                     """)
                     extension = cur.fetchone()
                     if not extension or int(extension["residual_column"] or 0) != 1 or int(extension["lifecycle_tables"] or 0) != 4:
@@ -392,7 +442,8 @@ class PostgresExecutionLedger:
                         cur.execute(
                             """SELECT intent_id FROM order_intents
                             WHERE exchange=%s AND environment=%s AND account_id=%s
-                              AND (state IN ('INTENT_CREATED','SUBMITTING','ACKNOWLEDGED','PARTIALLY_FILLED','UNKNOWN','RECONCILING')
+                              AND (state IN ('INTENT_CREATED','SUBMITTING','PARTIALLY_FILLED','UNKNOWN','RECONCILING')
+                                   OR (state = 'ACKNOWLEDGED' AND reduce_only = FALSE)
                                    OR (reduce_only=FALSE
                                        AND CAST(filled_quantity AS NUMERIC) > 0
                                        AND (protection_state NOT IN ('PROTECTED','FLAT_VERIFIED','FLAT_UNEXPLAINED')

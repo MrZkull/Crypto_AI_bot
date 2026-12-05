@@ -714,7 +714,8 @@ class ExecutionLedger:
                     unresolved = cur.execute(
                         """SELECT intent_id FROM order_intents
                         WHERE exchange=? AND environment=? AND account_id=?
-                          AND (state IN ('INTENT_CREATED','SUBMITTING','ACKNOWLEDGED','PARTIALLY_FILLED','UNKNOWN','RECONCILING')
+                          AND (state IN ('INTENT_CREATED','SUBMITTING','PARTIALLY_FILLED','UNKNOWN','RECONCILING')
+                               OR (state = 'ACKNOWLEDGED' AND reduce_only = 0)
                                OR (reduce_only = 0
                                    AND CAST(filled_quantity AS NUMERIC) > 0
                                    AND (protection_state NOT IN ('PROTECTED','FLAT_VERIFIED','FLAT_UNEXPLAINED')
