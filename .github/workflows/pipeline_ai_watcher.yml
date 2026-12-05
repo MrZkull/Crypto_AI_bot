@@ -46,6 +46,8 @@ jobs:
           RENDER_HEALTH_URL: "https://crypto-ai-bot-v2-dnug.onrender.com/health"
           RENDER_EYE_PUSH_URL: "https://crypto-ai-bot-v2-dnug.onrender.com/api/eye-report"
           EYE_WEBHOOK_SECRET: ${{ secrets.EYE_WEBHOOK_SECRET }}
+          AI_STATE_GIST_ID: ${{ secrets.AI_STATE_GIST_ID }}
+          AI_STATE_GIST_TOKEN: ${{ secrets.AI_STATE_GIST_TOKEN }}
         run: |
           FLAG=""
           if [ "${{ github.event.inputs.notify_always }}" = "true" ]; then FLAG="--notify-always"; fi
@@ -61,6 +63,8 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           RENDER_AUTOPSY_PUSH_URL: "https://crypto-ai-bot-v2-dnug.onrender.com/api/autopsy-report"
           EYE_WEBHOOK_SECRET: ${{ secrets.EYE_WEBHOOK_SECRET }}
+          AI_STATE_GIST_ID: ${{ secrets.AI_STATE_GIST_ID }}
+          AI_STATE_GIST_TOKEN: ${{ secrets.AI_STATE_GIST_TOKEN }}
         run: |
           FLAG=""
           if [ "${{ github.event.inputs.notify_always }}" = "true" ]; then FLAG="--notify"; fi

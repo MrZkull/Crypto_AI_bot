@@ -321,6 +321,35 @@ def format_autopsy_telegram_html(report: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+
+
+def save_report_to_gist(filename: str, report: dict[str, Any], gist_id: str, token: str) -> tuple[bool, int]:
+    """Persist JSON report to a private GitHub Gist so Render survives spin-downs & deploys."""
+    if not gist_id or not token:
+        return False, 0
+    url = f"https://api.github.com/gists/{urllib.parse.quote(gist_id)}"
+    body = json.dumps({"files": {filename: {"content": json.dumps(report, indent=2, default=str)}}}).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "Content-Type": "application/json",
+            "User-Agent": "CryptoAIBot-TradeAutopsy/1.1",
+        },
+        method="PATCH",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20.0) as resp:
+            return resp.status in (200, 201), resp.status
+    except urllib.error.HTTPError as exc:
+        return False, exc.code
+    except Exception:
+        return False, 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run read-only Post-Trade Forensic Autopsy.")
     parser.add_argument("--output", default="autopsy_report.json")
@@ -347,6 +376,14 @@ def main() -> int:
         headers = {"X-Eye-Secret": secret} if secret else {}
         code, _ = _http_json(push_url, headers=headers, payload=report, timeout=12.0)
         print(f"Autopsy dashboard pushed: {code in (200, 201, 204)} (HTTP {code})")
+    gist_ok, gist_code = save_report_to_gist(
+        "autopsy_report.json",
+        report,
+        gist_id=os.getenv("AI_STATE_GIST_ID", "").strip(),
+        token=os.getenv("AI_STATE_GIST_TOKEN", "").strip(),
+    )
+    if os.getenv("AI_STATE_GIST_ID", "").strip():
+        print(f"Autopsy Gist persisted: {gist_ok} (HTTP {gist_code})")
 
     has_anomaly = report["summary"].get("dominant_failure_mode") == "PROTECTION_ANOMALY"
     if args.notify or has_anomaly:

@@ -2394,6 +2394,43 @@ def static_files(path):
 
 
 # --- Eye of the Project Dashboard Endpoint & UI Widget (Zero-Compute JSON Store) ---
+
+def _hydrate_ai_reports_from_gist() -> None:
+    """Hydrate eye_report.json & autopsy_report.json from private GitHub Gist if wiped by Render spin-down."""
+    import json, os, urllib.request, urllib.parse
+    from pathlib import Path
+    eye_p, aut_p = Path("eye_report.json"), Path("autopsy_report.json")
+    if eye_p.exists() and aut_p.exists():
+        return
+    gist_id = os.getenv("AI_STATE_GIST_ID", "").strip()
+    token = os.getenv("AI_STATE_GIST_TOKEN", "").strip()
+    if not gist_id or not token:
+        return
+    try:
+        req = urllib.request.Request(
+            f"https://api.github.com/gists/{urllib.parse.quote(gist_id)}",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2022-11-28",
+                "User-Agent": "CryptoAIBot-Dashboard/1.0",
+            },
+            method="GET",
+        )
+        with urllib.request.urlopen(req, timeout=10.0) as resp:
+            if resp.status != 200:
+                return
+            files = json.loads(resp.read().decode("utf-8", errors="replace")).get("files") or {}
+            for fname, target in (("eye_report.json", eye_p), ("autopsy_report.json", aut_p)):
+                content = (files.get(fname) or {}).get("content")
+                if content and not target.exists():
+                    # Validate JSON before caching to local disk
+                    json.loads(content)
+                    target.write_text(content, encoding="utf-8")
+    except Exception:
+        pass
+
+
 @app.route("/api/eye-report", methods=["GET", "POST"])
 def api_eye_report():
     from flask import request, jsonify
@@ -2408,6 +2445,8 @@ def api_eye_report():
         data = request.get_json(silent=True) or {}
         report_file.write_text(json.dumps(data, indent=2), encoding="utf-8")
         return jsonify({"ok": True})
+    if not report_file.exists():
+        _hydrate_ai_reports_from_gist()
     if report_file.exists():
         try:
             return jsonify(json.loads(report_file.read_text(encoding="utf-8")))
@@ -2430,6 +2469,8 @@ def api_autopsy_report():
         data = request.get_json(silent=True) or {}
         report_file.write_text(json.dumps(data, indent=2), encoding="utf-8")
         return jsonify({"ok": True})
+    if not report_file.exists():
+        _hydrate_ai_reports_from_gist()
     if report_file.exists():
         try:
             return jsonify(json.loads(report_file.read_text(encoding="utf-8")))
@@ -2452,6 +2493,7 @@ def api_ai_research_state():
         return default
     trials = _load("research/trial_registry.json", {"total_trials": 0, "trials": []})
     features = _load("research/feature_registry.json", {"features": []})
+    _hydrate_ai_reports_from_gist()
     autopsy = _load("autopsy_report.json", {})
     eye_rep = _load("eye_report.json", {})
     alt_ctx = autopsy.get("alt_data_context") or {}
