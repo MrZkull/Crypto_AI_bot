@@ -2399,8 +2399,8 @@ def _hydrate_ai_reports_from_gist() -> None:
     """Hydrate eye_report.json & autopsy_report.json from private GitHub Gist if wiped by Render spin-down."""
     import json, os, urllib.request, urllib.parse
     from pathlib import Path
-    eye_p, aut_p = Path("eye_report.json"), Path("autopsy_report.json")
-    if eye_p.exists() and aut_p.exists():
+    eye_p, aut_p, hist_p = Path("eye_report.json"), Path("autopsy_report.json"), Path("eye_history.json")
+    if eye_p.exists() and aut_p.exists() and hist_p.exists():
         return
     gist_id = os.getenv("AI_STATE_GIST_ID", "").strip()
     token = os.getenv("AI_STATE_GIST_TOKEN", "").strip()
@@ -2421,7 +2421,7 @@ def _hydrate_ai_reports_from_gist() -> None:
             if resp.status != 200:
                 return
             files = json.loads(resp.read().decode("utf-8", errors="replace")).get("files") or {}
-            for fname, target in (("eye_report.json", eye_p), ("autopsy_report.json", aut_p)):
+            for fname, target in (("eye_report.json", eye_p), ("autopsy_report.json", aut_p), ("eye_history.json", hist_p)):
                 content = (files.get(fname) or {}).get("content")
                 if content and not target.exists():
                     # Validate JSON before caching to local disk
@@ -2526,6 +2526,47 @@ _DASHBOARD_BUILD_ID = _compute_dashboard_build_id()
 @app.route("/api/version", methods=["GET"])
 def api_dashboard_version():
     return jsonify({"build_id": _DASHBOARD_BUILD_ID})
+
+@app.route("/api/eye-history", methods=["GET"])
+def api_eye_history():
+    import json
+    from pathlib import Path
+    hist_p = Path("eye_history.json")
+    if not hist_p.exists():
+        _hydrate_ai_reports_from_gist()
+    items = []
+    if hist_p.exists():
+        try:
+            loaded = json.loads(hist_p.read_text(encoding="utf-8"))
+            if isinstance(loaded, list):
+                items = loaded
+        except Exception:
+            items = []
+    if not items:
+        eye_p = Path("eye_report.json")
+        if not eye_p.exists():
+            _hydrate_ai_reports_from_gist()
+        if eye_p.exists():
+            try:
+                rep = json.loads(eye_p.read_text(encoding="utf-8"))
+                v = rep.get("verdict") or {}
+                t = rep.get("telemetry") or {}
+                if v:
+                    items = [{
+                        "timestamp_utc": t.get("timestamp_utc") or "",
+                        "severity": v.get("severity", "PENDING"),
+                        "summary": v.get("summary", ""),
+                        "issues": v.get("issues") or [],
+                        "recommended_action": v.get("recommended_action", ""),
+                        "judge_mode": v.get("judge_mode", "n/a"),
+                        "agent_a_ledger": t.get("agent_a_ledger") or {},
+                        "agent_b_workflows": t.get("agent_b_workflows") or {},
+                        "agent_c_render": t.get("agent_c_render") or {},
+                    }]
+            except Exception:
+                pass
+    return jsonify({"count": len(items), "runs": items})
+
 
 
 @app.after_request

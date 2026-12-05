@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env python3
+#!/usr/bin/env python3
 """
 Eye of the Project â€” Autonomous Multi-Agent System Watchtower for Crypto_AI_bot.
 """
@@ -458,6 +458,64 @@ def save_report_to_gist(filename: str, report: dict[str, Any], gist_id: str, tok
         return False, 0
 
 
+
+
+def append_history_to_gist(report: dict[str, Any], gist_id: str, token: str, max_entries: int = 60) -> tuple[bool, int]:
+    """Read-modify-write rolling eye_history.json in the private GitHub Gist."""
+    if not gist_id or not token:
+        return False, 0
+    url = f"https://api.github.com/gists/{urllib.parse.quote(gist_id)}"
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "Content-Type": "application/json",
+        "User-Agent": "CryptoAIBot-SystemEye/1.3",
+    }
+    history: list[dict[str, Any]] = []
+    try:
+        req_get = urllib.request.Request(url, headers=headers, method="GET")
+        with urllib.request.urlopen(req_get, timeout=20.0) as resp:
+            if resp.status == 200:
+                files = json.loads(resp.read().decode("utf-8", errors="replace")).get("files") or {}
+                raw_hist = (files.get("eye_history.json") or {}).get("content")
+                if raw_hist:
+                    parsed = json.loads(raw_hist)
+                    if isinstance(parsed, list):
+                        history = parsed
+    except Exception:
+        history = []
+
+    v = report.get("verdict") or {}
+    t = report.get("telemetry") or {}
+    entry = {
+        "timestamp_utc": t.get("timestamp_utc") or datetime.now(timezone.utc).isoformat(),
+        "severity": v.get("severity", "OK"),
+        "summary": v.get("summary", ""),
+        "issues": v.get("issues") or [],
+        "recommended_action": v.get("recommended_action", ""),
+        "judge_mode": v.get("judge_mode", "deterministic_rules"),
+        "agent_a_ledger": t.get("agent_a_ledger") or {},
+        "agent_b_workflows": t.get("agent_b_workflows") or {},
+        "agent_c_render": t.get("agent_c_render") or {},
+    }
+    # Deduplicate by timestamp_utc if re-run
+    history = [h for h in history if h.get("timestamp_utc") != entry["timestamp_utc"]]
+    history.append(entry)
+    history = history[-max_entries:]
+
+    Path("eye_history.json").write_text(json.dumps(history, indent=2, default=str), encoding="utf-8")
+    body = json.dumps({"files": {"eye_history.json": {"content": json.dumps(history, indent=2, default=str)}}}).encode("utf-8")
+    req_patch = urllib.request.Request(url, data=body, headers=headers, method="PATCH")
+    try:
+        with urllib.request.urlopen(req_patch, timeout=20.0) as resp:
+            return resp.status in (200, 201), resp.status
+    except urllib.error.HTTPError as exc:
+        return False, exc.code
+    except Exception:
+        return False, 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run Eye of the Project autonomous watchtower.")
     parser.add_argument("--output", default="eye_report.json", help="Path to write JSON watchtower report.")
@@ -498,6 +556,13 @@ def main() -> int:
     )
     if os.getenv("AI_STATE_GIST_ID", "").strip():
         print(f"Eye Gist persisted: {gist_ok} (HTTP {gist_code})")
+    hist_ok, hist_code = append_history_to_gist(
+        report,
+        gist_id=os.getenv("AI_STATE_GIST_ID", "").strip(),
+        token=os.getenv("AI_STATE_GIST_TOKEN", "").strip(),
+    )
+    if os.getenv("AI_STATE_GIST_ID", "").strip():
+        print(f"Eye History Gist persisted: {hist_ok} (HTTP {hist_code})")
 
     if verdict["severity"] in ("WARN", "CRITICAL") or args.notify_always:
         sent = send_telegram_alert(

@@ -679,6 +679,7 @@ nav {
       <div class="nav-item" onclick="showPage('x01')" id="nav-x01"><span class="nav-icon">🧪</span><span>X01 Plumbing</span></div>
     <div class="nav-item" onclick="showPage('execution')" id="nav-execution"><span class="nav-icon">⚡</span><span>Execution</span></div>
     <div class="nav-item" onclick="showPage('intel')" id="nav-intel"><span class="nav-icon">🧬</span><span>Intelligence</span><span class="nav-badge amber" id="proposalBadge" style="display:none">0</span></div>
+    <div class="nav-item" onclick="showPage('watchtower')" id="nav-watchtower"><span class="nav-icon">&#128065;</span><span>AI Watchtower</span><span class="nav-badge red" id="watchtowerBadge" style="display:none">!</span></div>
     <div class="nav-item" onclick="showPage('modelhealth')" id="nav-modelhealth"><span class="nav-icon">🧠</span><span>Model</span></div>
     <div class="nav-item" onclick="showPage('config')" id="nav-config"><span class="nav-icon">⊙</span><span>Config</span></div>
     <div class="nav-item" onclick="showPage('monitor')" id="nav-monitor"><span class="nav-icon">◉</span><span>Monitor</span><span class="nav-badge amber" id="monitorAlertBadge" style="display:none">0</span></div>
@@ -1272,58 +1273,13 @@ nav {
   <!-- 9. INTELLIGENCE PAGE -->
   <div class="page" id="page-intel">
     <!-- Eye of the Project Watchtower & Post-Trade Forensic Autopsy -->
-    <div id="ai-watchtower-section" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(360px,1fr));gap:14px;margin-bottom:16px;">
-      <div class="card" style="padding:16px;border:1px solid var(--border,#243044);border-radius:10px;background:var(--card,#111827);">
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
-          <div style="font-weight:700;font-size:14px;">&#128065; EYE OF THE PROJECT &mdash; <span id="eye-sev-badge" style="padding:2px 9px;border-radius:999px;font-size:11px;font-weight:700;background:#1e293b;color:#94a3b8;">LOADING</span></div>
-          <button onclick="window.loadAiIntelligencePanel()" style="cursor:pointer;border:1px solid #334155;background:#1e293b;color:#e2e8f0;border-radius:6px;padding:3px 9px;font-size:11px;">Refresh</button>
-        </div>
-        <div id="eye-header-meta" style="font-size:11px;color:#94a3b8;margin-bottom:10px;line-height:1.6;">
-          <b>Time:</b> <code id="eye-time">pending</code> &nbsp;|&nbsp; <b>Engine:</b> <code id="eye-engine">n/a</code>
-        </div>
-
-        <div style="border-left:2px solid #334155;padding-left:10px;display:flex;flex-direction:column;gap:8px;font-size:12px;color:#e2e8f0;">
-          <div>
-            <div style="font-weight:700;color:#f8fafc;margin-bottom:3px;">&#128202; 1. X01 Ledger &amp; Risk Gate</div>
-            <div id="eye-sec-ledger" style="color:#cbd5e1;line-height:1.55;">Awaiting watchtower scan...</div>
-          </div>
-          <div>
-            <div style="font-weight:700;color:#f8fafc;margin-bottom:3px;">&#9881; 2. Pipelines &amp; Alt-Data Moat</div>
-            <div id="eye-sec-pipelines" style="color:#cbd5e1;line-height:1.55;">Awaiting workflow telemetry...</div>
-          </div>
-          <div>
-            <div style="font-weight:700;color:#f8fafc;margin-bottom:3px;">&#127760; 3. Render Dashboard</div>
-            <div id="eye-sec-render" style="color:#cbd5e1;line-height:1.55;">Health Probe: <code>pending</code></div>
-          </div>
-          <div style="border-top:1px solid #1e293b;padding-top:7px;line-height:1.5;">
-            <div><b>&#129504; Synthesis:</b> <span id="eye-summary" style="font-style:italic;color:#cbd5e1;">Awaiting first scan.</span></div>
-            <div style="margin-top:4px;"><b>&#127919; Action:</b> <code id="eye-action" style="color:#38bdf8;">None required.</code></div>
-          </div>
-        </div>
+    <div id="ai-watchtower-section" style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;padding:12px 16px;margin-bottom:14px;border:1px solid var(--border,#243044);border-radius:10px;background:var(--card,#111827);">
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:13px;">
+        <span>&#128065; <b>AI Watchtower &amp; Forensics:</b></span>
+        <span id="intel-eye-badge" style="padding:2px 9px;border-radius:999px;font-size:11px;font-weight:700;background:#1e293b;color:#94a3b8;">LOADING</span>
+        <span id="intel-eye-snippet" style="color:#cbd5e1;">Checking system telemetry...</span>
       </div>
-
-      <div style="display:flex;flex-direction:column;gap:14px;">
-        <div class="card" style="padding:16px;border:1px solid var(--border,#243044);border-radius:10px;background:var(--card,#111827);">
-          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
-            <div style="font-weight:700;font-size:14px;">&#128300; Post-Trade Forensic Autopsy (Read-Only)</div>
-            <span id="aut-dom-badge" style="padding:2px 9px;border-radius:999px;font-size:11px;font-weight:700;background:#1e293b;color:#94a3b8;">LOADING</span>
-          </div>
-          <div id="aut-headline" style="font-size:13px;line-height:1.45;margin-bottom:8px;color:#e2e8f0;">Loading forensic autopsy...</div>
-          <div id="aut-buckets" style="font-size:11px;color:#94a3b8;margin-bottom:8px;"></div>
-          <div id="aut-trades" style="max-height:120px;overflow-y:auto;border-top:1px solid #1e293b;padding-top:6px;font-size:11px;color:#cbd5e1;"></div>
-          <div id="aut-rec" style="font-size:11px;color:#38bdf8;margin-top:8px;"></div>
-        </div>
-
-        <div id="research-moat-card" class="card" style="padding:16px;border:1px solid var(--border,#243044);border-radius:10px;background:var(--card,#111827);">
-          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
-            <div style="font-weight:700;font-size:14px;">&#129516; Alt-Data Moat &amp; Trial Registry</div>
-            <span id="trial-count-badge" style="padding:2px 9px;border-radius:999px;font-size:11px;font-weight:700;background:#1e293b;color:#38bdf8;">0 TRIALS</span>
-          </div>
-          <div id="moat-alt-line" style="font-size:12px;color:#cbd5e1;margin-bottom:6px;">Loading DVOL / Hyperliquid / Feature registry...</div>
-          <div id="moat-features" style="font-size:11px;color:#94a3b8;margin-bottom:6px;"></div>
-          <div id="moat-trials" style="max-height:110px;overflow-y:auto;border-top:1px solid #1e293b;padding-top:6px;font-size:11px;color:#cbd5e1;"></div>
-        </div>
-      </div>
+      <button onclick="showPage('watchtower')" style="cursor:pointer;border:1px solid #38bdf8;background:#0f172a;color:#38bdf8;border-radius:6px;padding:5px 12px;font-size:12px;font-weight:600;">Open AI Watchtower Tree &rarr;</button>
     </div>
   
     <div class="stats-row">    
@@ -1349,6 +1305,65 @@ nav {
     </div>
   </div> 
   
+  <!-- 9B. AI WATCHTOWER & FORENSICS PAGE -->
+  <div class="page" id="page-watchtower">
+    <style>
+      .wt-tree details { border: 1px solid var(--border, #243044); border-radius: 8px; background: var(--card, #111827); margin-bottom: 10px; overflow: hidden; }
+      .wt-tree details > summary { list-style: none; cursor: pointer; padding: 11px 14px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; user-select: none; background: rgba(15, 23, 42, 0.65); }
+      .wt-tree details > summary::-webkit-details-marker { display: none; }
+      .wt-tree details > summary:hover { background: rgba(30, 41, 59, 0.75); }
+      .wt-caret { display: inline-block; transition: transform 0.15s ease; font-size: 11px; color: #94a3b8; margin-right: 6px; }
+      .wt-tree details[open] > summary .wt-caret { transform: rotate(90deg); }
+      .wt-body { padding: 12px 16px; border-top: 1px solid #1e293b; font-size: 12px; color: #cbd5e1; }
+      .wt-branch { margin-left: 12px; border-left: 2px solid #334155; padding-left: 12px; margin-top: 8px; }
+      .wt-branch details { background: #0b1220; margin-bottom: 7px; }
+      .wt-branch details > summary { padding: 8px 12px; background: rgba(15, 23, 42, 0.4); font-size: 12px; }
+      .wt-pill { padding: 2px 8px; border-radius: 999px; font-size: 10px; font-weight: 700; letter-spacing: 0.3px; }
+      .wt-ctrl { background: #0f172a; color: #e2e8f0; border: 1px solid #334155; border-radius: 6px; padding: 5px 10px; font-size: 12px; }
+    </style>
+
+    <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;margin-bottom:14px;">
+      <div>
+        <div style="font-size:18px;font-weight:700;">&#128065; AI Watchtower &amp; Forensic Tree</div>
+        <div style="font-size:12px;color:#94a3b8;">Date-grouped, category-structured diagnostics across X01 Ledger, GitHub Workflows, Render Health, Post-Trade Autopsy &amp; Alt-Data Moat</div>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button class="wt-ctrl" style="cursor:pointer;" onclick="window.wtToggleAll(true)">Expand All</button>
+        <button class="wt-ctrl" style="cursor:pointer;" onclick="window.wtToggleAll(false)">Collapse All</button>
+        <button class="wt-ctrl" style="cursor:pointer;border-color:#38bdf8;color:#38bdf8;" onclick="window.loadAiIntelligencePanel()">Refresh Telemetry</button>
+      </div>
+    </div>
+
+    <!-- Filter & Sort Toolbar -->
+    <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;padding:12px;margin-bottom:14px;border:1px solid var(--border,#243044);border-radius:10px;background:var(--card,#111827);">
+      <select id="wt-filter-sev" class="wt-ctrl" onchange="window.renderWatchtowerTree()">
+        <option value="ALL">Severity: All</option>
+        <option value="CRITICAL">CRITICAL Only</option>
+        <option value="WARN">WARN Only</option>
+        <option value="OK">OK Only</option>
+      </select>
+      <select id="wt-filter-cat" class="wt-ctrl" onchange="window.renderWatchtowerTree()">
+        <option value="ALL">Category: All</option>
+        <option value="LEDGER">1. X01 Ledger &amp; Risk Gate</option>
+        <option value="PIPELINES">2. Pipelines &amp; Alt-Data Moat</option>
+        <option value="RENDER">3. Render Dashboard</option>
+        <option value="AUTOPSY">4. Post-Trade Forensic Autopsy</option>
+        <option value="RESEARCH">5. Alt-Data &amp; Trial Registry</option>
+      </select>
+      <select id="wt-sort-order" class="wt-ctrl" onchange="window.renderWatchtowerTree()">
+        <option value="DESC">Sort: Newest Date First</option>
+        <option value="ASC">Sort: Oldest Date First</option>
+      </select>
+      <input id="wt-search" class="wt-ctrl" type="text" placeholder="Search intent ID, coin, workflow, error..." oninput="window.renderWatchtowerTree()" style="flex:1;min-width:200px;" />
+      <span id="wt-count-label" style="font-size:11px;color:#94a3b8;">0 runs</span>
+    </div>
+
+    <!-- Collapsible Tree Container -->
+    <div id="wt-tree-root" class="wt-tree">
+      <div style="padding:20px;text-align:center;color:#94a3b8;">Loading Watchtower telemetry tree...</div>
+    </div>
+  </div>
+
   <!-- 10. MODEL HEALTH PAGE -->
   <div class="page" id="page-modelhealth">
     <div class="stats-row">
@@ -3790,178 +3805,292 @@ setInterval(() => {
 </script>
 
 <script>
-window._fmtIstUtc = function(iso) {
-  if (!iso) return 'pending';
+window._wtState = { runs: [], latestEye: null, autopsy: null, research: null };
+
+window._esc = function(s) {
+  return String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+};
+
+window._fmtIstParts = function(iso) {
+  if (!iso) return { dateKey: 'Unknown Date', full: 'pending' };
   const dt = new Date(iso);
-  if (isNaN(dt.getTime())) return iso;
+  if (isNaN(dt.getTime())) return { dateKey: String(iso).slice(0, 10), full: String(iso) };
   const pad = n => String(n).padStart(2, '0');
   const ist = new Date(dt.getTime() + 330 * 60000);
-  const istStr = `${ist.getUTCFullYear()}-${pad(ist.getUTCMonth()+1)}-${pad(ist.getUTCDate())} ${pad(ist.getUTCHours())}:${pad(ist.getUTCMinutes())} IST`;
-  const utcStr = `${pad(dt.getUTCHours())}:${pad(dt.getUTCMinutes())} UTC`;
-  return `${istStr} (${utcStr})`;
+  const dateKey = `${ist.getUTCFullYear()}-${pad(ist.getUTCMonth()+1)}-${pad(ist.getUTCDate())}`;
+  const timeIst = `${pad(ist.getUTCHours())}:${pad(ist.getUTCMinutes())} IST`;
+  const timeUtc = `${pad(dt.getUTCHours())}:${pad(dt.getUTCMinutes())} UTC`;
+  return { dateKey, full: `${dateKey} ${timeIst} (${timeUtc})` };
+};
+
+window._sevStyle = function(sev) {
+  const s = String(sev || 'PENDING').toUpperCase();
+  const map = {
+    CRITICAL: 'background:#7f1d1d;color:#fca5a5;',
+    WARN: 'background:#78350f;color:#fcd34d;',
+    OK: 'background:#064e3b;color:#6ee7b7;',
+    NONE: 'background:#064e3b;color:#6ee7b7;',
+    PENDING: 'background:#1e293b;color:#94a3b8;'
+  };
+  return map[s] || map.PENDING;
+};
+
+window.wtToggleAll = function(openState) {
+  document.querySelectorAll('#wt-tree-root details').forEach(d => { d.open = !!openState; });
+};
+
+window.renderWatchtowerTree = function() {
+  const root = document.getElementById('wt-tree-root');
+  if (!root) return;
+
+  const sevFilter = (document.getElementById('wt-filter-sev')?.value || 'ALL').toUpperCase();
+  const catFilter = (document.getElementById('wt-filter-cat')?.value || 'ALL').toUpperCase();
+  const sortOrder = (document.getElementById('wt-sort-order')?.value || 'DESC').toUpperCase();
+  const q = (document.getElementById('wt-search')?.value || '').trim().toLowerCase();
+
+  let runs = Array.isArray(window._wtState.runs) ? [...window._wtState.runs] : [];
+  if (!runs.length && window._wtState.latestEye && window._wtState.latestEye.verdict) {
+    const v = window._wtState.latestEye.verdict;
+    const t = window._wtState.latestEye.telemetry || {};
+    runs = [{
+      timestamp_utc: t.timestamp_utc || '',
+      severity: v.severity || 'PENDING',
+      summary: v.summary || '',
+      issues: v.issues || [],
+      recommended_action: v.recommended_action || '',
+      judge_mode: v.judge_mode || 'n/a',
+      agent_a_ledger: t.agent_a_ledger || {},
+      agent_b_workflows: t.agent_b_workflows || {},
+      agent_c_render: t.agent_c_render || {}
+    }];
+  }
+
+  runs = runs.filter(r => {
+    const sev = String(r.severity || 'OK').toUpperCase();
+    if (sevFilter !== 'ALL' && sev !== sevFilter) return false;
+    if (q) {
+      const hay = JSON.stringify(r).toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  runs.sort((a, b) => {
+    const ta = Date.parse(a.timestamp_utc || '') || 0;
+    const tb = Date.parse(b.timestamp_utc || '') || 0;
+    return sortOrder === 'ASC' ? (ta - tb) : (tb - ta);
+  });
+
+  const lbl = document.getElementById('wt-count-label');
+  if (lbl) lbl.textContent = `${runs.length} run${runs.length === 1 ? '' : 's'} shown`;
+
+  const groups = new Map();
+  for (const r of runs) {
+    const { dateKey } = window._fmtIstParts(r.timestamp_utc);
+    if (!groups.has(dateKey)) groups.set(dateKey, []);
+    groups.get(dateKey).push(r);
+  }
+
+  const aut = window._wtState.autopsy || {};
+  const res = window._wtState.research || {};
+  let html = '';
+
+  if (catFilter === 'ALL' || catFilter === 'AUTOPSY' || catFilter === 'RESEARCH') {
+    const aSum = aut.summary || {};
+    const aTrades = aut.trades || [];
+    const dom = aSum.dominant_failure_mode || 'NONE';
+    const bCounts = Object.entries(aSum.bucket_counts || {}).map(([k,v]) => `${k}: ${v}`).join(' | ') || 'No closed trades analyzed';
+    const trials = res.latest_trials || [];
+    const feats = (res.features || []).map(f => f.feature_id).join(', ') || 'none';
+    const altCtx = aut.alt_data_context || {};
+
+    html += `<details open>
+      <summary>
+        <div><span class="wt-caret">&#9654;</span><b>&#128300; Live Post-Trade Forensic Autopsy &amp; Alt-Data Moat</b></div>
+        <div style="display:flex;gap:8px;align-items:center;">
+          <span class="wt-pill" style="${window._sevStyle(dom)}">FAILURE MODE: ${window._esc(dom)}</span>
+          <span class="wt-pill" style="background:#1e293b;color:#38bdf8;">${window._esc(res.total_trials || 0)} TRIALS</span>
+        </div>
+      </summary>
+      <div class="wt-body">
+        <div class="wt-branch">
+          ${(catFilter === 'ALL' || catFilter === 'AUTOPSY') ? `
+          <details open>
+            <summary>
+              <div><span class="wt-caret">&#9654;</span><b>4. Post-Trade Forensic Autopsy (Read-Only)</b> &mdash; <span style="color:#94a3b8;">${window._esc(aSum.headline || 'Awaiting run')}</span></div>
+              <span class="wt-pill" style="background:#0f172a;color:#94a3b8;">${window._esc(aSum.engine || 'n/a')}</span>
+            </summary>
+            <div class="wt-body">
+              <div style="margin-bottom:6px;"><b>Buckets:</b> <code>${window._esc(bCounts)}</code></div>
+              ${aTrades.length ? aTrades.map(t => `<div style="padding:4px 0;border-top:1px solid #1e293b;"><code>${window._esc(t.intent_id)}</code> &bull; <b>${window._esc(t.instrument_id)}</b> (${window._esc(t.side)}) &rarr; <b>${window._esc(t.root_cause)}</b> <span style="color:#94a3b8;">&mdash; ${window._esc(t.note || '')}</span></div>`).join('') : '<div>No closed trades logged yet.</div>'}
+              ${aSum.research_recommendation ? `<div style="margin-top:8px;color:#38bdf8;"><b>Offline Research Next:</b> ${window._esc(aSum.research_recommendation)}</div>` : ''}
+            </div>
+          </details>` : ''}
+
+          ${(catFilter === 'ALL' || catFilter === 'RESEARCH') ? `
+          <details open>
+            <summary>
+              <div><span class="wt-caret">&#9654;</span><b>5. Alt-Data Moat &amp; Evolutionary Trial Registry</b> &mdash; <span style="color:#94a3b8;">BTC DVOL: ${window._esc(altCtx.btc_dvol ?? 'synced')} | ETH DVOL: ${window._esc(altCtx.eth_dvol ?? 'synced')}</span></div>
+              <span class="wt-pill" style="background:#0f172a;color:#38bdf8;">${(res.features || []).length} FEATURES</span>
+            </summary>
+            <div class="wt-body">
+              <div style="margin-bottom:6px;"><b>Latest Snapshot:</b> <code>${window._esc(altCtx.snapshot_file || (res.alt_data_archive || {}).latest_snapshot || 'pending')}</code> &nbsp;|&nbsp; <b>Features:</b> <code>${window._esc(feats)}</code></div>
+              ${trials.length ? trials.slice().reverse().map(tr => `<div style="padding:4px 0;border-top:1px solid #1e293b;"><code>${window._esc(tr.trial_id)}</code> &bull; <b>${window._esc(tr.status)}</b>: ${window._esc(tr.hypothesis || '')}</div>`).join('') : '<div>No offline trials logged yet.</div>'}
+            </div>
+          </details>` : ''}
+        </div>
+      </div>
+    </details>`;
+  }
+
+  if (!groups.size) {
+    html += `<div style="padding:24px;text-align:center;border:1px dashed #334155;border-radius:8px;color:#94a3b8;">No Watchtower runs match the selected filters.</div>`;
+    root.innerHTML = html;
+    return;
+  }
+
+  let dateIdx = 0;
+  for (const [dateKey, dayRuns] of groups.entries()) {
+    const critCount = dayRuns.filter(x => String(x.severity).toUpperCase() === 'CRITICAL').length;
+    const warnCount = dayRuns.filter(x => String(x.severity).toUpperCase() === 'WARN').length;
+    const dayBadge = critCount > 0
+      ? `<span class="wt-pill" style="${window._sevStyle('CRITICAL')}">${critCount} CRITICAL</span>`
+      : (warnCount > 0
+        ? `<span class="wt-pill" style="${window._sevStyle('WARN')}">${warnCount} WARN</span>`
+        : `<span class="wt-pill" style="${window._sevStyle('OK')}">ALL OK</span>`);
+
+    html += `<details ${dateIdx === 0 ? 'open' : ''}>
+      <summary>
+        <div><span class="wt-caret">&#9654;</span><b>&#128197; ${window._esc(dateKey)} (IST)</b> &mdash; <span style="color:#94a3b8;">${dayRuns.length} Watchtower scan${dayRuns.length === 1 ? '' : 's'}</span></div>
+        <div>${dayBadge}</div>
+      </summary>
+      <div class="wt-body">
+        <div class="wt-branch">`;
+
+    dayRuns.forEach((run, rIdx) => {
+      const { full } = window._fmtIstParts(run.timestamp_utc);
+      const sev = String(run.severity || 'OK').toUpperCase();
+      const issues = Array.isArray(run.issues) ? run.issues : [];
+      const l = run.agent_a_ledger || {};
+      const w = run.agent_b_workflows || {};
+      const rnd = run.agent_c_render || {};
+      const unprotList = Array.isArray(l.unprotected_intent_details) ? l.unprotected_intent_details : [];
+      const wfRuns = w.latest_workflow_runs || {};
+      const wfNames = Object.keys(wfRuns);
+      const arch = w.alt_data_archive || {};
+
+      html += `<details ${(dateIdx === 0 && rIdx === 0) ? 'open' : ''}>
+        <summary>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span class="wt-caret">&#9654;</span>
+            <span class="wt-pill" style="${window._sevStyle(sev)}">${window._esc(sev)}</span>
+            <b>${window._esc(full)}</b>
+            <span style="color:#94a3b8;">&mdash; ${window._esc((run.summary || '').slice(0, 110))}${(run.summary || '').length > 110 ? '...' : ''}</span>
+          </div>
+          <span style="font-size:11px;color:#64748b;">${issues.length} issue${issues.length === 1 ? '' : 's'} &bull; ${window._esc(run.judge_mode || '')}</span>
+        </summary>
+        <div class="wt-body">
+          <div style="margin-bottom:8px;line-height:1.5;">
+            <div><b>&#129504; AI Synthesis:</b> ${window._esc(run.summary || 'None')}</div>
+            <div style="margin-top:4px;"><b>&#127919; Recommended Action:</b> <code style="color:#38bdf8;">${window._esc(run.recommended_action || 'None required.')}</code></div>
+          </div>
+
+          ${issues.length ? `<div style="margin-bottom:10px;padding:8px 10px;border-radius:6px;background:rgba(127,29,29,0.22);border:1px solid rgba(248,113,113,0.3);">
+            <div style="font-weight:700;color:#fca5a5;margin-bottom:4px;">Flagged Issues (${issues.length}):</div>
+            <ul style="margin:0;padding-left:18px;line-height:1.55;">${issues.map(iss => `<li>${window._esc(iss)}</li>`).join('')}</ul>
+          </div>` : ''}
+
+          <div class="wt-branch">
+            ${(catFilter === 'ALL' || catFilter === 'LEDGER') ? `
+            <details ${unprotList.length || (l.admission_gate_blocking_intents > 0) || (l.flat_unexplained_count > 0) ? 'open' : ''}>
+              <summary>
+                <div><span class="wt-caret">&#9654;</span><b>1. X01 Ledger &amp; Risk Gate</b></div>
+                <span style="color:#94a3b8;">Blocks: ${l.admission_gate_blocking_intents ?? 0} | Unprotected: ${l.unprotected_open_entries ?? 0} | Unexplained: ${l.flat_unexplained_count ?? 0}</span>
+              </summary>
+              <div class="wt-body">
+                <div>24h Intents Updated: <code>${l.intents_updated_24h ?? 0}</code> &nbsp;|&nbsp; Hours Since Last Update: <code>${l.hours_since_last_intent_update ?? 'n/a'}</code></div>
+                ${unprotList.length ? `<div style="margin-top:6px;"><b>Unprotected Open Entries:</b>${unprotList.map(u => `<div style="margin-top:3px;"><code>${window._esc(u.intent_id)}</code> &bull; ${window._esc(u.instrument_id)} ${window._esc(u.side)} qty=<code>${window._esc(u.filled_quantity)}</code> state=<code>${window._esc(u.state)}</code> protection=<code>${window._esc(u.protection_state)}</code></div>`).join('')}</div>` : ''}
+              </div>
+            </details>` : ''}
+
+            ${(catFilter === 'ALL' || catFilter === 'PIPELINES') ? `
+            <details>
+              <summary>
+                <div><span class="wt-caret">&#9654;</span><b>2. Pipelines &amp; Alt-Data Moat</b></div>
+                <span style="color:#94a3b8;">Archive: ${window._esc(arch.latest_snapshot || 'none')} | Workflows tracked: ${wfNames.length}</span>
+              </summary>
+              <div class="wt-body">
+                <div style="margin-bottom:6px;"><b>Daily Archive:</b> <code>${window._esc(arch.latest_snapshot || 'none')}</code> (today_present=<code>${window._esc(arch.today_present)}</code>, total=<code>${window._esc(arch.total_snapshots ?? 0)}</code>)</div>
+                ${wfNames.length ? wfNames.map(name => {
+                  const info = wfRuns[name] || {};
+                  const conc = info.conclusion || info.status || 'unknown';
+                  const col = conc === 'failure' ? '#fca5a5' : (conc === 'success' ? '#6ee7b7' : '#fcd34d');
+                  return `<div style="padding:2px 0;">&bull; <span style="color:${col};font-weight:700;">[${window._esc(conc.toUpperCase())}]</span> ${window._esc(name)} <span style="color:#64748b;">(run #${window._esc(info.run_number ?? '?')}, ${window._esc(info.created_at || '')})</span></div>`;
+                }).join('') : '<div>No GitHub workflow breakdown attached.</div>'}
+              </div>
+            </details>` : ''}
+
+            ${(catFilter === 'ALL' || catFilter === 'RENDER') ? `
+            <details>
+              <summary>
+                <div><span class="wt-caret">&#9654;</span><b>3. Render Dashboard Health</b></div>
+                <span style="color:#94a3b8;">HTTP ${window._esc(rnd.http_status ?? 'N/A')}</span>
+              </summary>
+              <div class="wt-body">
+                <div>Endpoint: <code>${window._esc(rnd.url || '/health')}</code> &nbsp;|&nbsp; Status: <code>HTTP ${window._esc(rnd.http_status ?? 'N/A')}</code></div>
+                <div style="margin-top:4px;color:#94a3b8;">Snippet: <code>${window._esc(rnd.snippet || '')}</code></div>
+              </div>
+            </details>` : ''}
+          </div>
+        </div>
+      </details>`;
+    });
+
+    html += `</div></div></details>`;
+    dateIdx++;
+  }
+
+  root.innerHTML = html;
 };
 
 window.loadAiIntelligencePanel = async function() {
   try {
-    const r = await fetch('/api/eye-report', { credentials: 'same-origin' });
-    if (r.ok) {
-      const d = await r.json();
-      const v = (d && d.verdict) || {};
-      const t = (d && d.telemetry) || {};
-      const l = t.agent_a_ledger || {};
-      const w = t.agent_b_workflows || {};
-      const rnd = t.agent_c_render || {};
-      const sev = (v.severity || 'PENDING').toUpperCase();
-      const colors = { OK: ['#064e3b', '#6ee7b7'], WARN: ['#78350f', '#fcd34d'], CRITICAL: ['#7f1d1d', '#fca5a5'], PENDING: ['#1e293b', '#94a3b8'] };
-      const [bg, fg] = colors[sev] || colors.PENDING;
-      const b = document.getElementById('eye-sev-badge');
-      if (b) { b.textContent = sev; b.style.background = bg; b.style.color = fg; }
-      const tm = document.getElementById('eye-time');
-      if (tm) tm.textContent = window._fmtIstUtc(t.timestamp_utc);
-      const eng = document.getElementById('eye-engine');
-      if (eng) eng.textContent = v.judge_mode || 'n/a';
+    const [rEye, rHist, rAut, rRes] = await Promise.all([
+      fetch('/api/eye-report', { credentials: 'same-origin' }),
+      fetch('/api/eye-history', { credentials: 'same-origin' }),
+      fetch('/api/autopsy-report', { credentials: 'same-origin' }),
+      fetch('/api/ai-research-state', { credentials: 'same-origin' })
+    ]);
 
-      const secL = document.getElementById('eye-sec-ledger');
-      if (secL) {
-        if (l.status === 'ERROR') {
-          secL.innerHTML = `&bull; Error: <code style="color:#fca5a5;">${(l.reason || 'unknown').slice(0, 140)}</code>`;
-        } else if (l.status === 'SKIPPED') {
-          secL.innerHTML = `&bull; Status: <code>SKIPPED (X01_LEDGER_READER_DSN unset)</code>`;
-        } else if (l.status) {
-          const c = l.cusum_drift || {};
-          const cTxt = c.decay_alert
-            ? `ALERT (neg=${c.cusum_neg} / thr=${c.threshold})`
-            : `Healthy (neg=${Number(c.cusum_neg || 0).toFixed(2)} / thr=${Number(c.threshold || 0).toFixed(2)})`;
-          secL.innerHTML =
-            `&bull; Gate Blocking Intents: <code>${l.admission_gate_blocking_intents ?? 0}</code> | FLAT_UNEXPLAINED: <code>${l.flat_unexplained_count ?? 0}</code><br>` +
-            `&bull; Unprotected Entries: <code>${l.unprotected_open_entries ?? 0}</code> | 24h Intents: <code>${l.intents_updated_24h ?? 0}</code><br>` +
-            `&bull; CUSUM Signal Decay: <code>${cTxt}</code>`;
-        }
-      }
-
-      const secP = document.getElementById('eye-sec-pipelines');
-      if (secP) {
-        const runs = w.latest_workflow_runs || {};
-        const names = Object.keys(runs);
-        let wfLine = 'Checked via Actions';
-        if (names.length) {
-          const failed = names.filter(k => runs[k].conclusion === 'failure');
-          const shortNames = names.slice(0, 4).map(k => k.replace(/^CryptoBot AI\s*[?\-??]+\s*/i, '')).join(', ');
-          wfLine = `${names.length - failed.length}/${names.length} passing (${shortNames})`;
-        } else if (w.github_api) {
-          wfLine = String(w.github_api);
-        }
-        const arch = w.alt_data_archive || {};
-        const archName = arch.latest_snapshot || 'none';
-        const archState = arch.today_present ? 'Saved' : `total=${arch.total_snapshots || 0}`;
-        secP.innerHTML =
-          `&bull; Workflows: <code>${wfLine}</code><br>` +
-          `&bull; Daily Archive: <code>${archName}</code> (<code>${archState}</code>)`;
-      }
-
-      const secR = document.getElementById('eye-sec-render');
-      if (secR) {
-        const code = rnd.http_status ?? 'N/A';
-        secR.innerHTML = `&bull; Health Probe: <code>HTTP ${code} ${code === 200 ? 'OK' : 'CHECK'}</code>`;
-      }
-
-      const s = document.getElementById('eye-summary');
-      if (s) s.textContent = v.summary || 'No watchtower report yet.';
-      const act = document.getElementById('eye-action');
-      if (act) act.textContent = v.recommended_action || 'None required.';
+    if (rEye.ok) window._wtState.latestEye = await rEye.json();
+    if (rHist.ok) {
+      const hd = await rHist.json();
+      window._wtState.runs = Array.isArray(hd.runs) ? hd.runs : [];
     }
-  } catch (e) { console.warn('Eye load error', e); }
+    if (rAut.ok) window._wtState.autopsy = await rAut.json();
+    if (rRes.ok) window._wtState.research = await rRes.json();
 
-  try {
-    const r2 = await fetch('/api/autopsy-report', { credentials: 'same-origin' });
-    if (r2.ok) {
-      const d = await r2.json();
-      const s = (d && d.summary) || {};
-      const trades = (d && d.trades) || [];
-      const dom = s.dominant_failure_mode || 'NONE';
-      const db = document.getElementById('aut-dom-badge');
-      if (db) {
-        db.textContent = dom;
-        db.style.background = (dom === 'NONE') ? '#064e3b' : '#78350f';
-        db.style.color = (dom === 'NONE') ? '#6ee7b7' : '#fcd34d';
-      }
-      const hl = document.getElementById('aut-headline');
-      if (hl) hl.textContent = s.headline || 'No autopsy report yet.';
-      const b = s.bucket_counts || {};
-      const bEl = document.getElementById('aut-buckets');
-      if (bEl) {
-        const bStr = Object.keys(b).map(k => `${k}: ${b[k]}`).join(' | ') || 'No closed trades analyzed yet';
-        bEl.textContent = `Analyzed: ${s.trades_analyzed || 0} | ${bStr}`;
-      }
-      const tEl = document.getElementById('aut-trades');
-      if (tEl) {
-        tEl.innerHTML = trades.length
-          ? trades.slice(0, 6).map(x => `<div style="margin-bottom:4px;"><code>${x.instrument_id}</code> ${x.side} &rarr; <b>${x.root_cause}</b> <span style="color:#64748b;">(${x.note || ''})</span></div>`).join('')
-          : 'No closed trades logged yet.';
-      }
-      const rec = document.getElementById('aut-rec');
-      if (rec) rec.textContent = s.research_recommendation ? ('Offline Research Next: ' + s.research_recommendation) : '';
-    }
-  } catch (e) { console.warn('Autopsy load error', e); }
-
-  try {
-    const r3 = await fetch('/api/ai-research-state', { credentials: 'same-origin' });
-    if (r3.ok) {
-      const d = await r3.json();
-      const tb = document.getElementById('trial-count-badge');
-      if (tb) tb.textContent = `${d.total_trials || 0} TRIALS`;
-      const alt = d.alt_data_context || {};
-      const arch = d.alt_data_archive || {};
-      const altLine = document.getElementById('moat-alt-line');
-      if (altLine) {
-        const snap = alt.snapshot_file || arch.latest_snapshot || 'pending';
-        const dvol = (alt.btc_dvol !== undefined && alt.btc_dvol !== null) ? `BTC DVOL: ${alt.btc_dvol}` : 'DVOL: synced via archive';
-        altLine.textContent = `Archive: ${snap} | ${dvol}`;
-      }
-      const fEl = document.getElementById('moat-features');
-      if (fEl) {
-        const feats = (d.features || []).map(f => f.feature_id).join(', ') || 'none';
-        fEl.textContent = `Registered Features (${(d.features || []).length}): ${feats}`;
-      }
-      const trEl = document.getElementById('moat-trials');
-      if (trEl) {
-        const trs = d.latest_trials || [];
-        trEl.innerHTML = trs.length
-          ? trs.slice().reverse().map(t => `<div style="margin-bottom:4px;"><code>${t.trial_id}</code> <b>${t.status}</b> &mdash; <span style="color:#94a3b8;">${(t.hypothesis || '').slice(0, 95)}</span></div>`).join('')
-          : 'No offline evolutionary trials logged yet.';
+    const v = (window._wtState.latestEye && window._wtState.latestEye.verdict) || {};
+    const sev = String(v.severity || 'PENDING').toUpperCase();
+    const b = document.getElementById('intel-eye-badge');
+    if (b) { b.textContent = sev; b.setAttribute('style', `padding:2px 9px;border-radius:999px;font-size:11px;font-weight:700;${window._sevStyle(sev)}`); }
+    const snip = document.getElementById('intel-eye-snippet');
+    if (snip) snip.textContent = v.summary || 'Awaiting first Watchtower run.';
+    const navBadge = document.getElementById('watchtowerBadge');
+    if (navBadge) {
+      if (sev === 'CRITICAL' || sev === 'WARN') {
+        navBadge.style.display = 'inline-block';
+        navBadge.textContent = sev === 'CRITICAL' ? '!' : 'W';
+      } else {
+        navBadge.style.display = 'none';
       }
     }
-  } catch (e) { console.warn('Research state load error', e); }
+
+    window.renderWatchtowerTree();
+  } catch (e) {
+    console.warn('AI Watchtower load error', e);
+  }
 };
 document.addEventListener('DOMContentLoaded', () => { window.loadAiIntelligencePanel(); });
-
-window._checkDashboardDeploy = async function() {
-  try {
-    const r = await fetch('/api/version?t=' + Date.now(), { credentials: 'same-origin', cache: 'no-store' });
-    if (!r.ok) return;
-    const { build_id } = await r.json();
-    if (!build_id) return;
-    const prev = localStorage.getItem('cb_build_id');
-    if (prev && prev !== build_id) {
-      localStorage.setItem('cb_build_id', build_id);
-      if ('caches' in window) {
-        const keys = await caches.keys();
-        await Promise.all(keys.map(k => caches.delete(k)));
-      }
-      if ('serviceWorker' in navigator) {
-        const regs = await navigator.serviceWorker.getRegistrations();
-        await Promise.all(regs.map(reg => reg.unregister()));
-      }
-      window.location.reload();
-      return;
-    }
-    localStorage.setItem('cb_build_id', build_id);
-  } catch (e) {}
-};
-document.addEventListener('DOMContentLoaded', () => {
-  window._checkDashboardDeploy();
-  setInterval(window._checkDashboardDeploy, 60000);
-});
-
 </script>
 </body>
