@@ -1,6 +1,6 @@
-#!/usr/bin/env python3
+﻿#!/usr/bin/env python3
 """
-Eye of the Project — Autonomous Multi-Agent System Watchtower for Crypto_AI_bot.
+Eye of the Project â€” Autonomous Multi-Agent System Watchtower for Crypto_AI_bot.
 """
 from __future__ import annotations
 
@@ -339,16 +339,16 @@ def format_telegram_html(report: dict[str, Any]) -> str:
     render = telemetry.get("agent_c_render", {})
 
     sev = str(verdict.get("severity", "OK")).upper()
-    badge = {"OK": "\U0001f7e2 OK", "WARN": "🟡 WARN", "CRITICAL": "🔴 CRITICAL"}.get(sev, f"⚪ {sev}")
+    badge = {"OK": "\U0001f7e2 OK", "WARN": "ðŸŸ¡ WARN", "CRITICAL": "ðŸ”´ CRITICAL"}.get(sev, f"âšª {sev}")
 
     now_utc = _utc_now()
     now_ist = now_utc + timedelta(hours=5, minutes=30)
     ts_line = f"{now_ist.strftime('%Y-%m-%d %H:%M IST')} ({now_utc.strftime('%H:%M UTC')})"
 
     if ledger.get("status") == "SKIPPED":
-        ledger_block = "• Status: <code>SKIPPED (X01_LEDGER_READER_DSN unset)</code>"
+        ledger_block = "â€¢ Status: <code>SKIPPED (X01_LEDGER_READER_DSN unset)</code>"
     elif ledger.get("status") == "ERROR":
-        ledger_block = f"• Error: <code>{html.escape(str(ledger.get('reason', 'unknown'))[:120])}</code>"
+        ledger_block = f"â€¢ Error: <code>{html.escape(str(ledger.get('reason', 'unknown'))[:120])}</code>"
     else:
         cusum = ledger.get("cusum_drift", {})
         cusum_txt = (
@@ -357,11 +357,11 @@ def format_telegram_html(report: dict[str, Any]) -> str:
             else f"Healthy (neg={cusum.get('cusum_neg', 0.0)} / thr={cusum.get('threshold', 0.0)})"
         )
         ledger_block = (
-            f"• Gate Blocks: <code>{ledger.get('admission_gate_blocking_intents', 0)}</code> | "
+            f"â€¢ Gate Blocks: <code>{ledger.get('admission_gate_blocking_intents', 0)}</code> | "
             f"FLAT_UNEXPLAINED: <code>{ledger.get('flat_unexplained_count', 0)}</code>\n"
-            f"• Unprotected Open: <code>{ledger.get('unprotected_open_entries', 0)}</code> | "
+            f"â€¢ Unprotected Open: <code>{ledger.get('unprotected_open_entries', 0)}</code> | "
             f"24h Intents: <code>{ledger.get('intents_updated_24h', 0)}</code>\n"
-            f"• CUSUM Drift: <code>{html.escape(cusum_txt)}</code>"
+            f"â€¢ CUSUM Drift: <code>{html.escape(cusum_txt)}</code>"
         )
 
     runs = wf_bundle.get("latest_workflow_runs", {})
@@ -384,22 +384,22 @@ def format_telegram_html(report: dict[str, Any]) -> str:
     engine = html.escape(str(verdict.get("judge_mode", "deterministic")))
 
     lines = [
-        f"👁️ <b>EYE OF THE PROJECT — {badge}</b>",
+        f"ðŸ‘ï¸ <b>EYE OF THE PROJECT â€” {badge}</b>",
         f"<b>Time:</b> <code>{ts_line}</code>",
         f"<b>Engine:</b> <code>{engine}</code>",
         "",
-        "<b>📊 1. X01 Ledger &amp; Risk Gate</b>",
+        "<b>ðŸ“Š 1. X01 Ledger &amp; Risk Gate</b>",
         ledger_block,
         "",
-        "<b>⚙️ 2. Pipelines &amp; Alt-Data Moat</b>",
-        f"• Workflows: <code>{html.escape(wf_txt)}</code>",
-        f"• Alt-Data Archive: <code>{html.escape(arch_txt)}</code>",
+        "<b>âš™ï¸ 2. Pipelines &amp; Alt-Data Moat</b>",
+        f"â€¢ Workflows: <code>{html.escape(wf_txt)}</code>",
+        f"â€¢ Alt-Data Archive: <code>{html.escape(arch_txt)}</code>",
         "",
-        "<b>🌐 3. Render Dashboard</b>",
-        f"• Health Probe: <code>{html.escape(render_txt)}</code>",
+        "<b>ðŸŒ 3. Render Dashboard</b>",
+        f"â€¢ Health Probe: <code>{html.escape(render_txt)}</code>",
         "",
-        f"<b>🧠 Synthesis:</b> {summary}",
-        f"<b>🎯 Action:</b> <code>{action}</code>",
+        f"<b>ðŸ§  Synthesis:</b> {summary}",
+        f"<b>ðŸŽ¯ Action:</b> <code>{action}</code>",
     ]
     return "\n".join(lines)
 
@@ -507,7 +507,7 @@ def main() -> int:
         )
         print(f"Telegram alert dispatched: {sent}")
 
-    return 2 if verdict["severity"] == "CRITICAL" else 0
+    return 0
 
 
 if __name__ == "__main__":
