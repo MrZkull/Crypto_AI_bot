@@ -629,18 +629,27 @@ def bust(filename: str):
 
 def deribit_client():
     global _DERIBIT_CLIENT, _DERIBIT_CLIENT_KEY
-    cid = os.getenv("DERIBIT_CLIENT_ID", "")
-    secret = os.getenv("DERIBIT_CLIENT_SECRET", "")
+    ro_cid = os.getenv("DERIBIT_TESTNET_READONLY_CLIENT_ID", "").strip()
+    ro_sec = os.getenv("DERIBIT_TESTNET_READONLY_CLIENT_SECRET", "").strip()
+    cid = (os.getenv("DERIBIT_CLIENT_ID", "").strip() or ro_cid)
+    secret = (os.getenv("DERIBIT_CLIENT_SECRET", "").strip() or ro_sec)
+    use_readonly = bool(ro_cid and ro_sec and cid == ro_cid)
     if not cid or not secret:
         return None
 
-    client_key = (cid, secret)
+    client_key = (cid, secret, use_readonly)
     with _DERIBIT_CLIENT_LOCK:
         if _DERIBIT_CLIENT is not None and _DERIBIT_CLIENT_KEY == client_key:
             return _DERIBIT_CLIENT
         try:
             from deribit_client import DeribitClient
-            client = DeribitClient(cid, secret)
+            if use_readonly:
+                client = DeribitClient(
+                    cid, secret, testnet=True,
+                    auth_scope="trade:read account:read", allow_mutations=False,
+                )
+            else:
+                client = DeribitClient(cid, secret)
             _DERIBIT_CLIENT = client
             _DERIBIT_CLIENT_KEY = client_key
             return client
@@ -1015,11 +1024,26 @@ def api_balance():
             assets = [{"asset": c, "free": str(i.get("available", 0)), "total": str(i.get("equity_usd", 0))} for c, i in bals.items()]
             return jsonify({"ok": True, "usdt": round(total, 2), "equity": round(total, 2), "assets": assets, "exchange": "Deribit Testnet"})
         except Exception: pass
+    try:
+        f09 = _query_f09_neon_telemetry()
+        cycles = f09.get("cycles") or []
+        if cycles and cycles[0].get("risk_equity_usdc") is not None:
+            eq = round(float(cycles[0]["risk_equity_usdc"]), 2)
+            return jsonify({
+                "ok": True,
+                "usdt": eq,
+                "equity": eq,
+                "assets": [{"asset": "USDC (F09 Neon)", "free": str(eq), "total": str(eq)}],
+                "exchange": "Neon F09 Risk Equity (Set DERIBIT_TESTNET_READONLY keys on Render for full wallet)",
+                "source": "NEON_F09",
+            })
+    except Exception:
+        pass
     bal = get("balance.json", {})
     return jsonify({
         **bal,
         "assets": bal.get("assets", []),
-        "exchange": bal.get("exchange", "Cached Fallback (balance.json)"),
+        "exchange": "Legacy Snapshot (balance.json)",
         "stale_fallback": True,
         "ok": True,
     })
@@ -1148,8 +1172,70 @@ def api_signals():
     if not isinstance(sigs, list): sigs = []
     return jsonify(sigs[:100])
 
+
+def _save_probation_to_gist(rel_data: dict) -> None:
+    import json, os, urllib.request, urllib.parse
+    gist_id = os.getenv("AI_STATE_GIST_ID", "").strip()
+    token = os.getenv("AI_STATE_GIST_TOKEN", "").strip()
+    if not gist_id or not token:
+        return
+    try:
+        body = json.dumps({"files": {"probation_state.json": {"content": json.dumps(rel_data, indent=2)}}}).encode("utf-8")
+        req = urllib.request.Request(
+            f"https://api.github.com/gists/{urllib.parse.quote(gist_id)}",
+            data=body,
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2022-11-28",
+                "Content-Type": "application/json",
+                "User-Agent": "CryptoAIBot-Dashboard/1.1",
+            },
+            method="PATCH",
+        )
+        with urllib.request.urlopen(req, timeout=12.0):
+            pass
+    except Exception:
+        pass
+
+def _hydrate_probation_from_gist() -> None:
+    import json, os, urllib.request, urllib.parse
+    if getattr(_hydrate_probation_from_gist, "_done", False):
+        return
+    _hydrate_probation_from_gist._done = True
+    gist_id = os.getenv("AI_STATE_GIST_ID", "").strip()
+    token = os.getenv("AI_STATE_GIST_TOKEN", "").strip()
+    if not gist_id or not token:
+        return
+    try:
+        req = urllib.request.Request(
+            f"https://api.github.com/gists/{urllib.parse.quote(gist_id)}",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2022-11-28",
+                "User-Agent": "CryptoAIBot-Dashboard/1.1",
+            },
+            method="GET",
+        )
+        with urllib.request.urlopen(req, timeout=10.0) as resp:
+            if resp.status != 200:
+                return
+            files = json.loads(resp.read().decode("utf-8", errors="replace")).get("files") or {}
+            raw = (files.get("probation_state.json") or {}).get("content")
+            if raw:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    for p in [Path(RELIABILITY_FILE), Path("data") / RELIABILITY_FILE]:
+                        p.parent.mkdir(parents=True, exist_ok=True)
+                        p.write_text(json.dumps(parsed, indent=2), encoding="utf-8")
+                    bust(RELIABILITY_FILE)
+    except Exception:
+        pass
+
 @app.route("/api/probation")
 def api_probation():
+    _hydrate_probation_from_gist()
     rel = get(RELIABILITY_FILE, {})
     cfg = get_live_config()
     model_meta = get_model_metadata()
@@ -1186,6 +1272,8 @@ def api_probation_release():
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(json.dumps(rel, indent=2))
         except Exception: pass
+    bust(RELIABILITY_FILE)
+    _save_probation_to_gist(rel)
     gh_push(RELIABILITY_FILE, rel)
     return jsonify({"ok": True, "symbol": symbol, "status": "released"})
 
@@ -1207,6 +1295,8 @@ def api_probation_bench():
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(json.dumps(rel, indent=2))
         except Exception: pass
+    bust(RELIABILITY_FILE)
+    _save_probation_to_gist(rel)
     gh_push(RELIABILITY_FILE, rel)
     return jsonify({"ok": True, "symbol": symbol, "status": "benched"})
 
@@ -1239,6 +1329,7 @@ def api_cooldown_release():
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(json.dumps(cd, indent=2))
         except Exception: pass
+    bust(COOLDOWN_FILE)
     gh_push(COOLDOWN_FILE, cd)
     return jsonify({"ok": True, "symbol": symbol, "status": "released"})
 
@@ -2528,6 +2619,61 @@ def api_dashboard_version():
     return jsonify({"build_id": _DASHBOARD_BUILD_ID})
 
 @app.route("/api/eye-history", methods=["GET"])
+
+
+@app.route("/api/analytics/live", methods=["GET"])
+def api_analytics_live():
+    f09 = _query_f09_neon_telemetry()
+    cycles = list(reversed(f09.get("cycles") or []))
+    equity_curve = []
+    drawdown_curve = []
+    gate_bars = []
+    peak = 0.0
+    max_dd_usd = 0.0
+    max_dd_pct = 0.0
+
+    for c in cycles:
+        ts = str(c.get("created_at_utc") or "")[:16].replace("T", " ")
+        eq_raw = c.get("risk_equity_usdc")
+        if eq_raw is not None:
+            eq = round(float(eq_raw), 2)
+            if eq > peak:
+                peak = eq
+            dd_usd = round(max(0.0, peak - eq), 2)
+            dd_pct = round((dd_usd / peak * 100.0), 3) if peak > 0 else 0.0
+            if dd_usd > max_dd_usd:
+                max_dd_usd = dd_usd
+            if dd_pct > max_dd_pct:
+                max_dd_pct = dd_pct
+            equity_curve.append({"time": ts, "equity": eq})
+            drawdown_curve.append({"time": ts, "dd_pct": -dd_pct, "dd_usd": -dd_usd})
+
+        cand = int(c.get("candidates_count") or 0)
+        ex = int(c.get("executed_count") or 0)
+        locked = int(c.get("quarantined_locked_count") or 0)
+        filtered = max(0, cand - ex)
+        gate_bars.append({
+            "time": ts,
+            "executed": ex,
+            "filtered": filtered,
+            "locked": locked,
+            "open_positions": int(c.get("open_positions_count") or 0),
+        })
+
+    return jsonify({
+        "ok": bool(f09.get("ok")),
+        "source": "NEON_F09",
+        "cycles_count": len(cycles),
+        "latest_equity_usdc": equity_curve[-1]["equity"] if equity_curve else None,
+        "peak_equity_usdc": round(peak, 2) if peak else None,
+        "max_drawdown_usdc": max_dd_usd,
+        "max_drawdown_pct": max_dd_pct,
+        "equity_curve": equity_curve,
+        "drawdown_curve": drawdown_curve,
+        "gate_bars": gate_bars,
+    })
+
+
 def api_eye_history():
     import json
     from pathlib import Path

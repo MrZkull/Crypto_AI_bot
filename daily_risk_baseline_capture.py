@@ -125,7 +125,7 @@ def capture_daily_baseline(
         if getattr(client, "require_execution_gateway", False):
             raise BaselineCaptureError("Baseline service must not instantiate the execution gateway")
 
-        ledger = ledger_factory(database_dsn, sslmode=sslmode, require_writer_fence=True, initialize_schema=True)
+        ledger = ledger_factory(database_dsn, sslmode=sslmode, require_writer_fence=True, initialize_schema=False)
         acquire = getattr(ledger, "acquire_fenced_risk_capture_lease", None)
         if not callable(acquire):
             raise BaselineCaptureError("Ledger lacks the isolated risk-capture lease API")

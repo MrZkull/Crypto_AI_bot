@@ -1231,6 +1231,18 @@ nav {
       <div class="stat-card c-red"><div class="stat-label">Max Drawdown</div><div class="stat-value red" id="q-maxdd">—</div><div class="stat-sub">Peak to Trough</div></div>
     </div>
 
+    <div id="quant-live-toolbar" style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;padding:12px 14px;margin-bottom:14px;border:1px solid var(--border,#243044);border-radius:10px;background:var(--card,#111827);">
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+        <button id="qsrc-neon" onclick="window.setQuantSource('NEON')" style="cursor:pointer;padding:5px 12px;border-radius:6px;font-size:12px;font-weight:700;border:1px solid #10b981;background:#064e3b;color:#6ee7b7;">Live Neon F09</button>
+        <button id="qsrc-legacy" onclick="window.setQuantSource('LEGACY')" style="cursor:pointer;padding:5px 12px;border-radius:6px;font-size:12px;font-weight:600;border:1px solid #334155;background:#0f172a;color:#94a3b8;">Legacy Archive</button>
+        <span id="quant-source-meta" style="font-size:11px;color:#94a3b8;"></span>
+      </div>
+      <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+        <label for="quant-range-slider" style="font-size:11px;color:#94a3b8;">Window:</label>
+        <input id="quant-range-slider" type="range" min="5" max="50" value="50" oninput="window.applyQuantSlider()" style="width:150px;accent-color:#10b981;cursor:pointer;" />
+        <span id="quant-range-label" style="font-size:11px;font-weight:700;color:#e2e8f0;min-width:64px;">All pts</span>
+      </div>
+    </div>
     <div class="panel">
       <div class="panel-header">
         <span class="panel-title">Cumulative Equity Trajectory</span>
@@ -1248,6 +1260,16 @@ nav {
       </div>
       <div class="panel-body">
         <div style="height: 260px;"><canvas id="dailyPnlChart"></canvas></div>
+      </div>
+    </div>
+
+    <div class="panel" id="f09-gate-panel">
+      <div class="panel-header">
+        <span class="panel-title">F09 Shadow Gate &amp; Underwater Drawdown Breakdown</span>
+        <span class="panel-badge" style="color:var(--amber);border-color:var(--amber)">NEON F09 CYCLES</span>
+      </div>
+      <div class="panel-body">
+        <div style="height: 230px;"><canvas id="f09GateChart"></canvas></div>
       </div>
     </div>
   </div>
@@ -4092,5 +4114,101 @@ window.loadAiIntelligencePanel = async function() {
   }
 };
 document.addEventListener('DOMContentLoaded', () => { window.loadAiIntelligencePanel(); });
+</script>
+
+<script>
+window._quantState = { source: 'NEON', liveData: null, gateChart: null };
+
+window.setQuantSource = function(src) {
+  window._quantState.source = src;
+  const bN = document.getElementById('qsrc-neon');
+  const bL = document.getElementById('qsrc-legacy');
+  if (bN && bL) {
+    if (src === 'NEON') {
+      bN.style.cssText = 'cursor:pointer;padding:5px 12px;border-radius:6px;font-size:12px;font-weight:700;border:1px solid #10b981;background:#064e3b;color:#6ee7b7;';
+      bL.style.cssText = 'cursor:pointer;padding:5px 12px;border-radius:6px;font-size:12px;font-weight:600;border:1px solid #334155;background:#0f172a;color:#94a3b8;';
+    } else {
+      bL.style.cssText = 'cursor:pointer;padding:5px 12px;border-radius:6px;font-size:12px;font-weight:700;border:1px solid #38bdf8;background:#0c4a6e;color:#bae6fd;';
+      bN.style.cssText = 'cursor:pointer;padding:5px 12px;border-radius:6px;font-size:12px;font-weight:600;border:1px solid #334155;background:#0f172a;color:#94a3b8;';
+    }
+  }
+  window.applyQuantSlider();
+};
+
+window.renderF09GateChart = function(bars) {
+  const ctx = document.getElementById('f09GateChart')?.getContext('2d');
+  if (!ctx || typeof Chart === 'undefined') return;
+  if (window._quantState.gateChart) window._quantState.gateChart.destroy();
+  const list = bars || [];
+  window._quantState.gateChart = new Chart(ctx, {
+    type: 'bar',
+    data: {
+      labels: list.map(b => b.time),
+      datasets: [
+        { label: 'Executed', data: list.map(b => b.executed), backgroundColor: '#10b981', borderRadius: 3 },
+        { label: 'Screened / Filtered', data: list.map(b => b.filtered), backgroundColor: '#38bdf8', borderRadius: 3 },
+        { label: 'Locked / Quarantined', data: list.map(b => b.locked), backgroundColor: '#f59e0b', borderRadius: 3 }
+      ]
+    },
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      scales: {
+        x: { stacked: true, ticks: { color: '#94a3b8', font: { size: 10 }, maxTicksLimit: 10 }, grid: { color: 'rgba(255,255,255,0.05)' } },
+        y: { stacked: true, ticks: { color: '#94a3b8', font: { size: 11 } }, grid: { color: 'rgba(255,255,255,0.05)' } }
+      },
+      plugins: { legend: { labels: { color: '#cbd5e1', font: { size: 11 } } } }
+    }
+  });
+};
+
+window.applyQuantSlider = function() {
+  const slider = document.getElementById('quant-range-slider');
+  const lbl = document.getElementById('quant-range-label');
+  const meta = document.getElementById('quant-source-meta');
+  const live = window._quantState.liveData;
+
+  if (window._quantState.source === 'NEON' && live && live.ok && (live.equity_curve || []).length) {
+    const pts = live.equity_curve;
+    const bars = live.gate_bars || [];
+    const dd = live.drawdown_curve || [];
+    if (slider) {
+      slider.max = Math.max(5, pts.length);
+      if (Number(slider.value) > Number(slider.max)) slider.value = slider.max;
+    }
+    const n = slider ? Math.min(pts.length, Math.max(2, Number(slider.value))) : pts.length;
+    if (lbl) lbl.textContent = (n >= pts.length) ? `All (${pts.length})` : `Last ${n}`;
+    if (meta) meta.textContent = `Live Neon F09 ? ${live.cycles_count} cycles ? Equity: $${live.latest_equity_usdc ?? '?'} USDC ? Max DD: ${live.max_drawdown_pct ?? 0}%`;
+    if (typeof renderEquityChart === 'function') renderEquityChart(pts.slice(-n));
+    if (typeof renderDailyPnlChart === 'function') {
+      renderDailyPnlChart(dd.slice(-n).map(d => ({ date: d.time, pnl: d.dd_usd })));
+    }
+    window.renderF09GateChart(bars.slice(-n));
+  } else if (typeof allEquityPoints !== 'undefined') {
+    const pts = window._legacyEqBackup || allEquityPoints || [];
+    const pnl = window._legacyPnlBackup || allDailyPnlPoints || [];
+    if (slider) slider.max = Math.max(5, pts.length);
+    const n = slider ? Math.min(pts.length, Math.max(2, Number(slider.value))) : pts.length;
+    if (lbl) lbl.textContent = (n >= pts.length) ? `All (${pts.length})` : `Last ${n}`;
+    if (meta) meta.textContent = 'Legacy Archive (trade_history.json)';
+    if (typeof renderEquityChart === 'function' && pts.length) renderEquityChart(pts.slice(-n));
+    if (typeof renderDailyPnlChart === 'function' && pnl.length) renderDailyPnlChart(pnl.slice(-n));
+  }
+};
+
+window.loadLiveQuantAnalytics = async function() {
+  try {
+    if (!window._legacyEqBackup && typeof allEquityPoints !== 'undefined' && allEquityPoints.length) {
+      window._legacyEqBackup = [...allEquityPoints];
+      window._legacyPnlBackup = [...(allDailyPnlPoints || [])];
+    }
+    const r = await fetch('/api/analytics/live', { credentials: 'same-origin' });
+    if (r.ok) {
+      window._quantState.liveData = await r.json();
+      window.setQuantSource(window._quantState.liveData.ok && (window._quantState.liveData.equity_curve || []).length ? 'NEON' : 'LEGACY');
+    }
+  } catch (e) { console.warn('Live quant load error', e); }
+};
+document.addEventListener('DOMContentLoaded', () => { setTimeout(window.loadLiveQuantAnalytics, 1500); });
 </script>
 </body>
