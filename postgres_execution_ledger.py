@@ -201,10 +201,15 @@ class PostgresExecutionLedger:
                         cur.execute(statement)
                     cur.execute(
                         """SELECT EXISTS (
-                               SELECT 1 FROM information_schema.columns
-                               WHERE table_schema=current_schema()
-                                 AND table_name='run_leases'
-                                 AND column_name='generation'
+                               SELECT 1
+                               FROM pg_catalog.pg_attribute a
+                               JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+                               JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                               WHERE n.nspname = current_schema()
+                                 AND c.relname = 'run_leases'
+                                 AND a.attname = 'generation'
+                                 AND a.attnum > 0
+                                 AND NOT a.attisdropped
                            ) AS generation_column_present"""
                     )
                     generation_row = cur.fetchone()
@@ -217,8 +222,21 @@ class PostgresExecutionLedger:
                     if not row or int(row["version"] or 0) < 2:
                         raise ReliabilityError("Unsupported execution-ledger schema version")
                     cur.execute("""SELECT
-                        (SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='order_intents' AND column_name='required_protection_quantity') AS residual_column,
-                        (SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=current_schema() AND table_name IN ('execution_mutations','execution_mutation_events','execution_protection_links','execution_exit_links')) AS lifecycle_tables
+                        (SELECT COUNT(*)
+                         FROM pg_catalog.pg_attribute a
+                         JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+                         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                         WHERE n.nspname = current_schema()
+                           AND c.relname = 'order_intents'
+                           AND a.attname = 'required_protection_quantity'
+                           AND a.attnum > 0
+                           AND NOT a.attisdropped) AS residual_column,
+                        (SELECT COUNT(*)
+                         FROM pg_catalog.pg_class c
+                         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                         WHERE n.nspname = current_schema()
+                           AND c.relkind IN ('r', 'p')
+                           AND c.relname IN ('execution_mutations','execution_mutation_events','execution_protection_links','execution_exit_links')) AS lifecycle_tables
                     """)
                     extension = cur.fetchone()
                     if not extension or int(extension["residual_column"] or 0) != 1 or int(extension["lifecycle_tables"] or 0) != 4:
@@ -237,10 +255,15 @@ class PostgresExecutionLedger:
                 with conn.cursor() as cur:
                     cur.execute(
                         """SELECT EXISTS (
-                               SELECT 1 FROM information_schema.columns
-                               WHERE table_schema=current_schema()
-                                 AND table_name='run_leases'
-                                 AND column_name='generation'
+                               SELECT 1
+                               FROM pg_catalog.pg_attribute a
+                               JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+                               JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                               WHERE n.nspname = current_schema()
+                                 AND c.relname = 'run_leases'
+                                 AND a.attname = 'generation'
+                                 AND a.attnum > 0
+                                 AND NOT a.attisdropped
                            ) AS generation_column_present"""
                     )
                     generation_row = cur.fetchone()
@@ -253,8 +276,21 @@ class PostgresExecutionLedger:
                     if not row or int(row["version"] or 0) < 2:
                         raise ReliabilityError("Unsupported execution-ledger schema version")
                     cur.execute("""SELECT
-                        (SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='order_intents' AND column_name='required_protection_quantity') AS residual_column,
-                        (SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=current_schema() AND table_name IN ('execution_mutations','execution_mutation_events','execution_protection_links','execution_exit_links')) AS lifecycle_tables
+                        (SELECT COUNT(*)
+                         FROM pg_catalog.pg_attribute a
+                         JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+                         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                         WHERE n.nspname = current_schema()
+                           AND c.relname = 'order_intents'
+                           AND a.attname = 'required_protection_quantity'
+                           AND a.attnum > 0
+                           AND NOT a.attisdropped) AS residual_column,
+                        (SELECT COUNT(*)
+                         FROM pg_catalog.pg_class c
+                         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                         WHERE n.nspname = current_schema()
+                           AND c.relkind IN ('r', 'p')
+                           AND c.relname IN ('execution_mutations','execution_mutation_events','execution_protection_links','execution_exit_links')) AS lifecycle_tables
                     """)
                     extension = cur.fetchone()
                     if not extension or int(extension["residual_column"] or 0) != 1 or int(extension["lifecycle_tables"] or 0) != 4:
