@@ -154,7 +154,7 @@ def test_f09_conformal_probability_gating_and_page_hinkley_helpers():
 
     gate = f09_live._build_default_conformal_gate()
     high_dec = gate.evaluate(0.95)
-    mid_dec = gate.evaluate(0.58)
+    mid_dec = gate.evaluate(0.52)
     low_dec = gate.evaluate(0.20)
 
     assert high_dec.admit is True
