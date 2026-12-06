@@ -279,7 +279,7 @@ class PostgresExecutionLedger:
             with self._connect() as conn:
                 with conn.cursor() as cur:
                     cur.execute(
-                        """COALESCE(
+                        """SELECT COALESCE(
                                (SELECT EXISTS (
                                    SELECT 1
                                    FROM pg_catalog.pg_attribute a
