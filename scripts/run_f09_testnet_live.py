@@ -17,9 +17,6 @@ import os
 import sys
 import uuid
 from datetime import datetime, timezone
-from daily_risk_control import evaluate_daily_risk_guard
-from breakout_contradiction_gate import evaluate_breakout_contradiction
-from conformal_drift_monitor import PageHinkleyDriftDetector, SplitConformalBinaryGate
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
@@ -33,6 +30,10 @@ if str(REPO) not in sys.path:
 _MAIN_REPO = Path(r"D:\ABHI\Ai_Crypto_Bot_brain\Github_clone_Repo\Crypto_AI_bot")
 if _MAIN_REPO.is_dir() and str(_MAIN_REPO) not in sys.path:
     sys.path.append(str(_MAIN_REPO))
+
+from daily_risk_control import evaluate_daily_risk_guard
+from breakout_contradiction_gate import evaluate_breakout_contradiction
+from conformal_drift_monitor import PageHinkleyDriftDetector, SplitConformalBinaryGate
 
 import adaptive_capital_and_cost_gate as accg
 from deribit_alpha_engine import build_deribit_derivatives_features
