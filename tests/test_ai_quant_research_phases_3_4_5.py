@@ -24,9 +24,9 @@ def test_split_conformal_binary_gate_admits_high_confidence_and_abstains_uncerta
     rng = np.random.default_rng(42)
     # Overlapping calibration probabilities around 0.50 so ambiguous scores produce {0, 1}
     y_cal = np.array([1] * 40 + [0] * 40)
-    p_cal = np.concatenate([rng.uniform(0.42, 0.96, size=40), rng.uniform(0.05, 0.58, size=40)])
+    p_cal = np.concatenate([rng.uniform(0.35, 0.96, size=40), rng.uniform(0.05, 0.65, size=40)])
 
-    gate = SplitConformalBinaryGate(alpha=0.20).fit(p_cal, y_cal)
+    gate = SplitConformalBinaryGate(alpha=0.10).fit(p_cal, y_cal)
 
     high = gate.evaluate(0.90)
     assert high.admit is True
