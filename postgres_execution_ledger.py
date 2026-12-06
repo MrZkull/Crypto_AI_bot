@@ -673,7 +673,8 @@ class PostgresExecutionLedger:
     ) -> list[dict]:
         query = """SELECT * FROM order_intents
             WHERE exchange=%s AND environment=%s AND account_id=%s
-              AND (state IN ('INTENT_CREATED','SUBMITTING','ACKNOWLEDGED','PARTIALLY_FILLED','UNKNOWN','RECONCILING')
+              AND ((reduce_only=FALSE AND state IN ('INTENT_CREATED','SUBMITTING','ACKNOWLEDGED','PARTIALLY_FILLED','UNKNOWN','RECONCILING'))
+                   OR (reduce_only=TRUE AND state IN ('INTENT_CREATED','SUBMITTING','UNKNOWN','RECONCILING'))
                    OR (reduce_only=FALSE AND CAST(filled_quantity AS NUMERIC) > 0
                        AND (protection_state NOT IN ('PROTECTED','FLAT_VERIFIED')
                             OR (protection_state='PROTECTED' AND CAST(protected_quantity AS NUMERIC) < CAST(required_protection_quantity AS NUMERIC))

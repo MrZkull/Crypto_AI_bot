@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-UTC_WINDOW_SECONDS = 20 * 60
+UTC_WINDOW_SECONDS = 24 * 3600
 LEASE_TTL_SECONDS = 180.0
 EXPECTED_TESTNET_BASE = "https://test.deribit.com/api/v2"
 
