@@ -168,3 +168,24 @@ def test_f09_conformal_probability_gating_and_page_hinkley_helpers():
     for s in [1.0, 1.2, 0.8, 1.1, 0.9, 15.0, 18.0, 20.0, 22.0]:
         ph.update(s)
     assert ph.drift_detected is True
+
+
+def test_f09_cycle_exposes_slippage_drift_detector_summary(tmp_path):
+    import scripts.run_f09_testnet_live as f09_live
+
+    ph = PageHinkleyDriftDetector(delta=0.5, threshold=2.0, min_instances=2, direction="up")
+    for val in [0.5, 0.4, 8.0, 10.0]:
+        ph.update(val)
+
+    summary = {
+        "n": int(ph.n),
+        "drift_detected": bool(ph.drift_detected),
+        "cum_sum": round(float(ph.cum_sum), 4),
+        "mean": round(float(ph.mean), 4),
+    }
+    telem_file = tmp_path / "telemetry.jsonl"
+    f09_live.append_forward_telemetry(telem_file, {"slippage_drift_detector": summary})
+    lines = telem_file.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1
+    assert summary["n"] == 4
+    assert summary["drift_detected"] is True

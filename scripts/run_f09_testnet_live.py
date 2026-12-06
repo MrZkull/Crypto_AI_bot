@@ -1067,7 +1067,7 @@ def execute_f09_testnet_cycle(
 
         avg_fill = float(entry_order.get("average_price") or live_px)
         slip_bps = ((avg_fill - live_px) / live_px) * 10000.0 * (1.0 if cand["side"] == "BUY" else -1.0)
-        if "slippage_detector" not in locals():
+        if "slippage_detector" not in locals() or slippage_detector is None:
             slippage_detector = PageHinkleyDriftDetector(delta=0.5, threshold=25.0, min_instances=5, direction="up")
         slippage_detector.update(slip_bps)
 
@@ -1124,6 +1124,12 @@ def execute_f09_testnet_cycle(
         "quarantined_locked_instruments": sorted(quarantined_locked_insts),
         "auto_quarantined_locked_instruments": sorted(auto_quarantined),
         "daily_risk_guard": daily_risk_summary,
+        "slippage_drift_detector": {
+            "n": int(locals()["slippage_detector"].n) if "slippage_detector" in locals() and locals()["slippage_detector"] is not None else 0,
+            "drift_detected": bool(locals()["slippage_detector"].drift_detected) if "slippage_detector" in locals() and locals()["slippage_detector"] is not None else False,
+            "cum_sum": round(float(locals()["slippage_detector"].cum_sum), 4) if "slippage_detector" in locals() and locals()["slippage_detector"] is not None else 0.0,
+            "mean": round(float(locals()["slippage_detector"].mean), 4) if "slippage_detector" in locals() and locals()["slippage_detector"] is not None else 0.0,
+        },
         "btc_regime": btc_regime,
         "candle_rejections": candle_rejections,
         "trailing_updates": trailing_updates,
