@@ -154,12 +154,15 @@ def test_f09_conformal_probability_gating_and_page_hinkley_helpers():
 
     gate = f09_live._build_default_conformal_gate()
     high_dec = gate.evaluate(0.95)
-    low_prob_dec = gate.evaluate(0.50)
+    mid_dec = gate.evaluate(0.58)
+    low_dec = gate.evaluate(0.20)
 
     assert high_dec.admit is True
     assert high_dec.abstain is False
-    assert low_prob_dec.abstain is True
-    assert low_prob_dec.admit is False
+    assert mid_dec.abstain is True
+    assert mid_dec.admit is False
+    assert low_dec.admit is False
+    assert low_dec.abstain is False
 
     ph = PageHinkleyDriftDetector(delta=0.5, threshold=5.0, min_instances=5, direction="up")
     for s in [1.0, 1.2, 0.8, 1.1, 0.9, 15.0, 18.0, 20.0, 22.0]:
