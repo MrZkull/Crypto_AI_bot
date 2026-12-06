@@ -65,7 +65,7 @@ jobs:
       DB_ADMIN_DSN: postgresql://cryptobot_admin:cryptobot_admin_ci_only@127.0.0.1:5432/cryptobot_test
       EXECUTION_LEDGER_MIGRATION_DSN: postgresql://cryptobot_admin:cryptobot_admin_ci_only@127.0.0.1:5432/cryptobot_test
       EXECUTION_LEDGER_TEST_MIGRATION_DSN: postgresql://cryptobot_admin:cryptobot_admin_ci_only@127.0.0.1:5432/cryptobot_test
-      EXECUTION_LEDGER_TEST_DSN: postgresql://cryptobot_writer:cryptobot_writer_ci_only@127.0.0.1:5432/cryptobot_test
+      EXECUTION_LEDGER_TEST_DSN: postgresql://cryptobot_writer:cryptobot_writer_ci_only@127.0.0.1:5432/cryptobot_test?sslmode=disable
       EXECUTION_LEDGER_RISK_CAPTURE_TEST_DSN: postgresql://cryptobot_risk_capture_writer:cryptobot_risk_capture_writer_ci_only@127.0.0.1:5432/cryptobot_test
       EXECUTION_LEDGER_RISK_CAPTURE_TEST_SSLMODE: disable
       EXECUTION_LEDGER_SSLMODE: disable
