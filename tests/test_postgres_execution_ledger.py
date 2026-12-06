@@ -117,10 +117,21 @@ def test_postgres_lease_acquire_and_renew_use_database_clock():
 
 
 POSTGRES_DSN = os.getenv("EXECUTION_LEDGER_TEST_DSN", "").strip()
+POSTGRES_SSLMODE = os.getenv(
+    "EXECUTION_LEDGER_TEST_SSLMODE",
+    os.getenv("EXECUTION_LEDGER_SSLMODE", "require"),
+).strip().lower()
+POSTGRES_EXPECT_DML_ONLY = os.getenv(
+    "EXECUTION_LEDGER_TEST_EXPECT_DML_ONLY", ""
+).strip().lower() in ("1", "true", "yes")
 
 
 def _integration_ledger():
-    return PostgresExecutionLedger(POSTGRES_DSN)
+    return PostgresExecutionLedger(
+        POSTGRES_DSN,
+        sslmode=POSTGRES_SSLMODE,
+        initialize_schema=not POSTGRES_EXPECT_DML_ONLY,
+    )
 
 
 @pytest.mark.skipif(not POSTGRES_DSN, reason="Set EXECUTION_LEDGER_TEST_DSN to run real PostgreSQL integration tests")
