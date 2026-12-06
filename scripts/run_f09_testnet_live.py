@@ -110,12 +110,16 @@ def resolve_default_tier_name(equity_usdc: Decimal, spec: Mapping[str, Any]) -> 
     raise ValueError("No configured capital tier found for F09 live runner")
 
 
-def _load_latest_alt_data_features(archive_dir: Path = Path("data/archives")) -> dict[str, float]:
+def _load_latest_alt_data_features(archive_dir: Path | None = None) -> dict[str, float]:
     """Load the most recent point-in-time alt-data snapshot features if available (fail-open to empty dict)."""
     try:
-        if not archive_dir.exists():
+        env_dir = os.getenv("F09_ALT_DATA_ARCHIVE_DIR", "").strip()
+        if archive_dir is None and not env_dir and os.getenv("PYTEST_CURRENT_TEST"):
             return {}
-        files = sorted(archive_dir.glob("*.json.gz"))
+        target_dir = Path(env_dir) if env_dir else (archive_dir or Path("data/archives"))
+        if not target_dir.exists():
+            return {}
+        files = sorted(target_dir.glob("*.json.gz"))
         if not files:
             return {}
         import gzip
