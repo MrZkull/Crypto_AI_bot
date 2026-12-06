@@ -128,7 +128,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python -m pytest -q -rs tests/test_postgres_execution_ledger.py tests/test_execution_storage.py tests/test_deribit_execution_gateway.py tests/test_execution_coordinator.py tests/test_deribit_execution_postgres_integration.py tests/test_batch6_recovery.py tests/test_daily_risk_control.py tests/test_daily_risk_baseline_capture.py tests/test_risk_capture_postgres_integration.py tests/test_dust_residual_policy.py tests/test_capital_tier_policy.py tests/test_capital_feasibility.py | tee postgres-ledger-pytest.log
+          python -m pytest -q -rs tests/test_postgres_execution_ledger.py tests/test_execution_storage.py tests/test_execution_coordinator.py tests/test_deribit_execution_integration.py tests/test_stage6_bulk_gateway.py tests/test_stage6_bulk_recovery.py tests/test_stage6_migration_contract.py tests/test_stage6_storage_owner_separation.py tests/test_stage6f_postgres_compat.py tests/test_daily_risk_guard_e2e.py tests/test_dust_residual_policy.py tests/test_capital_feasibility.py | tee postgres-ledger-pytest.log
           if grep -Eq '[0-9]+ skipped' postgres-ledger-pytest.log; then
             echo "PostgreSQL CI must execute every database integration test; skipped tests are not accepted." >&2
             exit 1
