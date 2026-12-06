@@ -1638,6 +1638,8 @@ def api_monitor():
             "signal_source": latest_cycle.get("signal_source") or "DERIBIT_MAINNET_PUBLIC",
             "execution_venue": latest_cycle.get("execution_venue") or "DERIBIT_TESTNET",
             "quarantined_count": int(latest_cycle.get("quarantined_locked_count") or 0),
+            "neon_sql_connected": bool(f09_cycles),
+            "cycles_sampled": len(f09_cycles),
         },
     })
 
