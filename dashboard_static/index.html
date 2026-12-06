@@ -1569,6 +1569,7 @@ nav {
           <div class="mon-row"><span class="mon-label"><span class="mon-dot idle" id="d-neon-commit"></span>Commit SHA</span><span class="mon-val" id="v-neon-commit">?</span></div>
           <div class="mon-row"><span class="mon-label"><span class="mon-dot idle" id="d-neon-quar"></span>Quarantined Locked</span><span class="mon-val" id="v-neon-quar">?</span></div>
           <div class="mon-row"><span class="mon-label"><span class="mon-dot idle" id="d-neon-ph"></span>Slippage Drift (PH)</span><span class="mon-val" id="v-neon-ph">up (25bps)</span></div>
+          <div class="mon-row"><span class="mon-label"><span class="mon-dot idle" id="d-neon-halt"></span>Daily Risk Guard</span><span class="mon-val" id="v-neon-halt">?</span></div>
         </div>
       </div>
 
@@ -3681,19 +3682,43 @@ async function runMonitorChecks() {
   const f09Tel = await apiFetch('/api/f09/telemetry', null);
   const f09Cycles = (f09Tel && Array.isArray(f09Tel.cycles)) ? f09Tel.cycles : [];
   const latestF09 = f09Cycles[0] || {};
+  const sqlOk = Boolean(f09Tel && f09Tel.ok);
+  if (document.getElementById('v-f09-sql')) {
+    mark('d-f09-sql', 'v-f09-sql', sqlOk, sqlOk ? `Connected (${f09Cycles.length})` : 'Offline/No DSN');
+  }
   if (latestF09.cycle_id) {
-    mark('d-f09-cycle', 'v-f09-cycle', true, String(latestF09.cycle_id).slice(0, 18));
-    info('d-f09-commit', 'v-f09-commit', String(latestF09.commit_sha || 'unknown').slice(0, 8), false);
+    const shortCid = String(latestF09.cycle_id).slice(0, 18);
+    const shortSha = String(latestF09.commit_sha || 'unknown').slice(0, 8);
     const qCnt = Number(latestF09.quarantined_locked_count ?? 0);
-    info('d-f09-quar', 'v-f09-quar', qCnt > 0 ? `${qCnt} locked` : '0 locked', qCnt > 0);
+    const qText = qCnt > 0 ? `${qCnt} locked` : '0 locked';
+    const isHalted = String(latestF09.status || '').toUpperCase().includes('HALT');
+    const haltText = isHalted ? 'HALTED' : 'ALLOWED';
+
+    mark('d-f09-cycle', 'v-f09-cycle', true, shortCid);
+    info('d-f09-commit', 'v-f09-commit', shortSha, false);
+    info('d-f09-quar', 'v-f09-quar', qText, qCnt > 0);
     info('d-f09-risk', 'v-f09-risk', latestF09.status || 'ACTIVE', false);
     mark('d-f09-conf', 'v-f09-conf', true, 'Active (alpha=0.15)');
     mark('d-f09-ph', 'v-f09-ph', true, 'Monitoring');
+
+    if (document.getElementById('v-neon-cycle')) {
+      mark('d-neon-cycle', 'v-neon-cycle', true, shortCid);
+      info('d-neon-commit', 'v-neon-commit', shortSha, false);
+      info('d-neon-quar', 'v-neon-quar', qText, qCnt > 0);
+      mark('d-neon-ph', 'v-neon-ph', true, 'Monitoring');
+      mark('d-neon-halt', 'v-neon-halt', !isHalted, haltText);
+    }
   } else {
     info('d-f09-cycle', 'v-f09-cycle', 'No Neon cycle', true);
     info('d-f09-commit', 'v-f09-commit', '?');
     info('d-f09-quar', 'v-f09-quar', '?');
     info('d-f09-risk', 'v-f09-risk', '?');
+    if (document.getElementById('v-neon-cycle')) {
+      info('d-neon-cycle', 'v-neon-cycle', 'No cycle', true);
+      info('d-neon-commit', 'v-neon-commit', '?');
+      info('d-neon-quar', 'v-neon-quar', '?');
+      info('d-neon-halt', 'v-neon-halt', '?');
+    }
   }
 
   const pct2 = total ? Math.round(ok/total*100) : 100;
