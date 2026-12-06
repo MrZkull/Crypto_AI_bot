@@ -19,6 +19,7 @@ import uuid
 from datetime import datetime, timezone
 from daily_risk_control import evaluate_daily_risk_guard
 from breakout_contradiction_gate import evaluate_breakout_contradiction
+from conformal_drift_monitor import PageHinkleyDriftDetector, SplitConformalBinaryGate
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
@@ -108,6 +109,34 @@ def resolve_default_tier_name(equity_usdc: Decimal, spec: Mapping[str, Any]) -> 
     if candidates:
         return str(candidates[0].name)
     raise ValueError("No configured capital tier found for F09 live runner")
+
+
+def _build_default_conformal_gate(alpha: float = 0.15) -> SplitConformalBinaryGate:
+    """Deterministic baseline conformal gate when no external gate is injected."""
+    gate = SplitConformalBinaryGate(alpha=alpha)
+    probs = [
+        0.88, 0.85, 0.82, 0.79, 0.76, 0.74, 0.71, 0.68, 0.65, 0.62,
+        0.58, 0.55, 0.52, 0.48, 0.45, 0.42, 0.35, 0.28, 0.22, 0.18,
+        0.15, 0.12, 0.09, 0.06,
+    ]
+    labels = [
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        1, 0, 1, 0, 1, 0, 0, 0, 0, 0,
+        0, 0, 0, 0,
+    ]
+    return gate.fit(probs, labels)
+
+
+def _extract_candidate_probability(cand: Mapping[str, Any]) -> Optional[float]:
+    for key in ("meta_prob", "probability", "prob_up", "confidence"):
+        if key in cand and cand[key] is not None:
+            try:
+                val = float(cand[key])
+                if 0.0 <= val <= 1.0:
+                    return val
+            except (TypeError, ValueError):
+                continue
+    return None
 
 
 def _load_latest_alt_data_features(archive_dir: Path | None = None) -> dict[str, float]:
@@ -962,6 +991,25 @@ def execute_f09_testnet_cycle(
                 effective_mult = effective_mult * Decimal(str(verdict.size_multiplier))
                 reasons.append(f"FINABSTAIN_SCALE:{verdict.size_multiplier:.2f}")
 
+        conformal_meta: Optional[dict[str, Any]] = None
+        cand_prob = _extract_candidate_probability(cand)
+        if admitted and cand_prob is not None:
+            c_gate = _build_default_conformal_gate()
+            c_dec = c_gate.evaluate(cand_prob)
+            conformal_meta = {
+                "admit": c_dec.admit,
+                "abstain": c_dec.abstain,
+                "prediction_set": list(c_dec.prediction_set),
+                "raw_prob": c_dec.raw_prob,
+                "prob_lower": c_dec.prob_lower,
+                "prob_upper": c_dec.prob_upper,
+                "alpha": c_dec.alpha,
+                "reason": c_dec.reason,
+            }
+            if c_dec.abstain or not c_dec.admit:
+                admitted = False
+                reasons.append(f"CONFORMAL_GATE:{c_dec.reason}")
+
         if admitted:
             size_res = calculate_position_size(
                 capital,
@@ -986,6 +1034,7 @@ def execute_f09_testnet_cycle(
             "tier_name": decision.tier_name,
             "quantity": str(size_res.quantity) if (size_res and size_res.accepted) else "0",
             "notional_usdc": str(size_res.notional) if (size_res and size_res.accepted) else "0",
+            "conformal": conformal_meta,
         }
         planned.append(item_summary)
 
@@ -1017,6 +1066,9 @@ def execute_f09_testnet_cycle(
 
         avg_fill = float(entry_order.get("average_price") or live_px)
         slip_bps = ((avg_fill - live_px) / live_px) * 10000.0 * (1.0 if cand["side"] == "BUY" else -1.0)
+        if "slippage_detector" not in locals():
+            slippage_detector = PageHinkleyDriftDetector(delta=0.5, threshold=25.0, min_instances=5, direction="up")
+        slippage_detector.update(slip_bps)
 
         stop_res = client.place_stop_loss(
             sym, close_side, filled_qty, stop_px, client_label=stop_label

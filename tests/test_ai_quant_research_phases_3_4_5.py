@@ -147,3 +147,21 @@ def test_breakout_contradiction_gate_scales_and_abstains():
     )
     assert extreme.action == "ABSTAIN"
     assert extreme.size_multiplier == 0.0
+
+
+def test_f09_conformal_probability_gating_and_page_hinkley_helpers():
+    import scripts.run_f09_testnet_live as f09_live
+
+    gate = f09_live._build_default_conformal_gate()
+    high_dec = gate.evaluate(0.95)
+    low_prob_dec = gate.evaluate(0.50)
+
+    assert high_dec.admit is True
+    assert high_dec.abstain is False
+    assert low_prob_dec.abstain is True
+    assert low_prob_dec.admit is False
+
+    ph = PageHinkleyDriftDetector(delta=0.5, threshold=5.0, min_instances=5, direction="up")
+    for s in [1.0, 1.2, 0.8, 1.1, 0.9, 15.0, 18.0, 20.0, 22.0]:
+        ph.update(s)
+    assert ph.drift_detected is True
