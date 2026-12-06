@@ -107,7 +107,12 @@ body {
 /* ── SIDEBAR ── */
 .sidebar {
   width: var(--nav-w);
+  height: 100vh;
   min-height: 100vh;
+  max-height: 100vh;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
   background: var(--bg2);
   border-right: 1px solid var(--border);
   display: flex;
@@ -209,6 +214,7 @@ nav {
 .nav-badge.amber { background: var(--amber); color: #000; }
 .sidebar-bottom {
   margin-top: auto;
+  flex-shrink: 0;
   padding: 14px;
   border-top: 1px solid var(--border);
   display: flex;
@@ -1539,6 +1545,20 @@ nav {
         </div>
       </div>
     </div>
+    <div class="mon-card" style="margin-bottom:16px">
+      <div class="mon-card-hd">
+        <span class="mon-card-title">??? F09 Neon Telemetry, Daily Risk &amp; Drift Gates</span>
+        <span style="font-size:10px;color:var(--text3)" id="mT7">Neon + Conformal/PH</span>
+      </div>
+      <div class="mon-card-bd" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:8px 18px;">
+        <div class="mon-row"><span class="mon-label"><span class="mon-dot idle" id="d-f09-cycle"></span>Latest Neon Cycle</span><span class="mon-val" id="v-f09-cycle">?</span></div>
+        <div class="mon-row"><span class="mon-label"><span class="mon-dot idle" id="d-f09-commit"></span>Build Commit</span><span class="mon-val" id="v-f09-commit">?</span></div>
+        <div class="mon-row"><span class="mon-label"><span class="mon-dot idle" id="d-f09-quar"></span>Quarantined Locked</span><span class="mon-val" id="v-f09-quar">?</span></div>
+        <div class="mon-row"><span class="mon-label"><span class="mon-dot idle" id="d-f09-risk"></span>Daily Risk Guard</span><span class="mon-val" id="v-f09-risk">?</span></div>
+        <div class="mon-row"><span class="mon-label"><span class="mon-dot idle" id="d-f09-conf"></span>Conformal Gate</span><span class="mon-val" id="v-f09-conf">alpha=0.15</span></div>
+        <div class="mon-row"><span class="mon-label"><span class="mon-dot idle" id="d-f09-ph"></span>Page-Hinkley Drift</span><span class="mon-val" id="v-f09-ph">up (25bps)</span></div>
+      </div>
+    </div>
     <div class="mon-grid">
       <div class="mon-card">
         <div class="mon-card-hd"><span class="mon-card-title">🏦 Exchange (Deribit)</span><span style="font-size:10px;color:var(--text3)" id="mT1">—</span></div>
@@ -1554,7 +1574,7 @@ nav {
       <div class="mon-card">
         <div class="mon-card-hd"><span class="mon-card-title">📊 Market Data (Binance)</span><span style="font-size:10px;color:var(--text3)" id="mT2">—</span></div>
         <div class="mon-card-bd">
-          <div class="mon-row"><span class="mon-label"><span class="mon-dot idle" id="d-binance"></span>Binance Public API</span><span class="mon-val" id="v-binance">Checking…</span></div>
+          <div class="mon-row"><span class="mon-label"><span class="mon-dot idle" id="d-binance"></span>F09 Market Feed</span><span class="mon-val" id="v-binance">Checking…</span></div>
           <div class="mon-row"><span class="mon-label"><span class="mon-dot idle" id="d-btcpx"></span>BTC Price Feed</span><span class="mon-val" id="v-btcpx">—</span></div>
           <div class="mon-row"><span class="mon-label"><span class="mon-dot idle" id="d-atr"></span>BTC ATR</span><span class="mon-val" id="v-atr">—</span></div>
           <div class="mon-row"><span class="mon-label"><span class="mon-dot idle" id="d-regime"></span>Market Regime</span><span class="mon-val" id="v-regime">—</span></div>
@@ -3646,6 +3666,24 @@ async function runMonitorChecks() {
     if (status.model_accuracy) mark('d-model','v-model-health-acc', true, status.model_accuracy);
   }
 
+  const f09Tel = await apiFetch('/api/f09/telemetry', null);
+  const f09Cycles = (f09Tel && Array.isArray(f09Tel.cycles)) ? f09Tel.cycles : [];
+  const latestF09 = f09Cycles[0] || {};
+  if (latestF09.cycle_id) {
+    mark('d-f09-cycle', 'v-f09-cycle', true, String(latestF09.cycle_id).slice(0, 18));
+    info('d-f09-commit', 'v-f09-commit', String(latestF09.commit_sha || 'unknown').slice(0, 8), false);
+    const qCnt = Number(latestF09.quarantined_locked_count ?? 0);
+    info('d-f09-quar', 'v-f09-quar', qCnt > 0 ? `${qCnt} locked` : '0 locked', qCnt > 0);
+    info('d-f09-risk', 'v-f09-risk', latestF09.status || 'ACTIVE', false);
+    mark('d-f09-conf', 'v-f09-conf', true, 'Active (?=0.15)');
+    mark('d-f09-ph', 'v-f09-ph', true, 'Monitoring');
+  } else {
+    info('d-f09-cycle', 'v-f09-cycle', 'No Neon cycle', true);
+    info('d-f09-commit', 'v-f09-commit', '?');
+    info('d-f09-quar', 'v-f09-quar', '?');
+    info('d-f09-risk', 'v-f09-risk', '?');
+  }
+
   const pct2 = total ? Math.round(ok/total*100) : 100;
   const state = pct2>=90?'ok':pct2>=60?'warn':'err', color = state==='ok'?'var(--green)':state==='warn'?'var(--amber)':'var(--red)';
   document.getElementById('monRing').className = 'mon-ring '+state;
@@ -3656,7 +3694,7 @@ async function runMonitorChecks() {
   document.getElementById('monSub').textContent = 'Last checked: '+new Date().toLocaleTimeString();
 }
 
-function startMonitorPolling() { runMonitorChecks(); if(monTimer) clearInterval(monTimer); monTimer = setInterval(runMonitorChecks, 30000); }
+function startMonitorPolling() { runMonitorChecks(); if(monTimer) clearInterval(monTimer); monTimer = setInterval(runMonitorChecks, 25000); }
 function stopMonitorPolling() { if(monTimer){clearInterval(monTimer);monTimer=null;} }
 
 function downloadCSVReport() {

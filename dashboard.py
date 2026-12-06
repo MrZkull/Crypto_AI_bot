@@ -1631,6 +1631,14 @@ def api_monitor():
             "open_slots": f"{open_cnt}/{cfg['max_open_trades']}",
             "sltp_missing": 0,
         },
+        "f09_neon": {
+            "latest_cycle": latest_cycle.get("cycle_id"),
+            "commit_sha": (latest_cycle.get("commit_sha") or "")[:8] or None,
+            "status": latest_cycle.get("status"),
+            "signal_source": latest_cycle.get("signal_source") or "DERIBIT_MAINNET_PUBLIC",
+            "execution_venue": latest_cycle.get("execution_venue") or "DERIBIT_TESTNET",
+            "quarantined_count": int(latest_cycle.get("quarantined_locked_count") or 0),
+        },
     })
 
 
