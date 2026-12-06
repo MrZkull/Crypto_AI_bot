@@ -70,6 +70,12 @@ jobs:
           if [ "${{ github.event.inputs.notify_always }}" = "true" ]; then FLAG="--notify"; fi
           python scripts/ai_trade_autopsy.py --output autopsy_report.json $FLAG
 
+      - name: Run Offline Trajectory-Evolving Quant R&D Operator
+        if: always()
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: python scripts/ai_mutation_search.py --mode mutate
+
       - name: Upload Watchtower & Alt-Data Artifacts
         if: always()
         uses: actions/upload-artifact@v4
@@ -79,4 +85,5 @@ jobs:
             eye_report.json
             autopsy_report.json
             data/archives/*.json.gz
+            research/trial_registry.json
           retention-days: 14

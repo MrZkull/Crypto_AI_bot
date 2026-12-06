@@ -18,6 +18,7 @@ import sys
 import uuid
 from datetime import datetime, timezone
 from daily_risk_control import evaluate_daily_risk_guard
+from breakout_contradiction_gate import evaluate_breakout_contradiction
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
@@ -107,6 +108,23 @@ def resolve_default_tier_name(equity_usdc: Decimal, spec: Mapping[str, Any]) -> 
     if candidates:
         return str(candidates[0].name)
     raise ValueError("No configured capital tier found for F09 live runner")
+
+
+def _load_latest_alt_data_features(archive_dir: Path = Path("data/archives")) -> dict[str, float]:
+    """Load the most recent point-in-time alt-data snapshot features if available (fail-open to empty dict)."""
+    try:
+        if not archive_dir.exists():
+            return {}
+        files = sorted(archive_dir.glob("*.json.gz"))
+        if not files:
+            return {}
+        import gzip
+        from scripts.archive_alt_data import extract_alt_data_features
+        with gzip.open(files[-1], "rt", encoding="utf-8") as gz:
+            snap = json.load(gz)
+        return extract_alt_data_features(snap)
+    except Exception:
+        return {}
 
 
 def build_instrument_spec(client: Any, symbol: str) -> InstrumentSpec:
@@ -914,6 +932,32 @@ def execute_f09_testnet_cycle(
         size_res = None
         admitted = decision.admitted
         reasons = list(decision.reasons)
+        effective_mult = decision.effective_risk_multiplier
+        contradiction_meta: dict[str, Any] = {}
+        if admitted:
+            alt_feats = _load_latest_alt_data_features()
+            if "hl_btc_funding" not in alt_feats and funding_rate != Decimal("0"):
+                alt_feats["hl_btc_funding"] = float(funding_rate)
+            breakout_atr = abs(float(live_px) - float(cand.get("breakout_level", live_px))) / max(float(cand["atr"]), 1e-9)
+            verdict = evaluate_breakout_contradiction(
+                side=cand["side"],
+                breakout_strength_atr=max(0.5, breakout_atr),
+                alt_features=alt_feats,
+                basis_drift_pct=float(basis_drift),
+            )
+            contradiction_meta = {
+                "action": verdict.action,
+                "size_multiplier": verdict.size_multiplier,
+                "uncertainty_u": verdict.uncertainty_u,
+                "reasons": list(verdict.reasons),
+            }
+            if verdict.action == "ABSTAIN" or verdict.size_multiplier <= 0.0:
+                admitted = False
+                reasons.append(f"FINABSTAIN_CONTRADICTION:{','.join(verdict.reasons)}")
+            elif verdict.size_multiplier < 1.0:
+                effective_mult = effective_mult * Decimal(str(verdict.size_multiplier))
+                reasons.append(f"FINABSTAIN_SCALE:{verdict.size_multiplier:.2f}")
+
         if admitted:
             size_res = calculate_position_size(
                 capital,
@@ -921,7 +965,7 @@ def execute_f09_testnet_cycle(
                 entry_price=Decimal(str(live_px)),
                 stop_price=Decimal(str(stop_px)),
                 limits=risk_limits,
-                risk_multiplier=decision.effective_risk_multiplier,
+                risk_multiplier=effective_mult,
             )
             if not size_res.accepted:
                 admitted = False
