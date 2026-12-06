@@ -549,6 +549,144 @@ class ExecutionLedger:
             self._conn.execute("PRAGMA journal_mode=WAL")
         self._initialize()
 
+    def _ensure_daily_risk_tables(self) -> None:
+        self._conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS account_risk_snapshots (
+                exchange TEXT NOT NULL,
+                environment TEXT NOT NULL,
+                account_id TEXT NOT NULL,
+                currency TEXT NOT NULL,
+                observed_at REAL NOT NULL,
+                equity TEXT NOT NULL,
+                source TEXT NOT NULL,
+                PRIMARY KEY (exchange, environment, account_id, currency, observed_at)
+            );
+            CREATE TABLE IF NOT EXISTS daily_risk_halts (
+                exchange TEXT NOT NULL,
+                environment TEXT NOT NULL,
+                account_id TEXT NOT NULL,
+                utc_day TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                baseline_equity TEXT NOT NULL,
+                current_equity TEXT NOT NULL,
+                loss_fraction TEXT NOT NULL,
+                observed_at REAL NOT NULL,
+                PRIMARY KEY (exchange, environment, account_id, utc_day)
+            );
+            """
+        )
+
+    def record_account_risk_snapshot(
+        self,
+        *,
+        exchange: str,
+        environment: str,
+        account_id: str,
+        currency: str,
+        observed_at: float,
+        equity: Any,
+        source: str = "deribit_readonly_baseline",
+    ) -> dict:
+        ex = str(exchange).upper()
+        env = str(environment).lower()
+        acct = str(account_id)
+        ccy = str(currency).upper()
+        with self._lock:
+            self._ensure_daily_risk_tables()
+            self._conn.execute(
+                """INSERT OR IGNORE INTO account_risk_snapshots
+                   (exchange, environment, account_id, currency, observed_at, equity, source)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (ex, env, acct, ccy, float(observed_at), str(equity), str(source)),
+            )
+            self._conn.commit()
+            row = self._conn.execute(
+                """SELECT exchange, environment, account_id, currency, observed_at, equity, source
+                   FROM account_risk_snapshots
+                   WHERE exchange=? AND environment=? AND account_id=? AND currency=? AND observed_at=?""",
+                (ex, env, acct, ccy, float(observed_at)),
+            ).fetchone()
+        return dict(row)
+
+    def first_account_risk_snapshot_between(
+        self,
+        *,
+        exchange: str,
+        environment: str,
+        account_id: str,
+        currency: str,
+        start: float,
+        end: float,
+    ) -> Optional[dict]:
+        with self._lock:
+            self._ensure_daily_risk_tables()
+            row = self._conn.execute(
+                """SELECT exchange, environment, account_id, currency, observed_at, equity, source
+                   FROM account_risk_snapshots
+                   WHERE exchange=? AND environment=? AND account_id=? AND currency=?
+                     AND observed_at >= ? AND observed_at <= ?
+                   ORDER BY observed_at ASC LIMIT 1""",
+                (str(exchange).upper(), str(environment).lower(), str(account_id), str(currency).upper(), float(start), float(end)),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def get_daily_risk_halt(
+        self,
+        *,
+        exchange: str,
+        environment: str,
+        account_id: str,
+        utc_day: str,
+    ) -> Optional[dict]:
+        with self._lock:
+            self._ensure_daily_risk_tables()
+            row = self._conn.execute(
+                """SELECT exchange, environment, account_id, utc_day, reason,
+                          baseline_equity, current_equity, loss_fraction, observed_at
+                   FROM daily_risk_halts
+                   WHERE exchange=? AND environment=? AND account_id=? AND utc_day=?""",
+                (str(exchange).upper(), str(environment).lower(), str(account_id), str(utc_day)),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def latch_daily_risk_halt(
+        self,
+        *,
+        exchange: str,
+        environment: str,
+        account_id: str,
+        utc_day: str,
+        reason: str,
+        baseline_equity: Any,
+        current_equity: Any,
+        loss_fraction: Any,
+        observed_at: float,
+        **_extra: Any,
+    ) -> dict:
+        ex = str(exchange).upper()
+        env = str(environment).lower()
+        acct = str(account_id)
+        day = str(utc_day)
+        with self._lock:
+            self._ensure_daily_risk_tables()
+            self._conn.execute(
+                """INSERT OR IGNORE INTO daily_risk_halts
+                   (exchange, environment, account_id, utc_day, reason,
+                    baseline_equity, current_equity, loss_fraction, observed_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (ex, env, acct, day, str(reason), str(baseline_equity), str(current_equity), str(loss_fraction), float(observed_at)),
+            )
+            self._conn.commit()
+            row = self._conn.execute(
+                """SELECT exchange, environment, account_id, utc_day, reason,
+                          baseline_equity, current_equity, loss_fraction, observed_at
+                   FROM daily_risk_halts
+                   WHERE exchange=? AND environment=? AND account_id=? AND utc_day=?""",
+                (ex, env, acct, day),
+            ).fetchone()
+        return dict(row)
+
     def close(self) -> None:
         with self._lock:
             self._conn.close()

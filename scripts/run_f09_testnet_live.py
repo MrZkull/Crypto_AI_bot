@@ -17,6 +17,7 @@ import os
 import sys
 import uuid
 from datetime import datetime, timezone
+from daily_risk_control import evaluate_daily_risk_guard
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
@@ -634,6 +635,7 @@ def execute_f09_testnet_cycle(
     now_utc: Optional[datetime] = None,
     telemetry_path: Optional[Path] = None,
     quarantined_instruments: Optional[Sequence[str]] = None,
+    enforce_daily_risk_guard: Optional[bool] = None,
 ) -> dict[str, Any]:
     """Run one deterministic F09 4h cycle: candle guard -> trail stops -> new entries -> telemetry."""
     now = now_utc or datetime.now(timezone.utc)
@@ -719,6 +721,17 @@ def execute_f09_testnet_cycle(
         p for p in all_positions
         if abs(float(p.get("size", 0) or 0)) > 0
     ]
+    auto_quarantined: set[str] = set()
+    for p in active_open_all:
+        inst_name = str(p.get("instrument_name") or "").strip()
+        if not inst_name or inst_name in quarantined:
+            continue
+        try:
+            if bool(client.is_venue_locked("USDC", instrument_name=inst_name)):
+                auto_quarantined.add(inst_name)
+        except TypeError:
+            pass
+    quarantined = quarantined | auto_quarantined
     quarantined_locked_insts = {
         str(p.get("instrument_name") or "")
         for p in active_open_all
@@ -750,7 +763,49 @@ def execute_f09_testnet_cycle(
         allow_live_orders=allow_live_orders,
     )
 
-    # 2. Evaluate & execute new entries (skip if started >15m after closed 4H bar close)
+    # 1b. Enforce fail-closed UTC-day equity drawdown guard before new entries
+    should_enforce_daily_risk = (
+        bool(enforce_daily_risk_guard)
+        if enforce_daily_risk_guard is not None
+        else bool(allow_live_orders and getattr(client, "require_execution_gateway", False))
+    )
+    daily_risk_summary: dict[str, Any] = {
+        "enforced": should_enforce_daily_risk,
+        "allowed": True,
+        "reason": "DAILY_RISK_NOT_ENFORCED_DRY_RUN",
+        "utc_day": now.astimezone(timezone.utc).date().isoformat(),
+    }
+    daily_risk_blocked = False
+    if should_enforce_daily_risk:
+        max_daily_loss_frac = Decimal(
+            str(r_cfg.get("max_daily_loss_fraction", os.getenv("F09_MAX_DAILY_LOSS_FRACTION", "0.02")))
+        )
+        max_daily_loss_amt_raw = r_cfg.get("max_daily_loss_amount", os.getenv("F09_MAX_DAILY_LOSS_AMOUNT"))
+        max_daily_loss_amt = Decimal(str(max_daily_loss_amt_raw)) if max_daily_loss_amt_raw else None
+        dr_res = evaluate_daily_risk_guard(
+            client,
+            current_equity=equity_dec,
+            max_daily_loss_fraction=max_daily_loss_frac,
+            max_daily_loss_amount=max_daily_loss_amt,
+            now=now,
+        )
+        daily_risk_blocked = not dr_res.allowed
+        daily_risk_summary = {
+            "enforced": True,
+            "allowed": dr_res.allowed,
+            "reason": dr_res.reason,
+            "utc_day": dr_res.utc_day,
+            "baseline_equity": str(dr_res.baseline_equity) if dr_res.baseline_equity is not None else None,
+            "adjusted_baseline_equity": (
+                str(dr_res.adjusted_baseline_equity) if dr_res.adjusted_baseline_equity is not None else None
+            ),
+            "current_equity": str(dr_res.current_equity) if dr_res.current_equity is not None else None,
+            "external_flows": str(dr_res.external_flows) if dr_res.external_flows is not None else None,
+            "daily_pnl": str(dr_res.daily_pnl) if dr_res.daily_pnl is not None else None,
+            "loss_fraction": str(dr_res.loss_fraction) if dr_res.loss_fraction is not None else None,
+        }
+
+    # 2. Evaluate & execute new entries (skip if started >15m after closed 4H bar close or daily risk blocked)
     planned: list[dict[str, Any]] = []
     executed: list[dict[str, Any]] = []
     latest_closed_end_ms = max(
@@ -760,7 +815,7 @@ def execute_f09_testnet_cycle(
     late_run_grace_ms = int(float(os.getenv("F09_LATE_RUN_GRACE_SECONDS", "900")) * 1000)
     late_run_entries_skipped = bool(latest_closed_end_ms > 0 and (now_ms - latest_closed_end_ms) > late_run_grace_ms)
 
-    for cand in (candidates if not late_run_entries_skipped else []):
+    for cand in (candidates if (not late_run_entries_skipped and not daily_risk_blocked) else []):
         if len(open_instruments) + len(executed) >= max_positions:
             break
         if cand["instrument_name"] in open_instruments:
@@ -966,6 +1021,8 @@ def execute_f09_testnet_cycle(
         "max_positions": max_positions,
         "quarantined_locked_count": len(quarantined_locked_insts),
         "quarantined_locked_instruments": sorted(quarantined_locked_insts),
+        "auto_quarantined_locked_instruments": sorted(auto_quarantined),
+        "daily_risk_guard": daily_risk_summary,
         "btc_regime": btc_regime,
         "candle_rejections": candle_rejections,
         "trailing_updates": trailing_updates,

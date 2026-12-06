@@ -116,6 +116,37 @@ _SCHEMA_STATEMENTS = (
         applied_filled_quantity TEXT NOT NULL DEFAULT '0', payload_json TEXT NOT NULL, created_at DOUBLE PRECISION NOT NULL,
         updated_at DOUBLE PRECISION NOT NULL, PRIMARY KEY(parent_intent_id,exit_intent_id), UNIQUE(exit_intent_id)
     )""",
+    """CREATE TABLE IF NOT EXISTS risk_capture_leases (
+        lease_key TEXT PRIMARY KEY,
+        owner_id TEXT NOT NULL,
+        expires_at DOUBLE PRECISION NOT NULL,
+        updated_at DOUBLE PRECISION NOT NULL,
+        fencing_token BIGINT NOT NULL DEFAULT 1
+    )""",
+    """CREATE TABLE IF NOT EXISTS account_risk_snapshots (
+        exchange TEXT NOT NULL,
+        environment TEXT NOT NULL,
+        account_id TEXT NOT NULL,
+        currency TEXT NOT NULL,
+        observed_at DOUBLE PRECISION NOT NULL,
+        equity TEXT NOT NULL,
+        source TEXT NOT NULL,
+        PRIMARY KEY (exchange, environment, account_id, currency, observed_at)
+    )""",
+    """CREATE INDEX IF NOT EXISTS idx_account_risk_snapshots_lookup
+        ON account_risk_snapshots (exchange, environment, account_id, currency, observed_at)""",
+    """CREATE TABLE IF NOT EXISTS daily_risk_halts (
+        exchange TEXT NOT NULL,
+        environment TEXT NOT NULL,
+        account_id TEXT NOT NULL,
+        utc_day TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        baseline_equity TEXT NOT NULL,
+        current_equity TEXT NOT NULL,
+        loss_fraction TEXT NOT NULL,
+        observed_at DOUBLE PRECISION NOT NULL,
+        PRIMARY KEY (exchange, environment, account_id, utc_day)
+    )""",
     "CREATE INDEX IF NOT EXISTS idx_execution_exit_parent ON execution_exit_links(parent_intent_id,updated_at)",
     "INSERT INTO execution_ledger_schema(version, applied_at) VALUES (2, EXTRACT(EPOCH FROM clock_timestamp())) ON CONFLICT (version) DO NOTHING",
 )
@@ -1540,3 +1571,113 @@ class PostgresExecutionLedger:
     def close(self) -> None:
         """No-op close for compatibility with callers expecting a closeable ledger."""
         return None
+
+
+    def get_daily_risk_halt(
+        self,
+        *,
+        exchange: str,
+        environment: str,
+        account_id: str,
+        utc_day: str,
+    ) -> Optional[dict]:
+        """Return an active sticky UTC-day risk halt row if one exists."""
+        try:
+            with self._connect() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT exchange, environment, account_id, utc_day, reason,
+                               baseline_equity, current_equity, loss_fraction, observed_at
+                        FROM daily_risk_halts
+                        WHERE exchange = %s
+                          AND environment = %s
+                          AND account_id = %s
+                          AND utc_day = %s
+                        """,
+                        (str(exchange).upper(), str(environment).lower(), str(account_id), str(utc_day)),
+                    )
+                    row = cur.fetchone()
+            return dict(row) if row else None
+        except Exception as exc:
+            raise ReliabilityError(
+                f"Failed to query daily risk halt ({type(exc).__name__})"
+            ) from exc
+
+    def latch_daily_risk_halt(
+        self,
+        *,
+        exchange: str,
+        environment: str,
+        account_id: str,
+        utc_day: str,
+        reason: str,
+        baseline_equity: Any,
+        current_equity: Any,
+        loss_fraction: Any,
+        observed_at: float,
+        lease_key: Optional[str] = None,
+        owner_id: Optional[str] = None,
+        generation: Optional[int] = None,
+        **_extra: Any,
+    ) -> dict:
+        """Persist an immutable sticky UTC-day halt (INSERT-only / ON CONFLICT DO NOTHING)."""
+        ex = str(exchange).upper()
+        env = str(environment).lower()
+        acct = str(account_id)
+        day = str(utc_day)
+        now = time.time()
+        try:
+            with self._connect() as conn:
+                with conn.cursor() as cur:
+                    if getattr(self, "_require_writer_fence", False):
+                        if not lease_key or not owner_id or generation is None:
+                            raise ReliabilityError("Writer lease fence is required to latch daily risk halt")
+                        cur.execute(
+                            """
+                            SELECT generation FROM run_leases
+                            WHERE lease_key = %s AND owner_id = %s
+                              AND generation = %s AND expires_at > %s
+                            """,
+                            (str(lease_key), str(owner_id), int(generation), now),
+                        )
+                        if cur.fetchone() is None:
+                            raise ReliabilityError("Stale or missing writer lease fence for daily risk halt")
+                    cur.execute(
+                        """
+                        INSERT INTO daily_risk_halts
+                            (exchange, environment, account_id, utc_day, reason,
+                             baseline_equity, current_equity, loss_fraction, observed_at)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        ON CONFLICT (exchange, environment, account_id, utc_day) DO NOTHING
+                        RETURNING exchange, environment, account_id, utc_day, reason,
+                                  baseline_equity, current_equity, loss_fraction, observed_at
+                        """,
+                        (
+                            ex, env, acct, day, str(reason),
+                            str(baseline_equity), str(current_equity), str(loss_fraction), float(observed_at),
+                        ),
+                    )
+                    row = cur.fetchone()
+                    if row is None:
+                        cur.execute(
+                            """
+                            SELECT exchange, environment, account_id, utc_day, reason,
+                                   baseline_equity, current_equity, loss_fraction, observed_at
+                            FROM daily_risk_halts
+                            WHERE exchange = %s AND environment = %s
+                              AND account_id = %s AND utc_day = %s
+                            """,
+                            (ex, env, acct, day),
+                        )
+                        row = cur.fetchone()
+                conn.commit()
+            if row is None:
+                raise ReliabilityError("Daily risk halt row could not be verified after insert")
+            return dict(row)
+        except ReliabilityError:
+            raise
+        except Exception as exc:
+            raise ReliabilityError(
+                f"Failed to latch daily risk halt ({type(exc).__name__})"
+            ) from exc

@@ -812,3 +812,132 @@ def test_emergency_flatten_reduce_only_succeeds_without_single_parent(tmp_path):
         assert intent["state"] == OrderState.FILLED.value
     finally:
         gw.close()
+
+
+def test_f09_daily_risk_guard_blocks_new_entries_when_breached(tmp_path: Path, monkeypatch):
+    import json
+    from datetime import timedelta
+    import daily_risk_control
+    import scripts.run_f09_testnet_live as runner
+
+    ledger = ExecutionLedger(tmp_path / "drg.sqlite", require_writer_fence=True)
+    gw = create_deribit_execution_gateway(
+        ledger, CircuitBreaker(), account_id="f09-drg", owner_id="test", lease_key="F09:DRG", ttl_seconds=60.0
+    )
+    client = _FakeTestnetClient(gw)
+    client.execution_gateway = gw
+    client.require_execution_gateway = True
+
+    monkeypatch.setattr(
+        runner,
+        "evaluate_daily_risk_guard",
+        lambda *args, **kwargs: daily_risk_control.DailyRiskResult(
+            allowed=False,
+            reason="MAX_DAILY_LOSS_LIMIT",
+            utc_day="2026-12-06",
+        ),
+    )
+
+    spec = json.loads(Path("config/f09_spec_v1.json").read_text(encoding="utf-8"))
+    now = datetime(2026, 12, 6, 12, 2, tzinfo=timezone.utc)
+    t0 = int((now - timedelta(hours=4 * 250)).timestamp() * 1000)
+    rows = []
+    for i in range(250):
+        ts = t0 + i * 4 * 3600 * 1000
+        close = 100.0 + i * 0.2 if i < 249 else 180.0
+        for inst in ("BTC_USDC-PERPETUAL", "ETH_USDC-PERPETUAL"):
+            rows.append({
+                "instrument_name": inst,
+                "timestamp_ms": ts,
+                "open": close - 0.5,
+                "high": close + 1.0,
+                "low": close - 1.0,
+                "close": close,
+                "volume": 1000.0,
+            })
+    candles = pd.DataFrame(rows)
+    funding = pd.DataFrame(columns=["instrument_name", "timestamp_ms", "interest_8h"])
+
+    try:
+        res = runner.execute_f09_testnet_cycle(
+            client=client,
+            gateway=gw,
+            candles_4h=candles,
+            funding_hourly=funding,
+            spec=spec,
+            allow_live_orders=True,
+            now_utc=now,
+            enforce_daily_risk_guard=True,
+        )
+        assert res["status"] == "COMPLETED"
+        assert res["daily_risk_guard"]["enforced"] is True
+        assert res["daily_risk_guard"]["allowed"] is False
+        assert res["daily_risk_guard"]["reason"] == "MAX_DAILY_LOSS_LIMIT"
+        assert res["executed_entries"] == []
+        assert res["planned_orders"] == []
+    finally:
+        gw.close()
+        ledger.close()
+
+
+def test_f09_auto_quarantines_admin_locked_open_positions(tmp_path: Path):
+    import json
+    from datetime import timedelta
+    import scripts.run_f09_testnet_live as runner
+
+    ledger = ExecutionLedger(tmp_path / "lock.sqlite", require_writer_fence=True)
+    gw = create_deribit_execution_gateway(
+        ledger, CircuitBreaker(), account_id="f09-lock", owner_id="test", lease_key="F09:LOCK", ttl_seconds=60.0
+    )
+
+    class _LockedBookClient(_FakeTestnetClient):
+        def is_venue_locked(self, currency="USDC", instrument_name=None):
+            return instrument_name == "SUI_USDC-PERPETUAL"
+
+        def get_positions(self):
+            return [{
+                "instrument_name": "SUI_USDC-PERPETUAL",
+                "size": 10.0,
+                "size_currency": 10.0,
+                "direction": "buy",
+                "average_price": 3.5,
+            }]
+
+    client = _LockedBookClient(gw)
+    spec = json.loads(Path("config/f09_spec_v1.json").read_text(encoding="utf-8"))
+    now = datetime(2026, 12, 6, 12, 2, tzinfo=timezone.utc)
+    t0 = int((now - timedelta(hours=4 * 250)).timestamp() * 1000)
+    rows = []
+    for i in range(250):
+        ts = t0 + i * 4 * 3600 * 1000
+        close = 100.0 + i * 0.1
+        rows.append({
+            "instrument_name": "BTC_USDC-PERPETUAL",
+            "timestamp_ms": ts,
+            "open": close - 0.5,
+            "high": close + 1.0,
+            "low": close - 1.0,
+            "close": close,
+            "volume": 1000.0,
+        })
+    candles = pd.DataFrame(rows)
+    funding = pd.DataFrame(columns=["instrument_name", "timestamp_ms", "interest_8h"])
+
+    try:
+        res = runner.execute_f09_testnet_cycle(
+            client=client,
+            gateway=gw,
+            candles_4h=candles,
+            funding_hourly=funding,
+            spec=spec,
+            allow_live_orders=False,
+            now_utc=now,
+        )
+        assert res["status"] == "COMPLETED"
+        assert "SUI_USDC-PERPETUAL" in res["auto_quarantined_locked_instruments"]
+        assert "SUI_USDC-PERPETUAL" in res["quarantined_locked_instruments"]
+        assert res["open_positions_count"] == 1
+        assert res["trailing_updates"] == []
+    finally:
+        gw.close()
+        ledger.close()
