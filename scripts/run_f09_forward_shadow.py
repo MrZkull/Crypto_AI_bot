@@ -54,7 +54,13 @@ def evaluate_f09_shadow_signals(
     )
     full = pd.merge_asof(full, btc_ema, on="timestamp_ms", direction="backward")
     full["btc_ema200"] = full["btc_ema200"].fillna(0.0)
-    full["liq_rank"] = full.groupby("timestamp_ms")["dollar_vol_30d"].rank(ascending=False, method="first")
+    full["_eligible_dollar_vol_30d"] = full["dollar_vol_30d"].where(full["coin_age_days"] >= min_age_days)
+    full["liq_rank"] = (
+        full.groupby("timestamp_ms")["_eligible_dollar_vol_30d"]
+        .rank(ascending=False, method="first")
+        .fillna(9999.0)
+    )
+    full.drop(columns=["_eligible_dollar_vol_30d"], inplace=True)
 
     signals: list[dict] = []
     seen_keys: set[tuple[str, int]] = set()
