@@ -3,6 +3,7 @@
 Eye of the Project â€” Autonomous Multi-Agent System Watchtower for Crypto_AI_bot.
 """
 from __future__ import annotations
+from collections.abc import Mapping
 
 import argparse
 import html
