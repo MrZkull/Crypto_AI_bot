@@ -865,13 +865,12 @@ nav {
 
   <!-- 3. MARKET PAGE -->
   <div class="page" id="page-market">
-    <div class="stats-row">
+    <div class="stats-row" style="grid-template-columns:repeat(auto-fit, minmax(175px, 1fr));">
       <div class="stat-card c-green"><div class="stat-label">Gainers</div><div class="stat-value green" id="mkt-gainers">0</div><div class="stat-sub" id="mkt-gainers-sub">loading...</div></div>
       <div class="stat-card c-red"><div class="stat-label">Losers</div><div class="stat-value red" id="mkt-losers">0</div><div class="stat-sub" id="mkt-losers-sub">loading...</div></div>
-      <div class="stat-card c-green"><div class="stat-label">Best 24h</div><div class="stat-value green" id="mkt-best">—</div><div class="stat-sub" id="mkt-best-sym">—</div></div>
-      <div class="stat-card c-red"><div class="stat-label">Worst 24h</div><div class="stat-value red" id="mkt-worst">—</div><div class="stat-sub" id="mkt-worst-sym">—</div>
-      <div class="stat-card c-cyan"><div class="stat-label">Most Traded (24h Vol)</div><div class="stat-value cyan" id="mkt-top-vol">?</div><div class="stat-sub" id="mkt-top-vol-sym">Total Vol: ?</div></div>
-    </div>
+      <div class="stat-card c-green"><div class="stat-label">Best 24h</div><div class="stat-value green" id="mkt-best">&mdash;</div><div class="stat-sub" id="mkt-best-sym">&mdash;</div></div>
+      <div class="stat-card c-red"><div class="stat-label">Worst 24h</div><div class="stat-value red" id="mkt-worst">&mdash;</div><div class="stat-sub" id="mkt-worst-sym">&mdash;</div></div>
+      <div class="stat-card c-cyan"><div class="stat-label">Most Traded (24h Vol)</div><div class="stat-value cyan" id="mkt-top-vol">&mdash;</div><div class="stat-sub" id="mkt-top-vol-sym">Total Vol: &mdash;</div></div>
     </div>
     <div class="g2" style="align-items:start">
       <div class="panel">
@@ -3226,7 +3225,12 @@ async function fetchMarketData() {
     const map = await apiFetch('/api/market', {});
     let gainers=0, losers=0, best=null, worst=null, topVolSym=null, totalVol=0;
     const grid = document.getElementById('mktPairsGrid');
-    const universe = Array.from(new Set([...(Array.isArray(ALL_COINS) ? ALL_COINS : []), ...Object.keys(map)]));
+    const apiSyms = Object.keys(map);
+    if (apiSyms.length > (Array.isArray(ALL_COINS) ? ALL_COINS.length : 0)) {
+      ALL_COINS = apiSyms;
+      if (typeof buildCoinChips === 'function') buildCoinChips();
+    }
+    const universe = Array.from(new Set([...(Array.isArray(ALL_COINS) ? ALL_COINS : []), ...apiSyms]));
     const sortedCoins = universe
       .filter(sym => map[sym])
       .sort((a, b) => parseFloat(map[b].quoteVolume || 0) - parseFloat(map[a].quoteVolume || 0));
@@ -3247,7 +3251,7 @@ async function fetchMarketData() {
         const dec = price < 1 ? 4 : price < 100 ? 2 : 0;
         const volStr = qVol >= 1e9 ? `$${(qVol/1e9).toFixed(2)}B` : `$${(qVol/1e6).toFixed(1)}M`;
         const rngHtml = (hi > 0 && lo > 0)
-          ? `<div style="font-size:9px;color:var(--text3);font-family:var(--mono);margin-top:2px;">L:${lo.toLocaleString('en',{maximumFractionDigits:dec})} ? H:${hi.toLocaleString('en',{maximumFractionDigits:dec})}</div>`
+          ? `<div style="font-size:9px;color:var(--text3);font-family:var(--mono);margin-top:2px;">L:${lo.toLocaleString('en',{maximumFractionDigits:dec})} | H:${hi.toLocaleString('en',{maximumFractionDigits:dec})}</div>`
           : '';
         return `<div class="market-card">
           <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
@@ -3275,7 +3279,7 @@ async function fetchMarketData() {
       const topVStr = topV >= 1e9 ? `$${(topV/1e9).toFixed(2)}B` : `$${(topV/1e6).toFixed(1)}M`;
       const totVStr = totalVol >= 1e9 ? `$${(totalVol/1e9).toFixed(2)}B` : `$${(totalVol/1e6).toFixed(1)}M`;
       document.getElementById('mkt-top-vol').textContent = topVStr;
-      document.getElementById('mkt-top-vol-sym').textContent = `${topVolSym} ? Total: ${totVStr}`;
+      document.getElementById('mkt-top-vol-sym').textContent = `${topVolSym} | Total: ${totVStr}`;
     }
     fetchBtcAtr();
   } catch(e) { console.warn('Market fetch error:', e); }
@@ -4021,10 +4025,23 @@ window.renderWatchtowerTree = function() {
   const res = window._wtState.research || {};
   let html = '';
 
-  const rawTracked = Array.isArray(window._wtState.trackedIssues) ? [...window._wtState.trackedIssues] : [];
-  if (!rawTracked.length && window._wtState.latestEye && window._wtState.latestEye.issue_tracker) {
-    rawTracked.push(...Object.values(window._wtState.latestEye.issue_tracker));
+  const trackerMap = {};
+  if (Array.isArray(window._wtState.trackedIssues)) {
+    for (const item of window._wtState.trackedIssues) {
+      if (item && item.issue_key) trackerMap[item.issue_key] = item;
+    }
   }
+  if (window._wtState.latestEye && window._wtState.latestEye.issue_tracker && typeof window._wtState.latestEye.issue_tracker === 'object') {
+    for (const [k, v] of Object.entries(window._wtState.latestEye.issue_tracker)) {
+      if (v && typeof v === 'object') trackerMap[k] = v;
+    }
+  }
+  const rawTracked = Object.values(trackerMap).sort((a, b) => {
+    const ao = String(a.status || '').toUpperCase() === 'OPEN' ? 0 : 1;
+    const bo = String(b.status || '').toUpperCase() === 'OPEN' ? 0 : 1;
+    if (ao !== bo) return ao - bo;
+    return (Date.parse(b.last_seen_utc || '') || 0) - (Date.parse(a.last_seen_utc || '') || 0);
+  });
   const openTotal = rawTracked.filter(x => String(x.status || '').toUpperCase() === 'OPEN').length;
   const resolvedTotal = rawTracked.filter(x => String(x.status || '').toUpperCase() === 'RESOLVED').length;
   const filteredTracked = rawTracked.filter(item => {
@@ -4166,7 +4183,16 @@ window.renderWatchtowerTree = function() {
 
           ${issues.length ? `<div style="margin-bottom:10px;padding:8px 10px;border-radius:6px;background:rgba(127,29,29,0.22);border:1px solid rgba(248,113,113,0.3);">
             <div style="font-weight:700;color:#fca5a5;margin-bottom:4px;">Flagged Issues (${issues.length}):</div>
-            <ul style="margin:0;padding-left:18px;line-height:1.55;">${issues.map(iss => `<li>${window._esc(iss)}</li>`).join('')}</ul>
+            <ul style="margin:0;padding-left:18px;line-height:1.65;">${issues.map((iss, iIdx) => {
+              const sList = Array.isArray(run.structured_issues) ? run.structured_issues : [];
+              const k = sList[iIdx]?.issue_key;
+              const tracked = k ? trackerMap[k] : null;
+              const isResolved = tracked && String(tracked.status || '').toUpperCase() === 'RESOLVED';
+              const badge = isResolved
+                ? '<span class="wt-pill" style="background:rgba(16,185,129,0.16);color:#6ee7b7;border:1px solid rgba(16,185,129,0.35);margin-right:6px;">RESOLVED</span>'
+                : '<span class="wt-pill" style="background:rgba(239,68,68,0.2);color:#fca5a5;border:1px solid rgba(248,113,113,0.45);margin-right:6px;">OPEN</span>';
+              return `<li>${badge}${window._esc(iss)}</li>`;
+            }).join('')}</ul>
           </div>` : ''}
 
           <div class="wt-branch">

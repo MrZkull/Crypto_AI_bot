@@ -21,7 +21,7 @@ TIER_BIG3 = [
     "ETHUSDT",   # Deribit Min Lot: 0.0001 ETH ≈ $0.25 (Vol: $773M)
     "BNBUSDT",   # Deribit Min Lot: 0.001 BNB  ≈ $0.70 (Vol: $121M)
     "SOLUSDT",   # Deribit Min Lot: 0.001 SOL  ≈ $0.10 (Vol: $363M)
-    # "BTCUSDT", # 🔒 Min Lot: 0.0001 BTC ≈ $7.75 (Enable when Capital >= $100 / ₹8,500)
+    "BTCUSDT",   # Deribit Min Lot: 0.0001 BTC (Full 26-pair F09 universe)
 ]
 
 # 🏆 Tier 2: Core Proven Winners

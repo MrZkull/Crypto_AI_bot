@@ -2722,6 +2722,33 @@ def api_eye_report():
             return jsonify({"ok": False, "error": "unauthorized"}), 401
         data = request.get_json(silent=True) or {}
         report_file.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        try:
+            hist_file = Path("eye_history.json")
+            hist_list = json.loads(hist_file.read_text(encoding="utf-8")) if hist_file.exists() else []
+            if not isinstance(hist_list, list):
+                hist_list = []
+            v = data.get("verdict") or {}
+            t = data.get("telemetry") or {}
+            ts = t.get("timestamp_utc") or ""
+            if v and ts:
+                entry = {
+                    "timestamp_utc": ts,
+                    "severity": v.get("severity", "OK"),
+                    "summary": v.get("summary", ""),
+                    "issues": v.get("issues") or [],
+                    "structured_issues": v.get("structured_issues") or [],
+                    "issue_tracker": data.get("issue_tracker") or {},
+                    "recommended_action": v.get("recommended_action", ""),
+                    "judge_mode": v.get("judge_mode", "deterministic_rules"),
+                    "agent_a_ledger": t.get("agent_a_ledger") or {},
+                    "agent_b_workflows": t.get("agent_b_workflows") or {},
+                    "agent_c_render": t.get("agent_c_render") or {},
+                }
+                hist_list = [h for h in hist_list if isinstance(h, dict) and h.get("timestamp_utc") != ts]
+                hist_list.append(entry)
+                hist_file.write_text(json.dumps(hist_list[-60:], indent=2), encoding="utf-8")
+        except Exception:
+            pass
         return jsonify({"ok": True})
     if not report_file.exists():
         _hydrate_ai_reports_from_gist()
