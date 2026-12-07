@@ -72,7 +72,7 @@ TIER_NEW_VERIFIED = [
     # "PAXGUSDT",   # 🔒 Gold Peg
 ]
 
-# Active Universe (25 Pairs with High Liquidity + Sizing Fit)
+# Active Universe (26 Pairs with High Liquidity + Sizing Fit)
 SYMBOLS = TIER_BIG3 + TIER_PROVEN + TIER_MICRO_GEMS + TIER_MAJORS_ALTS + TIER_NEW_VERIFIED
 
 COIN_TIERS = {

@@ -240,50 +240,154 @@ def agent_c_render_health_probe(health_url: str) -> dict[str, Any]:
 
 def deterministic_judge(bundle: dict[str, Any]) -> dict[str, Any]:
     issues: list[str] = []
+    structured_issues: list[dict[str, Any]] = []
     severity = "OK"
+
+    def _add_issue(key: str, category: str, sev: str, msg: str) -> None:
+        issues.append(msg)
+        structured_issues.append({
+            "issue_key": key,
+            "category": category,
+            "severity": sev,
+            "message": msg,
+        })
 
     ledger = bundle.get("agent_a_ledger", {})
     if ledger.get("admission_gate_blocking_intents", 0) > 0:
         severity = "CRITICAL"
-        issues.append(
-            f"Admission gate blocked by {ledger['admission_gate_blocking_intents']} FLAT_VERIFIED intent(s) with non-zero required_protection_quantity."
+        _add_issue(
+            "ledger:admission_gate_blocking",
+            "LEDGER",
+            "CRITICAL",
+            f"Admission gate blocked by {ledger['admission_gate_blocking_intents']} FLAT_VERIFIED intent(s) with non-zero required_protection_quantity.",
         )
     if ledger.get("unprotected_open_entries", 0) > 0:
         severity = "CRITICAL"
-        issues.append(f"{ledger['unprotected_open_entries']} filled entry intent(s) lack verified protection.")
+        details = ledger.get("unprotected_intent_details") or []
+        if details:
+            for d in details:
+                iid = str(d.get("intent_id") or "unknown")
+                inst = str(d.get("instrument_id") or "")
+                _add_issue(
+                    f"ledger:unprotected_open:{iid}",
+                    "LEDGER",
+                    "CRITICAL",
+                    f"Unprotected open entry {iid} ({inst} {d.get('side', '')} qty={d.get('filled_quantity', '')}, protection={d.get('protection_state', '')}).",
+                )
+        else:
+            _add_issue(
+                "ledger:unprotected_open:aggregate",
+                "LEDGER",
+                "CRITICAL",
+                f"{ledger['unprotected_open_entries']} filled entry intent(s) lack verified protection.",
+            )
     if ledger.get("flat_unexplained_count", 0) > 0:
         severity = "CRITICAL"
-        issues.append(f"{ledger['flat_unexplained_count']} FLAT_UNEXPLAINED intent(s) require trade-history audit.")
+        _add_issue(
+            "ledger:flat_unexplained",
+            "LEDGER",
+            "CRITICAL",
+            f"{ledger['flat_unexplained_count']} FLAT_UNEXPLAINED intent(s) require trade-history audit.",
+        )
     if ledger.get("status") == "ERROR":
         severity = "CRITICAL"
-        issues.append(f"Ledger audit error: {ledger.get('reason')}")
+        _add_issue(
+            "ledger:audit_error",
+            "LEDGER",
+            "CRITICAL",
+            f"Ledger audit error: {ledger.get('reason')}",
+        )
 
     cusum = ledger.get("cusum_drift", {})
     if cusum.get("decay_alert"):
         if severity == "OK":
             severity = "WARN"
-        issues.append(f"CUSUM decay alert (neg={cusum.get('cusum_neg')} > thr={cusum.get('threshold')}).")
+        _add_issue(
+            "ledger:cusum_decay",
+            "LEDGER",
+            "WARN",
+            f"CUSUM decay alert (neg={cusum.get('cusum_neg')} > thr={cusum.get('threshold')}).",
+        )
 
     wf = bundle.get("agent_b_workflows", {}).get("latest_workflow_runs", {})
     for name, info in wf.items():
         if info.get("conclusion") == "failure":
             if severity == "OK":
                 severity = "WARN"
-            issues.append(f"Workflow '{name}' (#{info.get('run_number')}) failed on {info.get('head_sha')}.")
+            _add_issue(
+                f"workflow:failure:{name}",
+                "PIPELINES",
+                "WARN",
+                f"Workflow '{name}' (#{info.get('run_number')}) failed on {info.get('head_sha')}.",
+            )
 
     render = bundle.get("agent_c_render", {})
     if render.get("http_status") not in (None, 200) and render.get("status") != "SKIPPED":
         if severity == "OK":
             severity = "WARN"
-        issues.append(f"Render health probe returned HTTP {render.get('http_status')}.")
+        _add_issue(
+            "render:health_http",
+            "RENDER",
+            "WARN",
+            f"Render health probe returned HTTP {render.get('http_status')}.",
+        )
 
     return {
         "severity": severity,
         "summary": "All systems nominal; zero ledger blocks or workflow failures." if not issues else " | ".join(issues),
         "issues": issues,
+        "structured_issues": structured_issues,
         "recommended_action": "None required." if not issues else "Inspect flagged component before next scan window.",
         "judge_mode": "deterministic_rules",
     }
+
+
+def reconcile_issue_lifecycle(
+    prior_tracker: Mapping[str, Any] | None,
+    structured_issues: list[Mapping[str, Any]],
+    scan_ts_utc: str,
+) -> dict[str, dict[str, Any]]:
+    """Transition resolved issues to RESOLVED automatically while keeping full history."""
+    tracker: dict[str, dict[str, Any]] = {}
+    if isinstance(prior_tracker, Mapping):
+        for k, v in prior_tracker.items():
+            if isinstance(v, Mapping):
+                tracker[str(k)] = dict(v)
+
+    active_keys: set[str] = set()
+    for item in structured_issues:
+        key = str(item.get("issue_key") or "").strip()
+        if not key:
+            continue
+        active_keys.add(key)
+        existing = tracker.get(key)
+        if existing:
+            existing["status"] = "OPEN"
+            existing["severity"] = item.get("severity", existing.get("severity", "WARN"))
+            existing["category"] = item.get("category", existing.get("category", "SYSTEM"))
+            existing["message"] = item.get("message", existing.get("message", ""))
+            existing["last_seen_utc"] = scan_ts_utc
+            existing["resolved_at_utc"] = None
+            existing["occurrences"] = int(existing.get("occurrences", 1)) + 1
+        else:
+            tracker[key] = {
+                "issue_key": key,
+                "status": "OPEN",
+                "severity": item.get("severity", "WARN"),
+                "category": item.get("category", "SYSTEM"),
+                "message": item.get("message", ""),
+                "first_seen_utc": scan_ts_utc,
+                "last_seen_utc": scan_ts_utc,
+                "resolved_at_utc": None,
+                "occurrences": 1,
+            }
+
+    for key, rec in tracker.items():
+        if key not in active_keys and str(rec.get("status", "")).upper() != "RESOLVED":
+            rec["status"] = "RESOLVED"
+            rec["resolved_at_utc"] = scan_ts_utc
+
+    return tracker
 
 
 def gemini_judge(bundle: dict[str, Any], api_key: str, model: str = "gemini-3.8-flash") -> dict[str, Any]:
@@ -486,13 +590,32 @@ def append_history_to_gist(report: dict[str, Any], gist_id: str, token: str, max
     except Exception:
         history = []
 
+    prior_tracker: dict[str, Any] = {}
+    for h in history:
+        if isinstance(h, dict) and isinstance(h.get("issue_tracker"), dict):
+            prior_tracker.update(h["issue_tracker"])
+    local_hist = Path("eye_history.json")
+    if not prior_tracker and local_hist.exists():
+        try:
+            for h in json.loads(local_hist.read_text(encoding="utf-8")):
+                if isinstance(h, dict) and isinstance(h.get("issue_tracker"), dict):
+                    prior_tracker.update(h["issue_tracker"])
+        except Exception:
+            pass
+
     v = report.get("verdict") or {}
     t = report.get("telemetry") or {}
+    scan_ts = t.get("timestamp_utc") or datetime.now(timezone.utc).isoformat()
+    tracker = reconcile_issue_lifecycle(prior_tracker, v.get("structured_issues") or [], scan_ts)
+    report["issue_tracker"] = tracker
+
     entry = {
-        "timestamp_utc": t.get("timestamp_utc") or datetime.now(timezone.utc).isoformat(),
+        "timestamp_utc": scan_ts,
         "severity": v.get("severity", "OK"),
         "summary": v.get("summary", ""),
         "issues": v.get("issues") or [],
+        "structured_issues": v.get("structured_issues") or [],
+        "issue_tracker": tracker,
         "recommended_action": v.get("recommended_action", ""),
         "judge_mode": v.get("judge_mode", "deterministic_rules"),
         "agent_a_ledger": t.get("agent_a_ledger") or {},
@@ -538,7 +661,16 @@ def main() -> int:
         api_key=os.getenv("GEMINI_API_KEY", "").strip(),
         model=os.getenv("GEMINI_WATCHER_MODEL", "gemini-3.8-flash").strip(),
     )
-    report = {"verdict": verdict, "telemetry": bundle}
+    local_prior: dict[str, Any] = {}
+    if Path("eye_history.json").exists():
+        try:
+            for h in json.loads(Path("eye_history.json").read_text(encoding="utf-8")):
+                if isinstance(h, dict) and isinstance(h.get("issue_tracker"), dict):
+                    local_prior.update(h["issue_tracker"])
+        except Exception:
+            pass
+    tracker_now = reconcile_issue_lifecycle(local_prior, verdict.get("structured_issues") or [], bundle["timestamp_utc"])
+    report = {"verdict": verdict, "telemetry": bundle, "issue_tracker": tracker_now}
     Path(args.output).write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
     print(json.dumps(report, indent=2, default=str))
 

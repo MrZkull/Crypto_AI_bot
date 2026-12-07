@@ -1575,6 +1575,9 @@ def api_market():
                         "lastPrice": float(item.get("lastPrice", 0)),
                         "priceChangePercent": float(item.get("priceChangePercent", 0)),
                         "quoteVolume": float(item.get("quoteVolume", 0)),
+                        "highPrice": float(item.get("highPrice", 0)),
+                        "lowPrice": float(item.get("lowPrice", 0)),
+                        "count": int(item.get("count", 0)),
                     }
     except Exception: pass
     return jsonify(prices)
@@ -2895,7 +2898,23 @@ def api_eye_history():
                     }]
             except Exception:
                 pass
-    return jsonify({"count": len(items), "runs": items})
+    tracker = {}
+    for it in items:
+        if isinstance(it, dict) and isinstance(it.get("issue_tracker"), dict):
+            tracker.update(it["issue_tracker"])
+    eye_p2 = Path("eye_report.json")
+    if eye_p2.exists():
+        try:
+            rep2 = json.loads(eye_p2.read_text(encoding="utf-8"))
+            if isinstance(rep2.get("issue_tracker"), dict):
+                tracker.update(rep2["issue_tracker"])
+        except Exception:
+            pass
+    issue_list = sorted(
+        tracker.values(),
+        key=lambda x: (0 if str(x.get("status", "")).upper() == "OPEN" else 1, str(x.get("last_seen_utc") or "")),
+    )
+    return jsonify({"count": len(items), "runs": items, "issues": issue_list})
 
 
 
