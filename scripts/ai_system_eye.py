@@ -424,6 +424,7 @@ def gemini_judge(bundle: dict[str, Any], api_key: str, model: str = "gemini-3.8-
                 if rank.get(parsed.get("severity"), 0) < rank[base_verdict["severity"]]:
                     parsed["severity"] = base_verdict["severity"]
                     parsed["issues"] = list(dict.fromkeys(base_verdict["issues"] + parsed.get("issues", [])))
+                parsed["structured_issues"] = list(base_verdict.get("structured_issues") or [])
                 parsed["judge_mode"] = f"gemini:{cand}"
                 return parsed
             except Exception as exc:
@@ -663,7 +664,32 @@ def main() -> int:
         model=os.getenv("GEMINI_WATCHER_MODEL", "gemini-3.8-flash").strip(),
     )
     local_prior: dict[str, Any] = {}
-    if Path("eye_history.json").exists():
+    gist_id_env = os.getenv("AI_STATE_GIST_ID", "").strip()
+    gist_tok_env = os.getenv("AI_STATE_GIST_TOKEN", "").strip()
+    if gist_id_env and gist_tok_env:
+        try:
+            g_url = f"https://api.github.com/gists/{urllib.parse.quote(gist_id_env)}"
+            g_req = urllib.request.Request(
+                g_url,
+                headers={
+                    "Authorization": f"Bearer {gist_tok_env}",
+                    "Accept": "application/vnd.github+json",
+                    "X-GitHub-Api-Version": "2022-11-28",
+                    "User-Agent": "CryptoAIBot-SystemEye/1.3",
+                },
+                method="GET",
+            )
+            with urllib.request.urlopen(g_req, timeout=20.0) as g_resp:
+                if g_resp.status == 200:
+                    g_files = json.loads(g_resp.read().decode("utf-8", errors="replace")).get("files") or {}
+                    raw_h = (g_files.get("eye_history.json") or {}).get("content")
+                    if raw_h:
+                        for h in json.loads(raw_h):
+                            if isinstance(h, dict) and isinstance(h.get("issue_tracker"), dict):
+                                local_prior.update(h["issue_tracker"])
+        except Exception:
+            pass
+    if not local_prior and Path("eye_history.json").exists():
         try:
             for h in json.loads(Path("eye_history.json").read_text(encoding="utf-8")):
                 if isinstance(h, dict) and isinstance(h.get("issue_tracker"), dict):
