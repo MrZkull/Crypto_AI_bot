@@ -2709,6 +2709,19 @@ def _hydrate_ai_reports_from_gist() -> None:
         pass
 
 
+@app.route("/api/f09/backtest-baseline", methods=["GET"])
+def api_f09_backtest_baseline():
+    import json
+    from pathlib import Path
+    p = Path("research/f09_backtest_baseline.json")
+    if p.exists():
+        try:
+            return jsonify(json.loads(p.read_text(encoding="utf-8")))
+        except Exception:
+            pass
+    return jsonify({"generated_at_utc": None, "variants": []})
+
+
 @app.route("/api/eye-report", methods=["GET", "POST"])
 def api_eye_report():
     from flask import request, jsonify

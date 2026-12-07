@@ -1270,6 +1270,16 @@ nav {
       </div>
     </div>
 
+    <div class="panel" id="f09-backtest-baseline-panel">
+      <div class="panel-header">
+        <span class="panel-title">Backtest Baseline vs. Forward Shadow &amp; Dry-Spell Tracker</span>
+        <span class="panel-badge" style="color:var(--cyan);border-color:var(--cyan)" id="f09-bt-meta">DERIBIT MAINNET 4H</span>
+      </div>
+      <div class="panel-body" id="f09-bt-body">
+        <div style="font-size:12px;color:var(--text3);">Loading Mainnet 4H backtest baselines (F09 v1 vs. F10 Fast Shadow)...</div>
+      </div>
+    </div>
+
     <div class="panel" id="f09-gate-panel">
       <div class="panel-header">
         <span class="panel-title">F09 Shadow Gate &amp; Underwater Drawdown Breakdown</span>
@@ -4384,5 +4394,69 @@ window.loadLiveQuantAnalytics = async function() {
   } catch (e) { console.warn('Live quant load error', e); }
 };
 document.addEventListener('DOMContentLoaded', () => { setTimeout(window.loadLiveQuantAnalytics, 1500); });
+</script>
+<script>
+window.loadF09BacktestBaseline = async function() {
+  const body = document.getElementById('f09-bt-body');
+  const meta = document.getElementById('f09-bt-meta');
+  if (!body) return;
+  try {
+    const r = await fetch('/api/f09/backtest-baseline', { credentials: 'same-origin' });
+    if (!r.ok) return;
+    const d = await r.json();
+    const vars = Array.isArray(d.variants) ? d.variants : [];
+    if (!vars.length) {
+      body.innerHTML = '<div style="font-size:12px;color:var(--text3);">No backtest baseline exported yet. Run scripts/run_f09_backtest_baseline.py.</div>';
+      return;
+    }
+    if (meta && d.generated_at_utc) {
+      meta.textContent = `${d.instruments_fetched || 0} PAIRS | ${String(d.generated_at_utc).slice(0, 16).replace('T', ' ')} UTC`;
+    }
+    const rows = vars.map(v => {
+      const pfCol = v.profit_factor >= 1.15 ? 'var(--green)' : (v.profit_factor >= 1.0 ? 'var(--amber)' : 'var(--red)');
+      const dryCol = (v.days_since_last_signal <= v.longest_dry_spell_days) ? 'var(--cyan)' : 'var(--amber)';
+      const mo80 = v.estimated_months_to_80_trades != null ? `${v.estimated_months_to_80_trades} mo` : 'N/A';
+      return `<tr style="border-bottom:1px solid var(--border,#243044);">
+        <td style="padding:8px 10px;">
+          <div style="font-weight:700;color:var(--text);">${v.label || v.variant_id}</div>
+          <div style="font-size:10px;color:var(--text3);font-family:var(--mono);">${v.rules_summary || ''}</div>
+        </td>
+        <td style="padding:8px 10px;text-align:right;font-family:var(--mono);">${v.active_eligible_coins}</td>
+        <td style="padding:8px 10px;text-align:right;font-family:var(--mono);font-weight:700;">${v.trade_count} <span style="color:var(--text3);font-weight:400;">(${v.trades_per_month}/mo)</span></td>
+        <td style="padding:8px 10px;text-align:right;font-family:var(--mono);">${v.win_rate_pct}%</td>
+        <td style="padding:8px 10px;text-align:right;font-family:var(--mono);font-weight:700;color:${pfCol};">${v.profit_factor}</td>
+        <td style="padding:8px 10px;text-align:right;font-family:var(--mono);">${v.psr}</td>
+        <td style="padding:8px 10px;text-align:right;font-family:var(--mono);color:var(--red);">${v.max_drawdown_pct}%</td>
+        <td style="padding:8px 10px;text-align:right;font-family:var(--mono);color:${dryCol};">${v.days_since_last_signal}d / ${v.longest_dry_spell_days}d</td>
+        <td style="padding:8px 10px;text-align:right;font-family:var(--mono);">${mo80}</td>
+      </tr>`;
+    }).join('');
+    body.innerHTML = `<div style="overflow-x:auto;">
+      <table style="width:100%;border-collapse:collapse;font-size:12px;">
+        <thead>
+          <tr style="border-bottom:1px solid var(--border,#243044);color:var(--text3);font-size:10px;text-transform:uppercase;">
+            <th style="padding:6px 10px;text-align:left;">Strategy Variant</th>
+            <th style="padding:6px 10px;text-align:right;">Coins</th>
+            <th style="padding:6px 10px;text-align:right;">Trades (Rate)</th>
+            <th style="padding:6px 10px;text-align:right;">Win%</th>
+            <th style="padding:6px 10px;text-align:right;">PF</th>
+            <th style="padding:6px 10px;text-align:right;">PSR</th>
+            <th style="padding:6px 10px;text-align:right;">Max DD</th>
+            <th style="padding:6px 10px;text-align:right;">Cur / Max Dry</th>
+            <th style="padding:6px 10px;text-align:right;">Est. 80 Trades</th>
+          </tr>
+        </thead>
+        <tbody>${rows}</tbody>
+      </table>
+    </div>`;
+  } catch (e) {
+    console.warn('Backtest baseline load error:', e);
+  }
+};
+document.addEventListener('DOMContentLoaded', () => {
+  window.loadF09BacktestBaseline();
+  const navQ = document.getElementById('nav-quant');
+  if (navQ) navQ.addEventListener('click', () => setTimeout(window.loadF09BacktestBaseline, 150));
+});
 </script>
 </body>
