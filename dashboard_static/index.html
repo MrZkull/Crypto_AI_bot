@@ -869,7 +869,9 @@ nav {
       <div class="stat-card c-green"><div class="stat-label">Gainers</div><div class="stat-value green" id="mkt-gainers">0</div><div class="stat-sub" id="mkt-gainers-sub">loading...</div></div>
       <div class="stat-card c-red"><div class="stat-label">Losers</div><div class="stat-value red" id="mkt-losers">0</div><div class="stat-sub" id="mkt-losers-sub">loading...</div></div>
       <div class="stat-card c-green"><div class="stat-label">Best 24h</div><div class="stat-value green" id="mkt-best">—</div><div class="stat-sub" id="mkt-best-sym">—</div></div>
-      <div class="stat-card c-red"><div class="stat-label">Worst 24h</div><div class="stat-value red" id="mkt-worst">—</div><div class="stat-sub" id="mkt-worst-sym">—</div></div>
+      <div class="stat-card c-red"><div class="stat-label">Worst 24h</div><div class="stat-value red" id="mkt-worst">—</div><div class="stat-sub" id="mkt-worst-sym">—</div>
+      <div class="stat-card c-cyan"><div class="stat-label">Most Traded (24h Vol)</div><div class="stat-value cyan" id="mkt-top-vol">?</div><div class="stat-sub" id="mkt-top-vol-sym">Total Vol: ?</div></div>
+    </div>
     </div>
     <div class="g2" style="align-items:start">
       <div class="panel">
@@ -1364,6 +1366,11 @@ nav {
 
     <!-- Filter & Sort Toolbar -->
     <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;padding:12px;margin-bottom:14px;border:1px solid var(--border,#243044);border-radius:10px;background:var(--card,#111827);">
+      <select id="wt-filter-status" class="wt-ctrl" onchange="window.renderWatchtowerTree()">
+        <option value="ALL">Issue Status: All (Open &amp; Resolved)</option>
+        <option value="OPEN">OPEN Issues Only</option>
+        <option value="RESOLVED">RESOLVED History Only</option>
+      </select>
       <select id="wt-filter-sev" class="wt-ctrl" onchange="window.renderWatchtowerTree()">
         <option value="ALL">Severity: All</option>
         <option value="CRITICAL">CRITICAL Only</option>
@@ -3217,38 +3224,59 @@ async function fetchMarketData() {
 
   try {
     const map = await apiFetch('/api/market', {});
-    let gainers=0, losers=0, best=null, worst=null;
+    let gainers=0, losers=0, best=null, worst=null, topVolSym=null, totalVol=0;
     const grid = document.getElementById('mktPairsGrid');
-    
-    if (grid && Object.keys(map).length) {
-      grid.innerHTML = ALL_COINS.map(sym => {
+    const universe = Array.from(new Set([...(Array.isArray(ALL_COINS) ? ALL_COINS : []), ...Object.keys(map)]));
+    const sortedCoins = universe
+      .filter(sym => map[sym])
+      .sort((a, b) => parseFloat(map[b].quoteVolume || 0) - parseFloat(map[a].quoteVolume || 0));
+
+    if (grid && sortedCoins.length) {
+      grid.innerHTML = sortedCoins.map((sym, idx) => {
         const t = map[sym];
-        if (!t) return '';
         const price = parseFloat(t.lastPrice || 0);
         const chg   = parseFloat(t.priceChangePercent || 0);
+        const qVol  = parseFloat(t.quoteVolume || 0);
+        const hi    = parseFloat(t.highPrice || 0);
+        const lo    = parseFloat(t.lowPrice || 0);
+        totalVol += qVol;
         if (chg > 0) gainers++; else losers++;
         if (!best  || chg > parseFloat(map[best]?.priceChangePercent||0)) best = sym;
         if (!worst || chg < parseFloat(map[worst]?.priceChangePercent||0)) worst = sym;
+        if (!topVolSym || qVol > parseFloat(map[topVolSym]?.quoteVolume||0)) topVolSym = sym;
         const dec = price < 1 ? 4 : price < 100 ? 2 : 0;
+        const volStr = qVol >= 1e9 ? `$${(qVol/1e9).toFixed(2)}B` : `$${(qVol/1e6).toFixed(1)}M`;
+        const rngHtml = (hi > 0 && lo > 0)
+          ? `<div style="font-size:9px;color:var(--text3);font-family:var(--mono);margin-top:2px;">L:${lo.toLocaleString('en',{maximumFractionDigits:dec})} ? H:${hi.toLocaleString('en',{maximumFractionDigits:dec})}</div>`
+          : '';
         return `<div class="market-card">
           <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
-            <span style="font-family:var(--sans);font-size:13px;font-weight:700;color:var(--text)">${sym.replace('USDT','')}</span>
+            <span style="font-family:var(--sans);font-size:13px;font-weight:700;color:var(--text)">#${idx+1} ${sym.replace('USDT','')}</span>
             <span class="mc-chg ${chg>=0?'up':'down'}">${pct(chg)}</span>
           </div>
           <div class="mc-price">$${price.toLocaleString('en',{minimumFractionDigits:dec,maximumFractionDigits:dec})}</div>
-          <div style="font-size:10px;color:var(--text3);font-family:var(--mono);">Vol: $${(parseFloat(t.quoteVolume||0)/1e6).toFixed(1)}M</div>
+          <div style="font-size:10px;color:var(--cyan);font-family:var(--mono);">Vol: ${volStr}</div>
+          ${rngHtml}
         </div>`;
       }).join('');
     }
-    
+
+    const totalCount = sortedCoins.length || ALL_COINS.length;
     document.getElementById('mkt-gainers').textContent = gainers;
     document.getElementById('mkt-losers').textContent = losers;
-    document.getElementById('mkt-gainers-sub').textContent = `of ${ALL_COINS.length} pairs`;
-    document.getElementById('mkt-losers-sub').textContent = `of ${ALL_COINS.length} pairs`;
-    document.getElementById('marketGridTitle').textContent = `All ${ALL_COINS.length} Pairs`;
+    document.getElementById('mkt-gainers-sub').textContent = `of ${totalCount} pairs`;
+    document.getElementById('mkt-losers-sub').textContent = `of ${totalCount} pairs`;
+    document.getElementById('marketGridTitle').textContent = `All ${totalCount} Pairs (Sorted by 24h Volume)`;
 
     if (best) { document.getElementById('mkt-best').textContent=pct(parseFloat(map[best].priceChangePercent||0)); document.getElementById('mkt-best-sym').textContent=best; }
     if (worst){ document.getElementById('mkt-worst').textContent=pct(parseFloat(map[worst].priceChangePercent||0));document.getElementById('mkt-worst-sym').textContent=worst; }
+    if (topVolSym && document.getElementById('mkt-top-vol')) {
+      const topV = parseFloat(map[topVolSym].quoteVolume || 0);
+      const topVStr = topV >= 1e9 ? `$${(topV/1e9).toFixed(2)}B` : `$${(topV/1e6).toFixed(1)}M`;
+      const totVStr = totalVol >= 1e9 ? `$${(totalVol/1e9).toFixed(2)}B` : `$${(totalVol/1e6).toFixed(1)}M`;
+      document.getElementById('mkt-top-vol').textContent = topVStr;
+      document.getElementById('mkt-top-vol-sym').textContent = `${topVolSym} ? Total: ${totVStr}`;
+    }
     fetchBtcAtr();
   } catch(e) { console.warn('Market fetch error:', e); }
 }
@@ -3940,6 +3968,7 @@ window.renderWatchtowerTree = function() {
   const root = document.getElementById('wt-tree-root');
   if (!root) return;
 
+  const statusFilter = (document.getElementById('wt-filter-status')?.value || 'ALL').toUpperCase();
   const sevFilter = (document.getElementById('wt-filter-sev')?.value || 'ALL').toUpperCase();
   const catFilter = (document.getElementById('wt-filter-cat')?.value || 'ALL').toUpperCase();
   const sortOrder = (document.getElementById('wt-sort-order')?.value || 'DESC').toUpperCase();
@@ -3991,6 +4020,49 @@ window.renderWatchtowerTree = function() {
   const aut = window._wtState.autopsy || {};
   const res = window._wtState.research || {};
   let html = '';
+
+  const rawTracked = Array.isArray(window._wtState.trackedIssues) ? [...window._wtState.trackedIssues] : [];
+  if (!rawTracked.length && window._wtState.latestEye && window._wtState.latestEye.issue_tracker) {
+    rawTracked.push(...Object.values(window._wtState.latestEye.issue_tracker));
+  }
+  const openTotal = rawTracked.filter(x => String(x.status || '').toUpperCase() === 'OPEN').length;
+  const resolvedTotal = rawTracked.filter(x => String(x.status || '').toUpperCase() === 'RESOLVED').length;
+  const filteredTracked = rawTracked.filter(item => {
+    const st = String(item.status || 'OPEN').toUpperCase();
+    const sv = String(item.severity || 'WARN').toUpperCase();
+    if (statusFilter !== 'ALL' && st !== statusFilter) return false;
+    if (sevFilter !== 'ALL' && sv !== sevFilter) return false;
+    if (q && !JSON.stringify(item).toLowerCase().includes(q)) return false;
+    return true;
+  });
+
+  html += `<details open>
+    <summary>
+      <div><span class="wt-caret">&#9654;</span><b>&#128203; Issue Lifecycle Ledger (Auto-Resolved &amp; Open History)</b> &mdash; <span style="color:#94a3b8;">Retains all historical issues without deletion</span></div>
+      <div style="display:flex;gap:8px;align-items:center;">
+        <span class="wt-pill" style="${openTotal > 0 ? window._sevStyle('CRITICAL') : window._sevStyle('OK')}">${openTotal} OPEN</span>
+        <span class="wt-pill" style="background:rgba(16,185,129,0.16);color:#6ee7b7;border:1px solid rgba(16,185,129,0.35);">${resolvedTotal} RESOLVED</span>
+      </div>
+    </summary>
+    <div class="wt-body">
+      ${filteredTracked.length ? filteredTracked.map(it => {
+        const isOpen = String(it.status || '').toUpperCase() === 'OPEN';
+        const stBadge = isOpen
+          ? `<span class="wt-pill" style="${window._sevStyle(it.severity || 'CRITICAL')}">OPEN &bull; ${window._esc(it.severity || 'WARN')}</span>`
+          : `<span class="wt-pill" style="background:rgba(16,185,129,0.16);color:#6ee7b7;border:1px solid rgba(16,185,129,0.35);">RESOLVED</span>`;
+        const firstIst = window._fmtIstParts(it.first_seen_utc || '').full;
+        const lastIst = window._fmtIstParts(it.last_seen_utc || '').full;
+        const resIst = it.resolved_at_utc ? window._fmtIstParts(it.resolved_at_utc).full : 'Active';
+        return `<div style="padding:8px 10px;margin-bottom:6px;border-radius:6px;background:${isOpen ? 'rgba(127,29,29,0.18)' : 'rgba(15,23,42,0.65)'};border:1px solid ${isOpen ? 'rgba(248,113,113,0.35)' : '#1e293b'};">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:4px;">
+            <div>${stBadge} <code style="margin-left:6px;color:#38bdf8;">${window._esc(it.issue_key || '')}</code></div>
+            <span style="font-size:11px;color:#94a3b8;">Seen ${window._esc(it.occurrences || 1)}x &bull; First: ${window._esc(firstIst)} &bull; ${isOpen ? `Last: ${window._esc(lastIst)}` : `Resolved: <b style="color:#6ee7b7;">${window._esc(resIst)}</b>`}</span>
+          </div>
+          <div style="font-size:12px;color:#e2e8f0;">${window._esc(it.message || '')}</div>
+        </div>`;
+      }).join('') : '<div style="color:#94a3b8;">No tracked issues match the current status/severity filter.</div>'}
+    </div>
+  </details>`;
 
   if (catFilter === 'ALL' || catFilter === 'AUTOPSY' || catFilter === 'RESEARCH') {
     const aSum = aut.summary || {};
@@ -4163,6 +4235,7 @@ window.loadAiIntelligencePanel = async function() {
     if (rHist.ok) {
       const hd = await rHist.json();
       window._wtState.runs = Array.isArray(hd.runs) ? hd.runs : [];
+      window._wtState.trackedIssues = Array.isArray(hd.issues) ? hd.issues : [];
     }
     if (rAut.ok) window._wtState.autopsy = await rAut.json();
     if (rRes.ok) window._wtState.research = await rRes.json();
