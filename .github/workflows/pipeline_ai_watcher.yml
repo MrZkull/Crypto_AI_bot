@@ -3,7 +3,7 @@ name: CryptoBot AI · Eye Watchtower & Alt-Data Archive
 on:
   schedule:
     # Staggered at minute :17 every 4 hours so it never collides with :00 Deribit rate limits
-    - cron: "17 */4 * * *"
+    - cron: "23 */4 * * *"
   workflow_dispatch:
     inputs:
       notify_always:

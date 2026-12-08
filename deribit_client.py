@@ -2165,34 +2165,54 @@ class DeribitClient:
         modes = (False, True) if historical is None else (bool(historical),)
         merged: list[dict] = []
         seen_ids: set[str] = set()
+        max_pages = 20
         try:
             for hist_flag in modes:
-                params = {
-                    "instrument_name": instrument,
-                    "start_timestamp": int(start_timestamp_ms),
-                    "count": int(count),
-                    "sorting": "asc",
-                }
-                if end_timestamp_ms is not None:
-                    params["end_timestamp"] = int(end_timestamp_ms)
-                if hist_flag:
-                    params["historical"] = True
-                result = self._get("/private/get_user_trades_by_instrument_and_time", params)
-                if isinstance(result, list):
-                    trades = result
-                elif isinstance(result, dict) and isinstance(result.get("trades"), list):
-                    trades = result["trades"]
-                else:
-                    raise ValueError(f"Malformed trade-history-by-time response for {instrument}")
-                if any(not isinstance(item, dict) for item in trades):
-                    raise ValueError(f"Malformed trade row for {instrument}")
-                for item in trades:
-                    tid = str(item.get("trade_id") or "").strip()
-                    if tid:
-                        if tid in seen_ids:
-                            continue
-                        seen_ids.add(tid)
-                    merged.append(item)
+                cursor_ms = int(start_timestamp_ms)
+                pages = 0
+                while True:
+                    pages += 1
+                    params = {
+                        "instrument_name": instrument,
+                        "start_timestamp": cursor_ms,
+                        "count": int(count),
+                        "sorting": "asc",
+                    }
+                    if end_timestamp_ms is not None:
+                        params["end_timestamp"] = int(end_timestamp_ms)
+                    if hist_flag:
+                        params["historical"] = True
+                    result = self._get("/private/get_user_trades_by_instrument_and_time", params)
+                    has_more = False
+                    if isinstance(result, list):
+                        trades = result
+                    elif isinstance(result, dict) and isinstance(result.get("trades"), list):
+                        trades = result["trades"]
+                        has_more = bool(result.get("has_more", False))
+                    else:
+                        raise ValueError(f"Malformed trade-history-by-time response for {instrument}")
+                    if any(not isinstance(item, dict) for item in trades):
+                        raise ValueError(f"Malformed trade row for {instrument}")
+                    added_this_page = 0
+                    max_ts_this_page = cursor_ms
+                    for item in trades:
+                        ts_val = int(item.get("timestamp") or 0)
+                        if ts_val > max_ts_this_page:
+                            max_ts_this_page = ts_val
+                        tid = str(item.get("trade_id") or "").strip()
+                        if tid:
+                            if tid in seen_ids:
+                                continue
+                            seen_ids.add(tid)
+                        merged.append(item)
+                        added_this_page += 1
+                    if not has_more:
+                        break
+                    if pages >= max_pages or added_this_page == 0 or max_ts_this_page < cursor_ms:
+                        raise RuntimeError(
+                            f"Unfinished trade-history pagination for {instrument} (pages={pages}, has_more=True)"
+                        )
+                    cursor_ms = max_ts_this_page
             merged.sort(key=lambda t: int(t.get("timestamp") or 0))
             return merged
         except Exception as exc:

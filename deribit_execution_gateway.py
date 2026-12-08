@@ -701,9 +701,21 @@ class DeribitExecutionGateway:
         if Decimal(str(refreshed.get("filled_quantity", "0"))) > 0:
             self._apply_exit_fill_if_linked(intent["intent_id"])
 
-    def reconcile_unresolved_intents(self, client: Any) -> list[dict]:
+    def reconcile_unresolved_intents(
+        self,
+        client: Any,
+        *,
+        lane: str = "X01",
+        flat_recheck_delay_s: float = 0.25,
+        dry_run: bool = False,
+    ) -> list[dict]:
         """Reconcile all unresolved intents for this account against live read-only client state."""
-        self._renew()
+        if not dry_run:
+            self._renew()
+        lane_norm = str(lane or "X01").strip().upper()
+        if not hasattr(self, "halted_instruments"):
+            self.halted_instruments: set[str] = set()
+        snap1_ts = time.time()
         unresolved = self.ledger.unresolved_intents(
             exchange=self.exchange,
             environment=self.environment,
@@ -774,25 +786,69 @@ class DeribitExecutionGateway:
                     and not inst_open
                     and not inst_pos
                 ):
-                    # Verify flat on a second independent positions read; any failure -> HOLD
+                    # Item 5: Delayed second independent read (positions + open orders) with timestamps
+                    if flat_recheck_delay_s > 0:
+                        time.sleep(float(flat_recheck_delay_s))
                     try:
                         positions_recheck = list(client.get_positions() or []) if hasattr(client, "get_positions") else []
+                        open_orders_recheck = list(client.get_all_open_orders() or []) if hasattr(client, "get_all_open_orders") else []
                     except Exception as exc:
-                        log.warning("Startup reconcile HOLD %s: second positions read failed (%s)", inst, type(exc).__name__)
+                        log.warning("Startup reconcile HOLD %s: second flat-read failed (%s)", inst, type(exc).__name__)
                         results.append(res)
                         continue
+                    snap2_ts = time.time()
                     inst_pos_recheck = [
                         p for p in positions_recheck
                         if str(p.get("instrument_name") or "") == inst and float(p.get("size") or 0.0) != 0.0
                     ]
-                    if inst_pos_recheck:
+                    inst_open_recheck = [
+                        o for o in open_orders_recheck if str(o.get("instrument_name") or "") == inst
+                    ]
+                    if inst_pos_recheck or inst_open_recheck:
                         results.append(res)
                         continue
+
+                    base_flat_evidence = {
+                        "positions_snapshot_complete": True,
+                        "open_orders_snapshot_complete": True,
+                        "signed_position_zero": True,
+                        "open_order_count": 0,
+                        "positions_verified_flat_reads": 2,
+                        "snapshot_timestamps": [snap1_ts, snap2_ts],
+                        "lane": lane_norm,
+                    }
+
+                    def _handle_flat_unexplained(reason_str: str, extra: dict) -> dict:
+                        ev = dict(base_flat_evidence)
+                        ev.update(extra)
+                        ev["reason"] = reason_str
+                        if lane_norm == "F09":
+                            self.halted_instruments.add(inst)
+                            ev["f09_instrument_halted"] = True
+                            ev["deviation_recorded"] = True
+                            log.critical(
+                                "F09 FLAT_UNEXPLAINED HALT: intent=%s instrument=%s reason=%s",
+                                intent["intent_id"], inst, reason_str,
+                            )
+                        else:
+                            log.warning(
+                                "X01 FLAT_UNEXPLAINED alert: intent=%s instrument=%s reason=%s",
+                                intent["intent_id"], inst, reason_str,
+                            )
+                        if dry_run:
+                            return {"intent_id": intent["intent_id"], "instrument_id": inst, "proposed_state": "FLAT_UNEXPLAINED", "evidence": ev}
+                        if self.ledger.active_protection_links(intent["intent_id"]):
+                            self.ledger.deactivate_protection_links(**self._lease_kwargs())
+                        return self.ledger.mark_flat_unexplained(
+                            intent["intent_id"],
+                            evidence=ev,
+                            **self._lease_kwargs(),
+                        )
 
                     req_qty = Decimal(str(res.get("required_protection_quantity") or "0"))
                     if req_qty > 0 and callable(getattr(client, "get_user_trades_by_instrument_and_time", None)):
                         created_raw = float(res.get("created_at") or intent.get("created_at") or 0.0)
-                        start_ms = int(created_raw * 1000) if created_raw < 1e11 else int(created_raw)
+                        start_ms = max(0, (int(created_raw * 1000) if created_raw < 1e11 else int(created_raw)) - 5000)
                         try:
                             raw_trades = list(
                                 client.get_user_trades_by_instrument_and_time(
@@ -800,22 +856,9 @@ class DeribitExecutionGateway:
                                 ) or []
                             )
                         except PermissionError:
-                            if self.ledger.active_protection_links(intent["intent_id"]):
-                                self.ledger.deactivate_protection_links(**self._lease_kwargs())
-                            log.critical(
-                                "FLAT_UNEXPLAINED alert: intent=%s instrument=%s required_qty=%s reason=user_trade_history_permission_denied",
-                                intent["intent_id"], inst, req_qty,
-                            )
-                            res = self.ledger.mark_flat_unexplained(
-                                intent["intent_id"],
-                                evidence={
-                                    "reason": "user_trade_history_permission_denied",
-                                    "required_quantity": str(req_qty),
-                                    "matched_trade_quantity": "0",
-                                    "matched_trade_ids": [],
-                                    "positions_verified_flat_reads": 2,
-                                },
-                                **self._lease_kwargs(),
+                            res = _handle_flat_unexplained(
+                                "user_trade_history_permission_denied",
+                                {"required_quantity": str(req_qty), "matched_trade_quantity": "0", "matched_trade_ids": []},
                             )
                             results.append(res)
                             continue
@@ -824,72 +867,124 @@ class DeribitExecutionGateway:
                             results.append(res)
                             continue
 
-                        opp_side = "SELL" if str(res.get("side") or "").upper() == "BUY" else "BUY"
-                        closing_trades = []
-                        matched_qty = Decimal("0")
+                        # Item 1: Exclude trades/orders/labels already claimed in ledger across runs
+                        claimed_tids, claimed_oids, claimed_labels = (set(), set(), set())
+                        if hasattr(self.ledger, "claimed_trade_and_order_ids"):
+                            claimed_tids, claimed_oids, claimed_labels = self.ledger.claimed_trade_and_order_ids(
+                                exchange=self.exchange,
+                                environment=self.environment,
+                                account_id=self.account_id,
+                                instrument_id=inst,
+                            )
+                        all_claimed_tids = claimed_tids | consumed_trade_ids
+                        entry_side = str(res.get("side") or "").upper()
+                        opp_side = "SELL" if entry_side == "BUY" else "BUY"
+                        entry_signed = req_qty if entry_side == "BUY" else -req_qty
+
+                        unclaimed_trades = []
                         for tr in raw_trades:
-                            tid = str(tr.get("trade_id") or "")
-                            if not tid or tid in consumed_trade_ids:
+                            tid = str(tr.get("trade_id") or "").strip()
+                            oid = str(tr.get("order_id") or "").strip()
+                            lbl = str(tr.get("label") or "").strip()
+                            if not tid or tid in all_claimed_tids:
                                 continue
+                            if oid and oid in claimed_oids:
+                                continue
+                            if lbl and lbl in claimed_labels:
+                                continue
+                            unclaimed_trades.append(tr)
+
+                        # Item 1: Signed net-position check on unclaimed trades since entry
+                        unclaimed_signed = Decimal("0")
+                        for tr in unclaimed_trades:
+                            tr_dir = str(tr.get("direction") or tr.get("side") or "").upper()
+                            tr_amt = Decimal(str(tr.get("amount") or "0"))
+                            if tr_dir == "BUY":
+                                unclaimed_signed += tr_amt
+                            elif tr_dir == "SELL":
+                                unclaimed_signed -= tr_amt
+                        if abs(entry_signed + unclaimed_signed) > Decimal("1e-9"):
+                            res = _handle_flat_unexplained(
+                                "signed_trades_do_not_net_to_zero",
+                                {
+                                    "required_quantity": str(req_qty),
+                                    "entry_signed": str(entry_signed),
+                                    "unclaimed_signed_sum": str(unclaimed_signed),
+                                    "matched_trade_ids": [str(t.get("trade_id") or "") for t in unclaimed_trades],
+                                },
+                            )
+                            results.append(res)
+                            continue
+
+                        # Item 3: Accumulate closing trades with exact pro-rating on overshoot
+                        closing_allocs: list[tuple[dict, Decimal, Decimal]] = []
+                        matched_qty = Decimal("0")
+                        prorated_last = False
+                        for tr in unclaimed_trades:
                             tr_dir = str(tr.get("direction") or tr.get("side") or "").upper()
                             if tr_dir != opp_side:
                                 continue
                             tr_amt = Decimal(str(tr.get("amount") or "0"))
                             tr_px = Decimal(str(tr.get("price") or "0"))
+                            tr_fee = Decimal(str(tr.get("fee") or "0"))
                             if tr_amt <= 0 or tr_px <= 0:
                                 continue
-                            closing_trades.append(tr)
+                            remaining = req_qty - matched_qty
+                            if tr_amt > remaining:
+                                ratio = remaining / tr_amt
+                                closing_allocs.append((tr, remaining, tr_fee * ratio))
+                                matched_qty += remaining
+                                prorated_last = True
+                                break
+                            closing_allocs.append((tr, tr_amt, tr_fee))
                             matched_qty += tr_amt
                             if matched_qty >= req_qty:
                                 break
 
                         if matched_qty < req_qty:
-                            if self.ledger.active_protection_links(intent["intent_id"]):
-                                self.ledger.deactivate_protection_links(**self._lease_kwargs())
                             fu_reason = "no_matching_trade_history" if matched_qty == 0 else "partial_trade_history"
-                            log.critical("FLAT_UNEXPLAINED alert: intent=%s instrument=%s required_qty=%s matched_qty=%s reason=%s", intent["intent_id"], inst, req_qty, matched_qty, fu_reason)
-                            res = self.ledger.mark_flat_unexplained(
-                                intent["intent_id"],
-                                evidence={
-                                    "reason": "trade_history_insufficient_to_explain_close",
+                            res = _handle_flat_unexplained(
+                                fu_reason,
+                                {
                                     "required_quantity": str(req_qty),
                                     "matched_trade_quantity": str(matched_qty),
-                                    "matched_trade_ids": [str(t.get("trade_id") or "") for t in closing_trades],
-                                    "positions_verified_flat_reads": 2,
+                                    "matched_trade_ids": [str(t.get("trade_id") or "") for t, _, _ in closing_allocs],
                                 },
-                                **self._lease_kwargs(),
                             )
                             results.append(res)
                             continue
 
-                        # Build real exit allocation from actual trade rows (price, amount, fee)
+                        # Items 3, 7, 8: Pro-rated VWAP, fee, and reconstructed=True marker
                         total_notional = Decimal("0")
                         total_amt = Decimal("0")
                         total_fee = Decimal("0")
                         used_tids = []
                         first_order_id = ""
-                        for tr in closing_trades:
+                        for tr, alloc_amt, alloc_fee in closing_allocs:
                             tid = str(tr.get("trade_id") or "")
                             consumed_trade_ids.add(tid)
                             used_tids.append(tid)
                             if not first_order_id and tr.get("order_id"):
                                 first_order_id = str(tr["order_id"])
-                            amt = Decimal(str(tr.get("amount") or "0"))
                             px = Decimal(str(tr.get("price") or "0"))
-                            fee = Decimal(str(tr.get("fee") or "0"))
-                            total_notional += amt * px
-                            total_amt += amt
-                            total_fee += fee
+                            total_notional += alloc_amt * px
+                            total_amt += alloc_amt
+                            total_fee += alloc_fee
                         vwap_px = total_notional / total_amt
                         flat_cid = f"reconcile_trd_{str(intent['intent_id'])[:24]}"
                         ex_order_id = first_order_id or f"trade_{used_tids[0][:24]}"
                         trade_meta = {
                             "source": "startup_reconcile_trade_history",
+                            "reconstructed": True,
+                            "prorated_last_trade": prorated_last,
                             "trade_ids": used_tids,
                             "vwap_exit_price": str(vwap_px),
                             "total_fee": str(total_fee),
                             "matched_trade_quantity": str(total_amt),
                         }
+                        if dry_run:
+                            results.append({"intent_id": intent["intent_id"], "instrument_id": inst, "proposed_state": "FLAT_VERIFIED", "trade_meta": trade_meta})
+                            continue
                         exit_intent = self.ledger.create_intent(
                             exchange=self.exchange,
                             environment=self.environment,

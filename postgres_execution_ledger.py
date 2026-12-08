@@ -1207,6 +1207,102 @@ class PostgresExecutionLedger:
                 cur.execute('SELECT * FROM execution_protection_links\n                    WHERE parent_intent_id=%s AND active=TRUE ORDER BY created_at', (str(parent_intent_id),))
                 return [dict(row) for row in cur.fetchall()]
 
+    def claimed_trade_and_order_ids(
+        self,
+        *,
+        exchange: str,
+        environment: str,
+        account_id: str,
+        instrument_id: str,
+    ) -> tuple[set[str], set[str], set[str]]:
+        """Return (trade_ids, order_ids, labels) already recorded in ledger intents/events."""
+        tids: set[str] = set()
+        oids: set[str] = set()
+        labels: set[str] = set()
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT intent_id, client_order_id, exchange_order_id, payload_json "
+                    "FROM order_intents WHERE exchange=%s AND environment=%s AND account_id=%s AND instrument_id=%s",
+                    (str(exchange), str(environment), str(account_id), str(instrument_id)),
+                )
+                rows = cur.fetchall()
+                iids = []
+                for r in rows:
+                    iids.append(str(r["intent_id"]))
+                    if r["client_order_id"]:
+                        labels.add(str(r["client_order_id"]))
+                    if r["exchange_order_id"]:
+                        oids.add(str(r["exchange_order_id"]))
+                    try:
+                        p = json.loads(r["payload_json"] or "{}")
+                    except Exception:
+                        p = {}
+                    for k in ("trade_ids", "matched_trade_ids"):
+                        for t in (p.get(k) or []):
+                            if t:
+                                tids.add(str(t))
+                    if p.get("order_id"):
+                        oids.add(str(p["order_id"]))
+                if iids:
+                    cur.execute(
+                        "SELECT payload_json FROM order_events WHERE intent_id = ANY(%s)",
+                        (iids,),
+                    )
+                    for er in cur.fetchall():
+                        try:
+                            p = json.loads(er["payload_json"] or "{}")
+                        except Exception:
+                            p = {}
+                        for k in ("trade_ids", "matched_trade_ids"):
+                            for t in (p.get(k) or []):
+                                if t:
+                                    tids.add(str(t))
+                        if p.get("order_id"):
+                            oids.add(str(p["order_id"]))
+        return tids, oids, labels
+
+    def attach_exit_evidence(
+        self,
+        intent_id: str,
+        *,
+        trade_ids: list[str],
+        reviewed_by: str,
+        approved_for_stats: bool = False,
+        note: str = "",
+        writer_fence: Optional[WriterFence] = None,
+    ) -> dict:
+        """Append-only audit event attaching reviewed exit trade IDs without mutating exit_price."""
+        actor = str(reviewed_by or "").strip()
+        if not actor:
+            raise ValueError("reviewed_by is required")
+        clean_tids = [str(t).strip() for t in (trade_ids or []) if str(t).strip()]
+        if not clean_tids:
+            raise ValueError("At least one trade_id is required")
+        now = time.time()
+        payload = {
+            "trade_ids": clean_tids,
+            "reviewed_by": actor,
+            "approved_for_stats": bool(approved_for_stats),
+            "note": str(note or ""),
+            "attached_at_utc": now,
+        }
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                self._assert_writer_fence(cur, writer_fence)
+                cur.execute(
+                    "SELECT state, protection_state FROM order_intents WHERE intent_id=%s FOR UPDATE",
+                    (str(intent_id),),
+                )
+                row = cur.fetchone()
+                if row is None:
+                    raise InvalidTransition(f"Unknown intent_id {intent_id}")
+                cur.execute(
+                    "INSERT INTO order_events(intent_id,state,event_type,payload_json,created_at) VALUES(%s,%s,%s,%s,%s)",
+                    (str(intent_id), str(row["state"]), "EXIT_EVIDENCE_ATTACHED", self._json(payload), now),
+                )
+        return self.get_intent(str(intent_id))
+
     def mark_flat_unexplained(
         self,
         intent_id: str,
@@ -1214,8 +1310,20 @@ class PostgresExecutionLedger:
         evidence: Mapping[str, Any],
         writer_fence: Optional[WriterFence] = None,
     ) -> dict:
-        """Mark an entry intent terminal FLAT_UNEXPLAINED (exit_price NULL, excluded from P&L/stats)."""
-        payload = dict(evidence or {})
+        """Mark a non-terminal filled entry intent FLAT_UNEXPLAINED only with complete flat evidence."""
+        if not isinstance(evidence, Mapping):
+            raise ValueError("FLAT_UNEXPLAINED evidence must be a mapping")
+        if (
+            evidence.get("positions_snapshot_complete") is not True
+            or evidence.get("open_orders_snapshot_complete") is not True
+            or evidence.get("signed_position_zero") is not True
+            or evidence.get("open_order_count") != 0
+            or not evidence.get("snapshot_timestamps")
+        ):
+            raise ProtectionInvariantError(
+                "FLAT_UNEXPLAINED requires complete zero-position, zero-open-orders, and timestamped evidence"
+            )
+        payload = dict(evidence)
         payload["exit_price"] = None
         payload["excluded_from_stats"] = True
         now = time.time()
@@ -1223,14 +1331,18 @@ class PostgresExecutionLedger:
             with conn.cursor() as cur:
                 self._assert_writer_fence(cur, writer_fence)
                 cur.execute(
-                    "SELECT state, reduce_only, protection_state FROM order_intents WHERE intent_id=%s FOR UPDATE",
+                    "SELECT state, reduce_only, filled_quantity, protection_state FROM order_intents WHERE intent_id=%s FOR UPDATE",
                     (str(intent_id),),
                 )
                 row = cur.fetchone()
                 if row is None:
                     raise InvalidTransition(f"Unknown intent_id {intent_id}")
-                if bool(row["reduce_only"]):
-                    raise ProtectionInvariantError("FLAT_UNEXPLAINED applies only to entry intents")
+                if bool(row["reduce_only"]) or Decimal(str(row["filled_quantity"] or "0")) <= 0:
+                    raise ProtectionInvariantError("FLAT_UNEXPLAINED applies only to filled entry intents")
+                if str(row["protection_state"] or "") in {"FLAT_VERIFIED", "FLAT_UNEXPLAINED"}:
+                    raise ProtectionInvariantError(
+                        f"Intent {intent_id} is already in terminal protection_state {row['protection_state']}"
+                    )
                 cur.execute(
                     "UPDATE order_intents SET protected_quantity='0', required_protection_quantity='0', "
                     "protection_state='FLAT_UNEXPLAINED', updated_at=%s WHERE intent_id=%s",
@@ -1240,8 +1352,7 @@ class PostgresExecutionLedger:
                     "INSERT INTO order_events(intent_id,state,event_type,payload_json,created_at) VALUES(%s,%s,%s,%s,%s)",
                     (str(intent_id), str(row["state"]), "POSITION_FLAT_UNEXPLAINED", self._json(payload), now),
                 )
-                cur.execute("SELECT * FROM order_intents WHERE intent_id=%s", (str(intent_id),))
-                return self.get_intent(str(intent_id))
+        return self.get_intent(str(intent_id))
 
     def resolve_flat_unexplained(
         self,

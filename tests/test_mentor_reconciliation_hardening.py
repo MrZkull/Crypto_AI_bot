@@ -1,0 +1,182 @@
+"""Mentor-requested hardening tests for reconciliation, pagination, overshoot, preconditions, and lane gating."""
+from __future__ import annotations
+
+import os
+from decimal import Decimal
+import pytest
+
+from deribit_client import DeribitClient
+from deribit_execution_gateway import DeribitExecutionGateway
+from exchange_reliability import (
+    CircuitBreaker,
+    ExecutionCoordinator,
+    OrderState,
+    ProtectionInvariantError,
+    SQLiteExecutionLedger,
+)
+
+
+class _StubClient:
+    def __init__(self, trades_pages, positions=None, open_orders=None):
+        self._trades = trades_pages
+        self._positions = positions or []
+        self._open_orders = open_orders or []
+
+    def get_positions(self):
+        return list(self._positions)
+
+    def get_all_open_orders(self):
+        return list(self._open_orders)
+
+    def get_order_history_by_instrument_name(self, inst, count=50):
+        return []
+
+    def get_user_trades_by_instrument_and_time(self, inst, start_timestamp_ms=0, count=100, strict=True):
+        if isinstance(self._trades, Exception):
+            raise self._trades
+        return list(self._trades)
+
+
+def _setup_filled_entry(tmp_path, side="BUY", qty="1.0", cid="entry_1"):
+    ledger = SQLiteExecutionLedger(str(tmp_path / "ledger.db"))
+    coord = ExecutionCoordinator(ledger, exchange="DERIBIT", environment="testnet", account_id="acct_1", breaker=CircuitBreaker())
+    gw = DeribitExecutionGateway(coord, account_id="acct_1", owner_id="test_owner")
+    intent = ledger.create_intent(
+        exchange="DERIBIT", environment="testnet", account_id="acct_1",
+        client_order_id=cid, instrument_id="BTC_USDC-PERPETUAL",
+        side=side, quantity=qty, settlement_currency="USDC", reduce_only=False,
+    )
+    iid = intent["intent_id"]
+    ledger.transition(iid, OrderState.SUBMITTING)
+    ledger.transition(iid, OrderState.ACKNOWLEDGED, exchange_order_id=f"ex_{cid}")
+    ledger.record_fill(iid, cumulative_filled_quantity=qty, average_fill_price="50000", exchange_order_id=f"ex_{cid}")
+    return ledger, gw, iid
+
+
+def test_1_opposite_entry_fills_not_attributed_to_earlier_entry(tmp_path):
+    ledger, gw, iid = _setup_filled_entry(tmp_path, side="BUY", qty="1.0", cid="entry_1")
+    # Later opposite-direction entry already recorded in ledger with exchange_order_id "ex_opp"
+    opp = ledger.create_intent(
+        exchange="DERIBIT", environment="testnet", account_id="acct_1",
+        client_order_id="entry_opp", instrument_id="BTC_USDC-PERPETUAL",
+        side="SELL", quantity="1.0", settlement_currency="USDC", reduce_only=False,
+        enforce_unresolved_gate=False,
+    )
+    ledger.transition(opp["intent_id"], OrderState.SUBMITTING)
+    ledger.transition(opp["intent_id"], OrderState.ACKNOWLEDGED, exchange_order_id="ex_opp")
+    client = _StubClient([{"trade_id": "t_opp", "order_id": "ex_opp", "direction": "sell", "amount": 1.0, "price": 51000, "fee": 0.5}])
+    gw.reconcile_unresolved_intents(client, lane="X01", flat_recheck_delay_s=0.0)
+    assert ledger.get_intent(iid)["protection_state"] == "FLAT_UNEXPLAINED"
+
+
+def test_2_claimed_trade_cannot_be_reused_across_runs(tmp_path):
+    ledger, gw, iid1 = _setup_filled_entry(tmp_path, side="BUY", qty="1.0", cid="entry_1")
+    trades = [{"trade_id": "t_close_1", "order_id": "ex_close_1", "direction": "sell", "amount": 1.0, "price": 51000, "fee": 0.5}]
+    gw.reconcile_unresolved_intents(_StubClient(trades), lane="X01", flat_recheck_delay_s=0.0)
+    assert ledger.get_intent(iid1)["protection_state"] == "FLAT_VERIFIED"
+
+    # Second entry in a later run must NOT reuse t_close_1
+    i2 = ledger.create_intent(
+        exchange="DERIBIT", environment="testnet", account_id="acct_1",
+        client_order_id="entry_2", instrument_id="BTC_USDC-PERPETUAL",
+        side="BUY", quantity="1.0", settlement_currency="USDC", reduce_only=False,
+    )
+    ledger.transition(i2["intent_id"], OrderState.SUBMITTING)
+    ledger.transition(i2["intent_id"], OrderState.ACKNOWLEDGED, exchange_order_id="ex_entry_2")
+    ledger.record_fill(i2["intent_id"], cumulative_filled_quantity="1.0", average_fill_price="50000", exchange_order_id="ex_entry_2")
+    gw.reconcile_unresolved_intents(_StubClient(trades), lane="X01", flat_recheck_delay_s=0.0)
+    assert ledger.get_intent(i2["intent_id"])["protection_state"] == "FLAT_UNEXPLAINED"
+
+
+def test_3_deribit_client_has_more_pagination_and_unfinished_hold():
+    client = DeribitClient("id", "sec", testnet=True)
+    calls = []
+    def fake_get(path, params=None):
+        calls.append(dict(params))
+        if len(calls) == 1:
+            return {"trades": [{"trade_id": "t1", "timestamp": 1000}], "has_more": True}
+        return {"trades": [{"trade_id": "t1", "timestamp": 1000}, {"trade_id": "t2", "timestamp": 1001}], "has_more": False}
+    client._get = fake_get
+    out = client.get_user_trades_by_instrument_and_time("BTC_USDC-PERPETUAL", start_timestamp_ms=900, historical=False)
+    assert [t["trade_id"] for t in out] == ["t1", "t2"]
+
+    # Unfinished pagination raises (gateway treats as HOLD)
+    client._get = lambda path, params=None: {"trades": [{"trade_id": "t_loop", "timestamp": 1000}], "has_more": True}
+    with pytest.raises(RuntimeError, match="Unfinished trade-history pagination"):
+        client.get_user_trades_by_instrument_and_time("BTC_USDC-PERPETUAL", start_timestamp_ms=900, historical=False, strict=True)
+
+
+def test_4_overshoot_prorates_last_trade_vwap_and_fee(tmp_path):
+    ledger, gw, iid = _setup_filled_entry(tmp_path, side="BUY", qty="1.0", cid="entry_1")
+    # Net signed = +1.0 (entry) - 0.6 - 0.8 + 0.4 = 0, while opposite-side trades sum to 1.4 (overshoot of 0.4 on 2nd)
+    trades = [
+        {"trade_id": "t1", "order_id": "o1", "direction": "sell", "amount": 0.6, "price": 50000, "fee": 0.6},
+        {"trade_id": "t2", "order_id": "o2", "direction": "sell", "amount": 0.8, "price": 52000, "fee": 0.8},
+        {"trade_id": "t3", "order_id": "o3", "direction": "buy", "amount": 0.4, "price": 52000, "fee": 0.4},
+    ]
+    gw.reconcile_unresolved_intents(_StubClient(trades), lane="X01", flat_recheck_delay_s=0.0)
+    assert ledger.get_intent(iid)["protection_state"] == "FLAT_VERIFIED"
+    # Pro-rated: 0.6 @ 50000 (fee 0.6) + 0.4 @ 52000 (fee 0.4) -> VWAP 50800, total_fee 1.0
+    exits = [r for r in ledger._conn.execute("SELECT payload_json FROM order_intents WHERE reduce_only=1").fetchall()]
+    assert exits and '"reconstructed": true' in exits[0]["payload_json"].lower()
+    assert '"total_fee": "1.0' in exits[0]["payload_json"]
+
+
+def test_5_flat_exchange_with_nonzero_signed_trades_marks_flat_unexplained(tmp_path):
+    ledger, gw, iid = _setup_filled_entry(tmp_path, side="BUY", qty="1.0", cid="entry_1")
+    trades = [{"trade_id": "t1", "order_id": "o1", "direction": "sell", "amount": 2.0, "price": 51000, "fee": 1.0}]
+    gw.reconcile_unresolved_intents(_StubClient(trades), lane="X01", flat_recheck_delay_s=0.0)
+    assert ledger.get_intent(iid)["protection_state"] == "FLAT_UNEXPLAINED"
+
+
+def test_6_mark_flat_unexplained_refuses_open_position_and_terminal_intent(tmp_path):
+    ledger, _, iid = _setup_filled_entry(tmp_path, side="BUY", qty="1.0", cid="entry_1")
+    with pytest.raises(ProtectionInvariantError):
+        ledger.mark_flat_unexplained(iid, evidence={"signed_position_zero": False, "open_order_count": 0})
+    good_ev = {
+        "positions_snapshot_complete": True,
+        "open_orders_snapshot_complete": True,
+        "signed_position_zero": True,
+        "open_order_count": 0,
+        "snapshot_timestamps": [1.0, 2.0],
+    }
+    ledger.mark_flat_unexplained(iid, evidence=good_ev)
+    with pytest.raises(ProtectionInvariantError):
+        ledger.mark_flat_unexplained(iid, evidence=good_ev)
+
+
+def test_7_f09_lane_halts_instrument_and_attach_exit_evidence_is_immutable(tmp_path):
+    ledger, gw, iid = _setup_filled_entry(tmp_path, side="BUY", qty="1.0", cid="entry_f09")
+    gw.reconcile_unresolved_intents(_StubClient([]), lane="F09", flat_recheck_delay_s=0.0)
+    assert "BTC_USDC-PERPETUAL" in gw.halted_instruments
+    assert ledger.get_intent(iid)["protection_state"] == "FLAT_UNEXPLAINED"
+
+    # Append-only evidence does not mutate protection_state or exit_price
+    after = ledger.attach_exit_evidence(iid, trade_ids=["t_audit_1"], reviewed_by="mentor_review", approved_for_stats=False)
+    assert after["protection_state"] == "FLAT_UNEXPLAINED"
+    assert any(ev["event_type"] == "EXIT_EVIDENCE_ATTACHED" for ev in ledger.events(iid))
+
+
+@pytest.mark.skipif(not os.getenv("EXECUTION_LEDGER_TEST_DSN"), reason="Postgres CI DSN not configured")
+def test_postgres_parity_preconditions_and_append_only():
+    from postgres_execution_ledger import PostgresExecutionLedger
+    ledger = PostgresExecutionLedger(os.environ["EXECUTION_LEDGER_TEST_DSN"], require_writer_fence=False)
+    intent = ledger.create_intent(
+        exchange="DERIBIT", environment="testnet", account_id="pg_parity_acct",
+        client_order_id="pg_parity_entry_1", instrument_id="BTC_USDC-PERPETUAL",
+        side="BUY", quantity="0.5", settlement_currency="USDC", reduce_only=False,
+        enforce_unresolved_gate=False,
+    )
+    iid = intent["intent_id"]
+    ledger.transition(iid, OrderState.SUBMITTING)
+    ledger.transition(iid, OrderState.ACKNOWLEDGED, exchange_order_id="pg_ex_1")
+    ledger.record_fill(iid, cumulative_filled_quantity="0.5", average_fill_price="50000", exchange_order_id="pg_ex_1")
+    with pytest.raises(ProtectionInvariantError):
+        ledger.mark_flat_unexplained(iid, evidence={"signed_position_zero": False, "open_order_count": 1})
+    good_ev = {
+        "positions_snapshot_complete": True, "open_orders_snapshot_complete": True,
+        "signed_position_zero": True, "open_order_count": 0, "snapshot_timestamps": [1.0, 2.0],
+    }
+    ledger.mark_flat_unexplained(iid, evidence=good_ev)
+    after = ledger.attach_exit_evidence(iid, trade_ids=["pg_t1"], reviewed_by="ci_parity")
+    assert after["protection_state"] == "FLAT_UNEXPLAINED"
