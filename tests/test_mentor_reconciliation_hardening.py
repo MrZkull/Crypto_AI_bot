@@ -200,3 +200,22 @@ def test_8_filled_intent_absent_from_order_history_does_not_raise_invalid_transi
     gw.reconcile_unresolved_intents(_StubClient([]), lane="X01", flat_recheck_delay_s=0.0)
     assert ledger.get_intent(iid)["state"] == OrderState.FILLED.value
     assert ledger.get_intent(iid)["protection_state"] == "FLAT_UNEXPLAINED"
+
+
+def test_9_filled_intent_present_in_order_history_does_not_raise_invalid_transition(tmp_path):
+    ledger, gw, iid = _setup_filled_entry(tmp_path, side="BUY", qty="1.0", cid="entry_filled_hist")
+    hist_row = {
+        "label": "entry_filled_hist",
+        "order_id": "ex_entry_filled_hist",
+        "instrument_name": "BTC_USDC-PERPETUAL",
+        "direction": "buy",
+        "amount": 1.0,
+        "filled_amount": 1.0,
+        "average_price": 50000.0,
+        "order_state": "filled",
+    }
+    client = _StubClient([], positions=[], open_orders=[])
+    client.get_order_history_by_instrument_name = lambda inst, count=50: [hist_row]
+    gw.reconcile_unresolved_intents(client, lane="X01", flat_recheck_delay_s=0.0)
+    assert ledger.get_intent(iid)["state"] == OrderState.FILLED.value
+    assert ledger.get_intent(iid)["protection_state"] == "FLAT_UNEXPLAINED"

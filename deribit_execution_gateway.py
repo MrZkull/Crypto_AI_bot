@@ -1153,6 +1153,9 @@ class DeribitExecutionGateway:
         if status is None:
             latch_unknown("unrecognized_label_order_state")
             raise ExecutionGatewayOutcomeUnknown("Label match has an unrecognized order state")
+        if intent["state"] == OrderState.FILLED.value:
+            self._apply_exit_fill_if_linked(intent["intent_id"])
+            return self.ledger.get_intent(intent["intent_id"])
         if intent["state"] not in {OrderState.UNKNOWN.value, OrderState.RECONCILING.value}:
             self.coordinator.mark_unknown(intent["intent_id"], reason="reconciling_order_from_exact_label")
         cumulative = _decimal(row.get("filled_amount", "0"), "observed_filled_amount", zero_ok=True)
