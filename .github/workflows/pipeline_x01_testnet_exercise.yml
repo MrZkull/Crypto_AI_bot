@@ -39,6 +39,11 @@ on:
         required: false
         default: ""
         type: string
+      resolve_intent_id:
+        description: "Optional FLAT_UNEXPLAINED intent_id to audit and resolve in Neon"
+        required: false
+        default: ""
+        type: string
 
 concurrency:
   group: x01-subaccount-lane
@@ -66,6 +71,14 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
           pip install -r requirements-postgres.txt
+
+      - name: Resolve FLAT_UNEXPLAINED intent if requested
+        if: ${{ github.event.inputs.resolve_intent_id != '' }}
+        env:
+          PYTHONPATH: .
+          X01_NEON_DSN: ${{ secrets.X01_NEON_DSN }}
+        run: |
+          python scripts/resolve_flat_unexplained_intent.py "${{ github.event.inputs.resolve_intent_id }}"
 
       - name: Run X01 Exercise Cycle
         env:
