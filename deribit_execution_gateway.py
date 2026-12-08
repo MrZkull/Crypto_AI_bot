@@ -799,6 +799,26 @@ class DeribitExecutionGateway:
                                     inst, start_timestamp_ms=start_ms, count=100, strict=True
                                 ) or []
                             )
+                        except PermissionError:
+                            if self.ledger.active_protection_links(intent["intent_id"]):
+                                self.ledger.deactivate_protection_links(**self._lease_kwargs())
+                            log.critical(
+                                "FLAT_UNEXPLAINED alert: intent=%s instrument=%s required_qty=%s reason=user_trade_history_permission_denied",
+                                intent["intent_id"], inst, req_qty,
+                            )
+                            res = self.ledger.mark_flat_unexplained(
+                                intent["intent_id"],
+                                evidence={
+                                    "reason": "user_trade_history_permission_denied",
+                                    "required_quantity": str(req_qty),
+                                    "matched_trade_quantity": "0",
+                                    "matched_trade_ids": [],
+                                    "positions_verified_flat_reads": 2,
+                                },
+                                **self._lease_kwargs(),
+                            )
+                            results.append(res)
+                            continue
                         except Exception as exc:
                             log.warning("Startup reconcile HOLD %s: user-trade history failed (%s)", inst, type(exc).__name__)
                             results.append(res)
