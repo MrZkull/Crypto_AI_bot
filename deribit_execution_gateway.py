@@ -5,6 +5,7 @@ DeribitClient. It does not switch the execution gate on and does not retry
 unknown outcomes.
 """
 from __future__ import annotations
+import time
 
 import atexit
 import logging

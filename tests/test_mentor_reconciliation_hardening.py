@@ -12,7 +12,7 @@ from exchange_reliability import (
     CircuitBreaker,
     OrderState,
     ProtectionInvariantError,
-    SQLiteExecutionLedger,
+    ExecutionLedger,
 )
 
 
@@ -38,9 +38,17 @@ class _StubClient:
 
 
 def _setup_filled_entry(tmp_path, side="BUY", qty="1.0", cid="entry_1"):
-    ledger = SQLiteExecutionLedger(str(tmp_path / "ledger.db"))
-    coord = ExecutionCoordinator(ledger, exchange="DERIBIT", environment="testnet", account_id="acct_1", breaker=CircuitBreaker())
-    gw = DeribitExecutionGateway(coord, account_id="acct_1", owner_id="test_owner")
+    ledger = ExecutionLedger(str(tmp_path / "ledger.db"))
+    fence = ledger.acquire_fenced_run_lease("deribit:testnet:acct_1", "test_owner", ttl_seconds=60.0)
+    coord = ExecutionCoordinator(
+        ledger,
+        exchange="DERIBIT",
+        environment="testnet",
+        account_id="acct_1",
+        breaker=CircuitBreaker(),
+        writer_fence=fence,
+    )
+    gw = DeribitExecutionGateway(coord)
     intent = ledger.create_intent(
         exchange="DERIBIT", environment="testnet", account_id="acct_1",
         client_order_id=cid, instrument_id="BTC_USDC-PERPETUAL",
@@ -117,9 +125,13 @@ def test_4_overshoot_prorates_last_trade_vwap_and_fee(tmp_path):
     gw.reconcile_unresolved_intents(_StubClient(trades), lane="X01", flat_recheck_delay_s=0.0)
     assert ledger.get_intent(iid)["protection_state"] == "FLAT_VERIFIED"
     # Pro-rated: 0.6 @ 50000 (fee 0.6) + 0.4 @ 52000 (fee 0.4) -> VWAP 50800, total_fee 1.0
+    import json
     exits = [r for r in ledger._conn.execute("SELECT payload_json FROM order_intents WHERE reduce_only=1").fetchall()]
-    assert exits and '"reconstructed": true' in exits[0]["payload_json"].lower()
-    assert '"total_fee": "1.0' in exits[0]["payload_json"]
+    assert exits
+    meta = json.loads(exits[0]["payload_json"])
+    assert meta.get("reconstructed") is True
+    assert Decimal(str(meta.get("total_fee"))) == Decimal("1.0")
+    assert Decimal(str(meta.get("vwap_exit_price"))) == Decimal("50800")
 
 
 def test_5_flat_exchange_with_nonzero_signed_trades_marks_flat_unexplained(tmp_path):
