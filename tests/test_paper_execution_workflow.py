@@ -11,7 +11,8 @@ class TestPaperExecutionWorkflow(unittest.TestCase):
             ROOT / ".github" / "workflows" / "paper_execution.yml"
         ).read_text(encoding="utf-8")
 
-        self.assertIn("cron: '9 * * * *'", workflow)
+        self.assertNotIn("cron: '9 * * * *'", workflow)
+        self.assertIn("workflow_dispatch:", workflow)
         self.assertNotIn("cron: '9,24,39,54 * * * *'", workflow)
         self.assertIn("python paper_execution_v2.py", workflow)
         self.assertIn("[[ ! -s paper_state_v2.json ]]", workflow)
