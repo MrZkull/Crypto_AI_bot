@@ -7,9 +7,9 @@ import pytest
 
 from deribit_client import DeribitClient
 from deribit_execution_gateway import DeribitExecutionGateway
+from execution_coordinator import ExecutionCoordinator
 from exchange_reliability import (
     CircuitBreaker,
-    ExecutionCoordinator,
     OrderState,
     ProtectionInvariantError,
     SQLiteExecutionLedger,
