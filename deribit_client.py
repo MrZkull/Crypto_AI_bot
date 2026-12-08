@@ -424,6 +424,7 @@ class DeribitClient:
             "/private/get_open_orders_by_instrument",
             "/private/get_open_orders_by_currency",
             "/private/get_user_trades_by_instrument",
+            "/private/get_user_trades_by_instrument_and_time",
             "/private/get_order_history_by_instrument",
             "/private/get_user_trades_by_order",
             "/private/get_time",
