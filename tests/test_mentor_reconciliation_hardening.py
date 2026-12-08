@@ -192,3 +192,11 @@ def test_postgres_parity_preconditions_and_append_only():
     ledger.mark_flat_unexplained(iid, evidence=good_ev)
     after = ledger.attach_exit_evidence(iid, trade_ids=["pg_t1"], reviewed_by="ci_parity")
     assert after["protection_state"] == "FLAT_UNEXPLAINED"
+
+
+def test_8_filled_intent_absent_from_order_history_does_not_raise_invalid_transition(tmp_path):
+    ledger, gw, iid = _setup_filled_entry(tmp_path, side="BUY", qty="1.0", cid="entry_filled_aged")
+    # Empty order history + empty trades -> marks FLAT_UNEXPLAINED cleanly without InvalidTransition
+    gw.reconcile_unresolved_intents(_StubClient([]), lane="X01", flat_recheck_delay_s=0.0)
+    assert ledger.get_intent(iid)["state"] == OrderState.FILLED.value
+    assert ledger.get_intent(iid)["protection_state"] == "FLAT_UNEXPLAINED"
