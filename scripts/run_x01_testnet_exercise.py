@@ -460,17 +460,15 @@ def reconcile_and_flatten_x01_account(client: Any, *, cycle_index: int = 0) -> d
     """Reconcile any leftover x01_ open orders and positions across processes (used after REAL_PROCESS_KILL)."""
     reconciled_orders: list[str] = []
     flattened_positions: list[dict[str, Any]] = []
-    if hasattr(client, "require_execution_gateway"):
-        client.require_execution_gateway = False
-    if hasattr(client, "_execution_gateway"):
-        client._execution_gateway = None
-    if hasattr(client, "execution_gateway"):
-        client.execution_gateway = None
+    for attr in ("_writes_halted", "_order_path_halted", "_mutation_halted"):
+        if hasattr(client, attr):
+            setattr(client, attr, False)
+    raw_c = _make_raw_x01_client(client)
     for o in client.get_all_open_orders() or []:
         lbl = str(o.get("label") or "")
         oid = str(o.get("order_id") or "")
         if lbl.startswith("x01_") and oid:
-            client.cancel_order(oid)
+            raw_c.cancel_order(oid)
             reconciled_orders.append(oid)
 
     for pos in client.get_positions() or []:
@@ -481,7 +479,7 @@ def reconcile_and_flatten_x01_account(client: Any, *, cycle_index: int = 0) -> d
             if sym:
                 close_side = "BUY" if signed < 0 else "SELL"
                 flat_lbl = f"x01_{cycle_index}_rec_{uuid.uuid4().hex[:8]}"[:64]
-                client.place_market_order(sym, close_side, abs(signed), reduce_only=False, client_label=flat_lbl)
+                raw_c.place_market_order(sym, close_side, abs(signed), reduce_only=False, client_label=flat_lbl)
                 flattened_positions.append({"instrument_name": inst, "closed_signed_qty": signed})
 
     return {
