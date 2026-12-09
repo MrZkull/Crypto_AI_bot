@@ -219,3 +219,46 @@ def test_9_filled_intent_present_in_order_history_does_not_raise_invalid_transit
     gw.reconcile_unresolved_intents(client, lane="X01", flat_recheck_delay_s=0.0)
     assert ledger.get_intent(iid)["state"] == OrderState.FILLED.value
     assert ledger.get_intent(iid)["protection_state"] == "FLAT_UNEXPLAINED"
+
+
+
+
+
+
+def test_10_cancel_11044_resolves_without_breaker_trip(tmp_path):
+    from deribit_client import DeribitRPCError
+
+    ledger, gw, iid = _setup_filled_entry(tmp_path, side="BUY", qty="0.02", cid="x01_entry_11044")
+    gw.submit_order(
+        "/private/sell",
+        {"instrument_name": "BTC_USDC-PERPETUAL", "amount": 0.02, "type": "stop_market", "trigger_price": 49000.0, "trigger": "mark_price", "reduce_only": True, "label": "x01_sl_11044"},
+        lambda: {"order": {"order_id": "ord-sl-11044", "order_state": "open", "filled_amount": 0.0}},
+    )
+    gw.confirm_protection(
+        entry_client_order_id="x01_entry_11044",
+        stop_client_order_id="x01_sl_11044",
+        protective_order_id="ord-sl-11044",
+        protected_quantity="0.02",
+        live_signed_position="0.02",
+    )
+
+    class FakeReadbackClient:
+        def get_order(self, order_id: str):
+            return {"order": {"order_id": order_id, "order_state": "filled", "filled_amount": 0.02, "average_price": 49000.0}}
+
+    gw._client = FakeReadbackClient()
+
+    def raise_11044():
+        raise DeribitRPCError("/private/cancel", 11044, "not_open_order")
+
+    res = gw.execute_control_mutation("/private/cancel", {"order_id": "ord-sl-11044"}, raise_11044)
+    assert res["order_state"] == "already_closed_11044"
+    sl_row = ledger.get_intent_by_client_order_id(
+        exchange=gw.exchange,
+        environment=gw.environment,
+        account_id=gw.account_id,
+        client_order_id="x01_sl_11044",
+    )
+    assert sl_row["state"] == OrderState.FILLED.value
+    assert gw.coordinator.breaker._failures == 0
+    assert str(gw.coordinator.breaker.state.value).upper() == 'CLOSED'

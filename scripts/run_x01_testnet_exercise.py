@@ -205,6 +205,31 @@ def _load_x01_neon_records(dsn: str, account_id: str) -> tuple[list[dict[str, An
         return [], type(exc).__name__
 
 
+def _max_consecutive_dates(date_strings: list[str]) -> tuple[int, list[str]]:
+    if not date_strings:
+        return 0, []
+    parsed: list[tuple[datetime, str]] = []
+    for ds in sorted(set(date_strings)):
+        try:
+            parsed.append((datetime.strptime(ds, "%Y-%m-%d"), ds))
+        except ValueError:
+            continue
+    if not parsed:
+        return 0, []
+    best_streak: list[str] = [parsed[0][1]]
+    cur_streak: list[str] = [parsed[0][1]]
+    for idx in range(1, len(parsed)):
+        if (parsed[idx][0] - parsed[idx - 1][0]).days == 1:
+            cur_streak.append(parsed[idx][1])
+        else:
+            if len(cur_streak) > len(best_streak):
+                best_streak = list(cur_streak)
+            cur_streak = [parsed[idx][1]]
+    if len(cur_streak) > len(best_streak):
+        best_streak = list(cur_streak)
+    return len(best_streak), best_streak
+
+
 def summarize_x01_scenario_coverage(
     telemetry_path: Path,
     *,
@@ -213,9 +238,11 @@ def summarize_x01_scenario_coverage(
     dsn: str = "",
     account_id: str = "",
     extra_record: Mapping[str, Any] | None = None,
+    baseline_commit_prefixes: tuple[str, ...] = ("c592f4a2",),
 ) -> dict[str, Any]:
-    """Summarize NATIVE vs SIMULATED scenario coverage and clean days (>=90% daily cycles, 0 breaches, 0 residual pos)."""
+    """Summarize NATIVE vs SIMULATED scenario coverage and consecutive clean days."""
     native_counts = {k: 0 for k in NATIVE_SCENARIO_BUCKETS}
+    native_attempt_counts = {k: 0 for k in NATIVE_SCENARIO_BUCKETS}
     simulated_counts = {k: 0 for k in SIMULATED_SCENARIO_BUCKETS}
     stop_breaches = {"unexplained_position": 0, "order_without_ledger": 0, "entry_without_verified_stop": 0}
     drill_breaches = {"entry_without_verified_stop": 0}
@@ -252,18 +279,35 @@ def summarize_x01_scenario_coverage(
         if not extra_id or not any(str(r.get("run_id") or "") == extra_id for r in records):
             records.append(dict(extra_record))
 
+    active_prefixes = tuple(p.lower() for p in baseline_commit_prefixes if p)
+    cur_sha = _resolve_commit_sha().lower()
+    if cur_sha and cur_sha not in {"unknown", "local"}:
+        active_prefixes = active_prefixes + (cur_sha[:8],)
+
     for rec in records:
         status = str(rec.get("status") or "")
         is_reconcile_only = bool(rec.get("reconcile_only")) or status.startswith("RECONCILE_ONLY")
+        rec_sha = str(rec.get("commit_sha") or "").lower()
+        is_post_baseline = (not dsn) or (not active_prefixes) or any(rec_sha.startswith(p) for p in active_prefixes)
+
         if is_reconcile_only:
+            if is_post_baseline:
+                for ev in rec.get("simulated_scenarios_hit") or []:
+                    if ev in simulated_counts:
+                        simulated_counts[ev] += 1
             continue
 
-        for ev in rec.get("native_scenarios_hit") or rec.get("scenarios_hit") or []:
-            if ev in native_counts:
-                native_counts[ev] += 1
-        for ev in rec.get("simulated_scenarios_hit") or rec.get("scenarios_hit") or []:
-            if ev in simulated_counts:
-                simulated_counts[ev] += 1
+        if is_post_baseline:
+            for ev in rec.get("native_scenarios_attempted") or []:
+                if ev in native_attempt_counts:
+                    native_attempt_counts[ev] += 1
+            for ev in rec.get("native_scenarios_hit") or rec.get("scenarios_hit") or []:
+                if ev in native_counts:
+                    native_counts[ev] += 1
+                    native_attempt_counts[ev] = max(native_attempt_counts[ev], native_counts[ev])
+            for ev in rec.get("simulated_scenarios_hit") or rec.get("scenarios_hit") or []:
+                if ev in simulated_counts:
+                    simulated_counts[ev] += 1
 
         chaos = str(rec.get("chaos_mode") or "NONE")
         rec_breaches = [br for br in (rec.get("stop_breaches") or []) if br in stop_breaches]
@@ -275,33 +319,45 @@ def summarize_x01_scenario_coverage(
 
         ts = str(rec.get("timestamp_utc") or "")
         day_key = ts[:10] if len(ts) >= 10 else ""
-        run_id = str(rec.get("run_id") or f"{ts}_{rec.get('cycle_index')}")
-        if day_key and status == "LIVE_TESTNET_EXERCISED":
+        c_idx = rec.get("cycle_index")
+        cycle_key = f"c_{c_idx}" if c_idx not in (None, "", 0, "0") else str(rec.get("run_id") or ts)
+        if day_key and status in {"LIVE_TESTNET_EXERCISED", "DRILL_PASSED"}:
             if chaos == "NONE" and (rec_breaches or int(rec.get("testnet_positions_count") or 0) != 0):
                 dirty_dates.add(day_key)
             else:
-                day_completed_cycles.setdefault(day_key, set()).add(run_id)
+                day_completed_cycles.setdefault(day_key, set()).add(cycle_key)
 
     min_cycles_required = max(1, int(expected_cycles_per_day * min_completion_ratio))
     valid_clean_days = sorted(
-        d for d, rids in day_completed_cycles.items()
-        if d not in dirty_dates and len(rids) >= min_cycles_required
+        d for d, ckeys in day_completed_cycles.items()
+        if d not in dirty_dates and len(ckeys) >= min_cycles_required
     )
-    clean_days_count = len(valid_clean_days)
+    consec_days, consec_dates = _max_consecutive_dates(valid_clean_days)
+    uncovered_native = [k for k, v in native_counts.items() if v == 0]
+    uncovered_sim = [k for k, v in simulated_counts.items() if v == 0]
+    has_breaches = any(v > 0 for v in stop_breaches.values())
+
     summary: dict[str, Any] = {
         "coverage_source": coverage_source,
         "native_counts": native_counts,
+        "native_attempt_counts": native_attempt_counts,
         "simulated_counts": simulated_counts,
-        "uncovered_native_scenarios": [k for k, v in native_counts.items() if v == 0],
-        "uncovered_simulated_scenarios": [k for k, v in simulated_counts.items() if v == 0],
+        "uncovered_native_scenarios": uncovered_native,
+        "uncovered_simulated_scenarios": uncovered_sim,
         "stop_breaches": stop_breaches,
         "intentional_drill_breaches": drill_breaches,
-        "halt_required": any(v > 0 for v in stop_breaches.values()),
-        "x01_clean_days": clean_days_count,
-        "x01_clean_dates": valid_clean_days,
-        "daily_cycle_counts": {d: len(rids) for d, rids in sorted(day_completed_cycles.items())},
+        "halt_required": has_breaches,
+        "x01_clean_days": consec_days,
+        "x01_clean_dates": consec_dates,
+        "total_clean_days": len(valid_clean_days),
+        "daily_cycle_counts": {d: len(ckeys) for d, ckeys in sorted(day_completed_cycles.items())},
         "min_cycles_required_per_day": min_cycles_required,
-        "gate_o_x01_ready": clean_days_count >= 14 and not any(v > 0 for v in stop_breaches.values()),
+        "gate_o_x01_ready": (
+            consec_days >= 14
+            and not has_breaches
+            and len(uncovered_native) == 0
+            and len(uncovered_sim) == 0
+        ),
     }
     if coverage_error:
         summary["coverage_error"] = coverage_error
@@ -349,6 +405,16 @@ def _persist_x01_neon(dsn: str, record: Mapping[str, Any]) -> bool:
                     )
                     """
                 )
+                try:
+                    cur.execute(
+                        """
+                        CREATE UNIQUE INDEX IF NOT EXISTS idx_x01_runs_unique_completed_cycle
+                        ON x01_exercise_runs (account_id, cycle_index)
+                        WHERE status IN ('LIVE_TESTNET_EXERCISED', 'DRILL_PASSED')
+                        """
+                    )
+                except Exception:
+                    pass
                 cur.execute(
                     """
                     SELECT column_name
@@ -577,6 +643,7 @@ def execute_x01_live_cycle(
 ) -> dict[str, Any]:
     """Execute bounded x01_-prefixed exercise orders on open Testnet contracts, distinguishing NATIVE vs SIMULATED."""
     native_hits: list[str] = []
+    native_attempts: list[str] = []
     simulated_hits: list[str] = []
     stop_breaches: list[str] = []
     executed_events: list[dict[str, Any]] = []
@@ -586,6 +653,7 @@ def execute_x01_live_cycle(
         return {
             "executed_events": executed_events,
             "native_scenarios_hit": list(dict.fromkeys(native_hits)),
+            "native_scenarios_attempted": list(dict.fromkeys(native_attempts)),
             "simulated_scenarios_hit": list(dict.fromkeys(simulated_hits)),
             "scenarios_hit": combined,
             "stop_breaches": stop_breaches,
@@ -793,16 +861,33 @@ def execute_x01_live_cycle(
             rest_res = client.place_limit_order(sym, side, tranche2_qty, rest_price, use_reduce_only=False, client_label=rest_label)
             rest_order = (rest_res or {}).get("order", rest_res) if isinstance(rest_res, dict) else {}
             rest_id = str((rest_order or {}).get("order_id") or "")
+            rest_filled = 0.0
             if rest_id:
-                client.cancel_order(rest_id)
+                cancel_res = client.cancel_order(rest_id)
+                c_ord = (cancel_res or {}).get("order", cancel_res) if isinstance(cancel_res, Mapping) else {}
+                rest_filled = float((c_ord or {}).get("filled_amount") or 0.0)
+                if rest_filled <= 0.0 and hasattr(client, "get_order"):
+                    try:
+                        ref_res = client.get_order(rest_id)
+                        r_ord = (ref_res or {}).get("order", ref_res) if isinstance(ref_res, Mapping) else {}
+                        rest_filled = float((r_ord or {}).get("filled_amount") or 0.0)
+                    except Exception:
+                        pass
                 gw = getattr(client, "execution_gateway", None)
                 if gw is not None and hasattr(gw, "observe_order_state"):
-                    gw.observe_order_state({"order_id": rest_id, "order_state": "cancelled", "filled_amount": 0}, client=client)
+                    gw.observe_order_state(
+                        {
+                            "order_id": rest_id,
+                            "order_state": "filled" if rest_filled >= tranche2_qty - 1e-9 else "cancelled",
+                            "filled_amount": rest_filled,
+                        },
+                        client=client,
+                    )
 
             entry_res = client.place_market_order(sym, side, tranche1_qty, reduce_only=False, client_label=entry_label)
             entry_order = (entry_res or {}).get("order", entry_res) if isinstance(entry_res, dict) else {}
             entry_id = str((entry_order or {}).get("order_id") or "")
-            filled_qty = float((entry_order or {}).get("filled_amount") or 0.0)
+            filled_qty = float((entry_order or {}).get("filled_amount") or 0.0) + rest_filled
             avg_price = float((entry_order or {}).get("average_price") or ref_price or 0.0)
             executed_events.append({
                 "stage": "PARTIAL_FILL_TRANCHE",
@@ -901,16 +986,18 @@ def execute_x01_live_cycle(
                 flip_blocked = True
             if flip_blocked:
                 native_hits.append("opposite_dir_flip_blocked")
+            native_attempts.append("opposite_dir_flip_blocked")
             executed_events.append({"stage": "OPPOSITE_DIR_FLIP_GUARD", "flip_blocked": flip_blocked})
-            if sl_id:
-                client.cancel_order(sl_id)
             if hasattr(client, "place_reduce_only_market_order"):
                 client.place_reduce_only_market_order(sym, exit_side, filled_qty, client_label=exit_label)
             else:
                 client.place_market_order(sym, exit_side, filled_qty, reduce_only=True, client_label=exit_label)
+            if sl_id:
+                client.cancel_order(sl_id)
             return _finish()
 
         if path_choice == "NATIVE_TP_FILL":
+            native_attempts.append("native_tp_fill")
             cur_ref, cur_bid, cur_ask, _ = _get_ref_price(client, sym)
             touch_px = (cur_bid or cur_ref or anchor_price) if exit_side == "SELL" else (cur_ask or cur_ref or anchor_price)
             tp_px = float(client.round_price(sym, touch_px)) if hasattr(client, "round_price") else round(touch_px, 4)
@@ -947,6 +1034,9 @@ def execute_x01_live_cycle(
             return _finish()
 
         if path_choice in {"NATIVE_STOP_TRIGGER", "STOP_WITH_RESTING_TP"}:
+            native_attempts.append("native_stop_trigger")
+            if path_choice == "STOP_WITH_RESTING_TP":
+                native_attempts.append("stop_with_resting_tp")
             tp_id = ""
             if path_choice == "STOP_WITH_RESTING_TP":
                 raw_tp = anchor_price * (1.03 if side == "BUY" else 0.97)
@@ -973,9 +1063,9 @@ def execute_x01_live_cycle(
                 if path_choice == "STOP_WITH_RESTING_TP":
                     native_hits.append("stop_with_resting_tp")
             else:
+                client.place_reduce_only_market_order(sym, exit_side, filled_qty, client_label=exit_label)
                 if sl_id:
                     client.cancel_order(sl_id)
-                client.place_reduce_only_market_order(sym, exit_side, filled_qty, client_label=exit_label)
                 simulated_hits.append("programmatic_stop_exit")
 
             if tp_id:
@@ -1167,6 +1257,7 @@ def main(argv: list[str] | None = None) -> int:
             "CRASH_AFTER_FILL_BEFORE_STOP",
             "INJECTED_API_FAULTS",
             "MID_RUN_STATE_CHANGE",
+            "REAL_PROCESS_KILL",
         )
         if int(args.cycle_index) % 8 == 0:
             effective_chaos = chaos_ring[(int(args.cycle_index) // 8) % len(chaos_ring)]
@@ -1260,35 +1351,72 @@ def main(argv: list[str] | None = None) -> int:
                     rec_res = reconcile_and_flatten_x01_account(client, cycle_index=args.cycle_index)
                     result.update(rec_res)
                     result["credentials_present"] = True
+                    if rec_res.get("reconciled_orders") or rec_res.get("flattened_positions"):
+                        result["simulated_scenarios_hit"] = ["real_process_kill"]
+                        result["scenarios_hit"] = ["real_process_kill"]
                     if result.get("startup_reconcile_error"):
                         result["status"] = "RECONCILE_ONLY_ERROR"
                         result["_exit_code"] = 1
                     else:
                         result["status"] = "RECONCILE_ONLY_OK"
                 else:
-                    if gateway is not None and hasattr(gateway, "reconcile_unresolved_intents"):
+                    dup_completed = False
+                    x01_dsn_chk = (os.getenv("X01_NEON_DSN") or "").strip()
+                    if x01_dsn_chk and args.exercise_path == "AUTO" and int(args.cycle_index) > 0:
                         try:
-                            gateway.reconcile_unresolved_intents(client)
-                        except Exception as rec_exc:
-                            result["startup_reconcile_error"] = f"{type(rec_exc).__name__}: {rec_exc}"
-                    exec_res = execute_x01_live_cycle(
-                        client,
-                        planned,
-                        chaos_mode=args.chaos_mode,
-                        cycle_index=args.cycle_index,
-                        exercise_path=args.exercise_path,
-                        native_wait_seconds=args.native_wait_seconds,
-                    )
-                    result.update(exec_res)
-                    result["credentials_present"] = True
-                    if result.get("startup_reconcile_error"):
-                        result["status"] = "RECONCILE_ERROR"
-                        result["_exit_code"] = 1
-                    elif args.chaos_mode == "NONE" and not list(result.get("executed_events") or []):
-                        result["status"] = "NO_TRADE_SKIPPED"
-                        result["_exit_code"] = 1
+                            import psycopg
+                            with psycopg.connect(x01_dsn_chk, **_neon_connect_kwargs(x01_dsn_chk)) as conn:
+                                with conn.cursor() as cur:
+                                    cur.execute(
+                                        """
+                                        SELECT 1 FROM x01_exercise_runs
+                                        WHERE account_id = %s
+                                          AND cycle_index = %s
+                                          AND status IN ('LIVE_TESTNET_EXERCISED', 'DRILL_PASSED')
+                                        LIMIT 1
+                                        """,
+                                        (str(account_id), int(args.cycle_index)),
+                                    )
+                                    dup_completed = cur.fetchone() is not None
+                        except Exception:
+                            dup_completed = False
+                    if dup_completed:
+                        result["credentials_present"] = True
+                        result["status"] = "DUPLICATE_CYCLE_SKIPPED"
                     else:
-                        result["status"] = "LIVE_TESTNET_EXERCISED"
+                        if gateway is not None and hasattr(gateway, "reconcile_unresolved_intents"):
+                            try:
+                                gateway.reconcile_unresolved_intents(client)
+                            except Exception as rec_exc:
+                                result["startup_reconcile_error"] = f"{type(rec_exc).__name__}: {rec_exc}"
+                        exec_res = execute_x01_live_cycle(
+                            client,
+                            planned,
+                            chaos_mode=args.chaos_mode,
+                            cycle_index=args.cycle_index,
+                            exercise_path=args.exercise_path,
+                            native_wait_seconds=args.native_wait_seconds,
+                        )
+                        result.update(exec_res)
+                        result["credentials_present"] = True
+                        if result.get("startup_reconcile_error"):
+                            result["status"] = "RECONCILE_ERROR"
+                            result["_exit_code"] = 1
+                        elif args.chaos_mode != "NONE":
+                            sim_hits = list(result.get("simulated_scenarios_hit") or [])
+                            if sim_hits and int(result.get("testnet_positions_count") or 0) == 0:
+                                result["status"] = "DRILL_PASSED"
+                            else:
+                                result["status"] = "DRILL_FAILED"
+                                result["_exit_code"] = 1
+                        elif not list(result.get("executed_events") or []):
+                            result["status"] = "NO_TRADE_SKIPPED"
+                            result["_exit_code"] = 1
+                        elif args.exercise_path == "OPPOSITE_DIR_FLIP_GUARD" and "opposite_dir_flip_blocked" not in list(result.get("native_scenarios_hit") or []):
+                            result["status"] = "DRILL_FAILED"
+                            result["_exit_code"] = 1
+                        else:
+                            result["status"] = "LIVE_TESTNET_EXERCISED"
             except Exception as exc:
                 result["credentials_present"] = True
                 result["live_check_error"] = str(exc)

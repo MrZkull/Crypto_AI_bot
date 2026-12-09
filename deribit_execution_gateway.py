@@ -368,6 +368,11 @@ class DeribitExecutionGateway:
             is_emergency_flatten = label.startswith(("f09f_", "x01_flatten_", "emg_flat_"))
             if len(parents) == 1:
                 parent_intent = parents[0]
+                req_prot = Decimal(str(parent_intent.get("required_protection_quantity") or "0"))
+                if req_prot > Decimal("0") and quantity > req_prot:
+                    raise ExecutionGatewayBlocked(
+                        f"Reduce-only exit quantity {quantity} exceeds parent remaining exposure {req_prot}"
+                    )
             elif not is_emergency_flatten:
                 raise ExecutionGatewayBlocked(
                     "Reduce-only order requires exactly one durable filled parent with opposite side"
@@ -1227,6 +1232,58 @@ class DeribitExecutionGateway:
         try:
             response = submit()
         except Exception as exc:
+            err_txt = f"{getattr(exc, 'code', '')} {exc}".lower()
+            is_11044 = (
+                path == "/private/cancel"
+                and type(exc).__name__ == "DeribitRPCError"
+                and ("11044" in err_txt or "not_open_order" in err_txt)
+            )
+            if is_11044 and body.get("order_id"):
+                oid_str = str(body["order_id"])
+                resolved_payload: dict[str, Any] = {"resolved_via_11044": True, "order_id": oid_str}
+                order_snap: Mapping[str, Any] | None = None
+                client_ref = getattr(self, "_client", None)
+                if client_ref is not None and hasattr(client_ref, "get_order"):
+                    try:
+                        raw_snap = client_ref.get_order(oid_str)
+                        if isinstance(raw_snap, Mapping):
+                            order_snap = raw_snap.get("order", raw_snap) if isinstance(raw_snap.get("order"), Mapping) else raw_snap
+                    except Exception:
+                        order_snap = None
+                if order_snap is not None and hasattr(self, "observe_order_state"):
+                    try:
+                        self.observe_order_state(order_snap)
+                        resolved_payload["observed_order_state"] = str(order_snap.get("order_state") or "")
+                    except Exception:
+                        pass
+                protective = self.ledger.get_intent_by_exchange_order_id(oid_str)
+                if protective is not None:
+                    self.ledger.deactivate_protection_links(
+                        protective["intent_id"], **self._lease_kwargs()
+                    )
+                    cur_state = str(protective.get("state") or "")
+                    if cur_state not in {
+                        OrderState.FILLED.value,
+                        OrderState.CANCELLED.value,
+                        OrderState.REJECTED.value,
+                    }:
+                        self.ledger.transition(
+                            protective["intent_id"],
+                            OrderState.CANCELLED,
+                            event_type="CONTROL_CANCEL_ALREADY_CLOSED_11044",
+                            payload=resolved_payload,
+                            writer_fence=self.coordinator.writer_fence,
+                        )
+                self._renew()
+                self.ledger.finish_mutation(
+                    mutation_id,
+                    state="ACKNOWLEDGED",
+                    response_id=oid_str,
+                    payload=resolved_payload,
+                    **self._lease_kwargs(),
+                )
+                return {"order_id": oid_str, "order_state": "already_closed_11044"}
+
             status = "REJECTED" if type(exc).__name__ == "DeribitRPCError" else "UNKNOWN"
             try:
                 self._renew()
