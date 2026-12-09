@@ -18,9 +18,12 @@ on:
         type: choice
         options:
           - NONE
+          - ROTATE
           - CRASH_AFTER_SUBMIT
           - CRASH_AFTER_FILL_BEFORE_STOP
           - TIMEOUT
+          - INJECTED_API_FAULTS
+          - MID_RUN_STATE_CHANGE
       exercise_path:
         description: "Live exercise order lifecycle path"
         required: true

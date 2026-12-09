@@ -161,11 +161,58 @@ def plan_x01_exercise_actions(
     ]
 
 
+def _neon_connect_kwargs(dsn: str) -> dict[str, Any]:
+    sslmode = (os.getenv("X01_NEON_SSLMODE") or os.getenv("EXECUTION_LEDGER_SSLMODE") or "verify-full").strip().lower()
+    conn_kwargs: dict[str, Any] = {"sslmode": sslmode, "connect_timeout": 15}
+    if sslmode in {"verify-ca", "verify-full"} and "sslrootcert=" not in dsn.lower():
+        try:
+            import certifi
+            conn_kwargs["sslrootcert"] = certifi.where()
+        except Exception:
+            pass
+    return conn_kwargs
+
+
+def _load_x01_neon_records(dsn: str, account_id: str) -> tuple[list[dict[str, Any]], str | None]:
+    if not dsn:
+        return [], None
+    try:
+        import psycopg
+        with psycopg.connect(dsn, **_neon_connect_kwargs(dsn)) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT payload_json
+                    FROM x01_exercise_runs
+                    WHERE account_id = %s
+                    ORDER BY id ASC
+                    """,
+                    (str(account_id),),
+                )
+                rows = cur.fetchall()
+        out: list[dict[str, Any]] = []
+        for (payload,) in rows:
+            if isinstance(payload, str):
+                try:
+                    payload = json.loads(payload)
+                except Exception:
+                    continue
+            if isinstance(payload, Mapping):
+                out.append(dict(payload))
+        return out, None
+    except Exception as exc:
+        print(f"X01 Neon coverage load failed ({type(exc).__name__}): {exc}", file=__import__("sys").stderr)
+        return [], type(exc).__name__
+
+
 def summarize_x01_scenario_coverage(
     telemetry_path: Path,
     *,
     expected_cycles_per_day: int = 48,
     min_completion_ratio: float = 0.90,
+    dsn: str = "",
+    account_id: str = "",
+    extra_record: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Summarize NATIVE vs SIMULATED scenario coverage and clean days (>=90% daily cycles, 0 breaches, 0 residual pos)."""
     native_counts = {k: 0 for k in NATIVE_SCENARIO_BUCKETS}
@@ -175,40 +222,65 @@ def summarize_x01_scenario_coverage(
     day_completed_cycles: dict[str, set[str]] = {}
     dirty_dates: set[str] = set()
 
-    if telemetry_path.exists():
+    records: list[dict[str, Any]] = []
+    coverage_source = "local_jsonl"
+    coverage_error: str | None = None
+
+    if dsn:
+        acct = account_id or os.getenv("X01_EXECUTION_ACCOUNT_ID", "deribit_testnet_x01")
+        neon_records, neon_err = _load_x01_neon_records(dsn, acct)
+        if neon_err is None:
+            records.extend(neon_records)
+            coverage_source = "neon"
+        else:
+            coverage_source = "neon_error"
+            coverage_error = neon_err
+    elif telemetry_path.exists():
         for line in telemetry_path.read_text(encoding="utf-8").splitlines():
             line = line.strip()
             if not line:
                 continue
             try:
                 rec = json.loads(line)
+                if isinstance(rec, Mapping):
+                    records.append(dict(rec))
             except Exception:
                 continue
 
-            for ev in rec.get("native_scenarios_hit") or rec.get("scenarios_hit") or []:
-                if ev in native_counts:
-                    native_counts[ev] += 1
-            for ev in rec.get("simulated_scenarios_hit") or rec.get("scenarios_hit") or []:
-                if ev in simulated_counts:
-                    simulated_counts[ev] += 1
+    if extra_record is not None:
+        extra_id = str(extra_record.get("run_id") or "")
+        if not extra_id or not any(str(r.get("run_id") or "") == extra_id for r in records):
+            records.append(dict(extra_record))
 
-            chaos = str(rec.get("chaos_mode") or "NONE")
-            rec_breaches = [br for br in (rec.get("stop_breaches") or []) if br in stop_breaches]
-            for br in rec_breaches:
-                if chaos == "CRASH_AFTER_FILL_BEFORE_STOP" and br == "entry_without_verified_stop":
-                    drill_breaches[br] += 1
-                else:
-                    stop_breaches[br] += 1
+    for rec in records:
+        status = str(rec.get("status") or "")
+        is_reconcile_only = bool(rec.get("reconcile_only")) or status.startswith("RECONCILE_ONLY")
+        if is_reconcile_only:
+            continue
 
-            ts = str(rec.get("timestamp_utc") or "")
-            day_key = ts[:10] if len(ts) >= 10 else ""
-            status = str(rec.get("status") or "")
-            run_id = str(rec.get("run_id") or f"{ts}_{rec.get('cycle_index')}")
-            if day_key and status == "LIVE_TESTNET_EXERCISED":
-                if chaos == "NONE" and (rec_breaches or int(rec.get("testnet_positions_count") or 0) != 0):
-                    dirty_dates.add(day_key)
-                else:
-                    day_completed_cycles.setdefault(day_key, set()).add(run_id)
+        for ev in rec.get("native_scenarios_hit") or rec.get("scenarios_hit") or []:
+            if ev in native_counts:
+                native_counts[ev] += 1
+        for ev in rec.get("simulated_scenarios_hit") or rec.get("scenarios_hit") or []:
+            if ev in simulated_counts:
+                simulated_counts[ev] += 1
+
+        chaos = str(rec.get("chaos_mode") or "NONE")
+        rec_breaches = [br for br in (rec.get("stop_breaches") or []) if br in stop_breaches]
+        for br in rec_breaches:
+            if chaos == "CRASH_AFTER_FILL_BEFORE_STOP" and br == "entry_without_verified_stop":
+                drill_breaches[br] += 1
+            else:
+                stop_breaches[br] += 1
+
+        ts = str(rec.get("timestamp_utc") or "")
+        day_key = ts[:10] if len(ts) >= 10 else ""
+        run_id = str(rec.get("run_id") or f"{ts}_{rec.get('cycle_index')}")
+        if day_key and status == "LIVE_TESTNET_EXERCISED":
+            if chaos == "NONE" and (rec_breaches or int(rec.get("testnet_positions_count") or 0) != 0):
+                dirty_dates.add(day_key)
+            else:
+                day_completed_cycles.setdefault(day_key, set()).add(run_id)
 
     min_cycles_required = max(1, int(expected_cycles_per_day * min_completion_ratio))
     valid_clean_days = sorted(
@@ -216,7 +288,8 @@ def summarize_x01_scenario_coverage(
         if d not in dirty_dates and len(rids) >= min_cycles_required
     )
     clean_days_count = len(valid_clean_days)
-    return {
+    summary: dict[str, Any] = {
+        "coverage_source": coverage_source,
         "native_counts": native_counts,
         "simulated_counts": simulated_counts,
         "uncovered_native_scenarios": [k for k, v in native_counts.items() if v == 0],
@@ -230,7 +303,9 @@ def summarize_x01_scenario_coverage(
         "min_cycles_required_per_day": min_cycles_required,
         "gate_o_x01_ready": clean_days_count >= 14 and not any(v > 0 for v in stop_breaches.values()),
     }
-
+    if coverage_error:
+        summary["coverage_error"] = coverage_error
+    return summary
 
 def append_x01_telemetry(path: Path, record: Mapping[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -328,7 +403,8 @@ def _persist_x01_neon(dsn: str, record: Mapping[str, Any]) -> bool:
                     )
             conn.commit()
         return True
-    except Exception:
+    except Exception as exc:
+        print(f"X01 Neon telemetry persist failed ({type(exc).__name__}): {exc}", file=__import__("sys").stderr)
         return False
 
 
@@ -628,7 +704,7 @@ def execute_x01_live_cycle(
         if chaos_mode == "CRASH_AFTER_FILL_BEFORE_STOP":
             path_choice = "LIVE_BRACKET"
         elif chaos_mode == "NONE" and has_bracket_api:
-            rotation = ("LIVE_BRACKET", "STOP_FILL", "PARTIAL_FILL", "NATIVE_TP_FILL", "OPPOSITE_DIR_FLIP_GUARD", "MULTI_POSITION_PAIR", "PROBE_CANCEL")
+            rotation = ("LIVE_BRACKET", "STOP_FILL", "PARTIAL_FILL", "NATIVE_STOP_TRIGGER", "NATIVE_TP_FILL", "STOP_WITH_RESTING_TP", "OPPOSITE_DIR_FLIP_GUARD", "MULTI_POSITION_PAIR", "PROBE_CANCEL")
             path_choice = rotation[int(cycle_index) % len(rotation)]
         else:
             path_choice = "PROBE_CANCEL"
@@ -1033,7 +1109,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--cycle-index", type=int, default=0)
     parser.add_argument(
         "--chaos-mode",
-        choices=["NONE", "CRASH_AFTER_SUBMIT", "CRASH_AFTER_FILL_BEFORE_STOP", "TIMEOUT", "REAL_PROCESS_KILL", "INJECTED_API_FAULTS", "MID_RUN_STATE_CHANGE"],
+        choices=["NONE", "CRASH_AFTER_SUBMIT", "CRASH_AFTER_FILL_BEFORE_STOP", "TIMEOUT", "REAL_PROCESS_KILL", "INJECTED_API_FAULTS", "MID_RUN_STATE_CHANGE", "ROTATE"],
         default="NONE",
     )
     parser.add_argument(
@@ -1074,7 +1150,7 @@ def main(argv: list[str] | None = None) -> int:
             if _cancel_requested:
                 break
         print(json.dumps({"sequential_scenarios": seq_results, "cancelled": _cancel_requested}, indent=2))
-        return 0
+        return max((int(item.get("exit_code") or 0) for item in seq_results), default=0)
 
     now = datetime.now(timezone.utc)
     run_id = f"x01r_{int(now.timestamp())}_{uuid.uuid4().hex[:10]}"
@@ -1082,6 +1158,23 @@ def main(argv: list[str] | None = None) -> int:
     allow_live = args.mode == "live-testnet"
     commit_sha = _resolve_commit_sha()
     spec_hash = _compute_spec_hash()
+
+    effective_chaos = args.chaos_mode
+    if effective_chaos == "ROTATE" and not args.reconcile_only:
+        chaos_ring = (
+            "TIMEOUT",
+            "CRASH_AFTER_SUBMIT",
+            "CRASH_AFTER_FILL_BEFORE_STOP",
+            "INJECTED_API_FAULTS",
+            "MID_RUN_STATE_CHANGE",
+        )
+        if int(args.cycle_index) % 8 == 0:
+            effective_chaos = chaos_ring[(int(args.cycle_index) // 8) % len(chaos_ring)]
+        else:
+            effective_chaos = "NONE"
+    elif effective_chaos == "ROTATE":
+        effective_chaos = "NONE"
+    args.chaos_mode = effective_chaos
 
     planned = plan_x01_exercise_actions(
         seed=args.seed,
@@ -1158,21 +1251,26 @@ def main(argv: list[str] | None = None) -> int:
                 _force_reset_breakers(client, gateway)
 
                 if args.reconcile_only:
+                    result["reconcile_only"] = True
                     if gateway is not None and hasattr(gateway, "reconcile_unresolved_intents"):
                         try:
                             gateway.reconcile_unresolved_intents(client)
                         except Exception as rec_exc:
-                            result["startup_reconcile_error"] = f"{type(rec_exc).__name__}: {rec_exc}" 
+                            result["startup_reconcile_error"] = f"{type(rec_exc).__name__}: {rec_exc}"
                     rec_res = reconcile_and_flatten_x01_account(client, cycle_index=args.cycle_index)
                     result.update(rec_res)
-                    result["simulated_scenarios_hit"] = ["real_process_kill"]
-                    result["scenarios_hit"] = ["real_process_kill"]
+                    result["credentials_present"] = True
+                    if result.get("startup_reconcile_error"):
+                        result["status"] = "RECONCILE_ONLY_ERROR"
+                        result["_exit_code"] = 1
+                    else:
+                        result["status"] = "RECONCILE_ONLY_OK"
                 else:
                     if gateway is not None and hasattr(gateway, "reconcile_unresolved_intents"):
                         try:
                             gateway.reconcile_unresolved_intents(client)
                         except Exception as rec_exc:
-                            result["startup_reconcile_error"] = f"{type(rec_exc).__name__}: {rec_exc}" 
+                            result["startup_reconcile_error"] = f"{type(rec_exc).__name__}: {rec_exc}"
                     exec_res = execute_x01_live_cycle(
                         client,
                         planned,
@@ -1182,13 +1280,40 @@ def main(argv: list[str] | None = None) -> int:
                         native_wait_seconds=args.native_wait_seconds,
                     )
                     result.update(exec_res)
-                result["credentials_present"] = True
-                result["status"] = "LIVE_TESTNET_EXERCISED"
+                    result["credentials_present"] = True
+                    if result.get("startup_reconcile_error"):
+                        result["status"] = "RECONCILE_ERROR"
+                        result["_exit_code"] = 1
+                    elif args.chaos_mode == "NONE" and not list(result.get("executed_events") or []):
+                        result["status"] = "NO_TRADE_SKIPPED"
+                        result["_exit_code"] = 1
+                    else:
+                        result["status"] = "LIVE_TESTNET_EXERCISED"
             except Exception as exc:
                 result["credentials_present"] = True
                 result["live_check_error"] = str(exc)
                 result["status"] = "LIVE_TESTNET_CHECK_FAILED"
                 result["_exit_code"] = 1
+                if ledger is not None and hasattr(ledger, "unresolved_intents"):
+                    try:
+                        now_ts = datetime.now(timezone.utc).timestamp()
+                        blockers = ledger.unresolved_intents(
+                            exchange="DERIBIT", environment="testnet", account_id=account_id
+                        )
+                        if blockers:
+                            result["blocking_intents"] = [
+                                {
+                                    "intent_id": b.get("intent_id"),
+                                    "instrument_id": b.get("instrument_id"),
+                                    "state": b.get("state"),
+                                    "protection_state": b.get("protection_state"),
+                                    "reduce_only": bool(b.get("reduce_only")),
+                                    "age_sec": round(now_ts - float(b.get("updated_at") or now_ts), 1),
+                                }
+                                for b in blockers[:10]
+                            ]
+                    except Exception:
+                        pass
             finally:
                 if gateway is not None and callable(getattr(gateway, "close", None)):
                     try:
@@ -1214,9 +1339,14 @@ def main(argv: list[str] | None = None) -> int:
     result["simulated_scenarios_hit"] = list(result.get("simulated_scenarios_hit") or [])
     result["scenarios_hit"] = list(result.get("scenarios_hit") or [])
     result["stop_breaches"] = list(result.get("stop_breaches") or [])
-    append_x01_telemetry(Path(args.telemetry_file), result)
-    result["scenario_coverage"] = summarize_x01_scenario_coverage(Path(args.telemetry_file))
     x01_dsn = (os.getenv("X01_NEON_DSN") or "").strip()
+    append_x01_telemetry(Path(args.telemetry_file), result)
+    result["scenario_coverage"] = summarize_x01_scenario_coverage(
+        Path(args.telemetry_file),
+        dsn=x01_dsn,
+        account_id=account_id,
+        extra_record=result,
+    )
     if _cancel_requested and result.get("status") not in {"DRY_RUN_PLANNED"}:
         result["status"] = "NEEDS_RECONCILE"
     result["neon_persisted"] = _persist_x01_neon(x01_dsn, result)
