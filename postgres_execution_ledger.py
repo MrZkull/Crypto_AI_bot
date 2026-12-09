@@ -705,7 +705,7 @@ class PostgresExecutionLedger:
         query = """SELECT * FROM order_intents
             WHERE exchange=%s AND environment=%s AND account_id=%s
               AND ((reduce_only=FALSE AND state IN ('INTENT_CREATED','SUBMITTING','ACKNOWLEDGED','PARTIALLY_FILLED','UNKNOWN','RECONCILING'))
-                   OR (reduce_only=TRUE AND state IN ('INTENT_CREATED','SUBMITTING','UNKNOWN','RECONCILING'))
+                   OR (reduce_only=TRUE AND state IN ('INTENT_CREATED','SUBMITTING','PARTIALLY_FILLED','UNKNOWN','RECONCILING'))
                    OR (reduce_only=FALSE AND CAST(filled_quantity AS NUMERIC) > 0
                        AND (protection_state NOT IN ('PROTECTED','FLAT_VERIFIED')
                             OR (protection_state='PROTECTED' AND CAST(protected_quantity AS NUMERIC) < CAST(required_protection_quantity AS NUMERIC))
@@ -1408,7 +1408,7 @@ class PostgresExecutionLedger:
                     (str(intent_id), str(row["state"]), "POSITION_FLAT_UNEXPLAINED_RESOLVED", self._json(payload), now),
                 )
                 cur.execute("SELECT * FROM order_intents WHERE intent_id=%s", (str(intent_id),))
-                return self.get_intent(str(intent_id))
+        return self.get_intent(str(intent_id))
 
     def mark_flat_verified(self, intent_id: str, *, evidence: Mapping[str, Any], writer_fence: Optional[WriterFence]=None) -> dict:
         if not isinstance(evidence, Mapping):
@@ -1741,7 +1741,7 @@ class PostgresExecutionLedger:
         try:
             with self._connect() as conn:
                 with conn.cursor() as cur:
-                    if getattr(self, "_require_writer_fence", False):
+                    if getattr(self, "require_writer_fence", False):
                         if not lease_key or not owner_id or generation is None:
                             raise ReliabilityError("Writer lease fence is required to latch daily risk halt")
                         cur.execute(

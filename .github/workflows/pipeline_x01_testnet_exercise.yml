@@ -1,8 +1,6 @@
-name: CryptoBot AI · X01 Testnet Exercise Lane
+name: CryptoBot AI ? X01 Testnet Exercise Lane
 
 on:
-  schedule:
-    - cron: "11,41 * * * *"
   workflow_dispatch:
     inputs:
       mode:
@@ -34,6 +32,11 @@ on:
           - LIVE_BRACKET
           - STOP_FILL
           - PARTIAL_FILL
+          - NATIVE_STOP_TRIGGER
+          - NATIVE_TP_FILL
+          - STOP_WITH_RESTING_TP
+          - OPPOSITE_DIR_FLIP_GUARD
+          - MULTI_POSITION_PAIR
       scenarios:
         description: "Optional comma-separated sequential scenarios (runs in one job)"
         required: false
@@ -55,7 +58,7 @@ permissions:
 jobs:
   x01-exercise-cycle:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -77,8 +80,9 @@ jobs:
         env:
           PYTHONPATH: .
           X01_NEON_DSN: ${{ secrets.X01_NEON_DSN }}
+          RESOLVE_INTENT_ID: ${{ github.event.inputs.resolve_intent_id }}
         run: |
-          python scripts/resolve_flat_unexplained_intent.py "${{ github.event.inputs.resolve_intent_id }}"
+          python scripts/resolve_flat_unexplained_intent.py "$RESOLVE_INTENT_ID"
 
       - name: Run X01 Exercise Cycle
         env:
@@ -94,21 +98,21 @@ jobs:
           DERIBIT_TESTNET_CLIENT_SECRET: ${{ secrets.DERIBIT_TESTNET_X01_CLIENT_SECRET }}
           DERIBIT_TESTNET_READONLY_CLIENT_ID: ${{ secrets.DERIBIT_TESTNET_READONLY_CLIENT_ID }}
           DERIBIT_TESTNET_READONLY_CLIENT_SECRET: ${{ secrets.DERIBIT_TESTNET_READONLY_CLIENT_SECRET }}
+          INPUT_MODE: ${{ github.event.inputs.mode || 'live-testnet' }}
+          INPUT_CHAOS: ${{ github.event.inputs.chaos_mode || 'NONE' }}
+          INPUT_EP: ${{ github.event.inputs.exercise_path || 'AUTO' }}
+          INPUT_SCENARIOS: ${{ github.event.inputs.scenarios }}
         run: |
-          MODE="${{ github.event.inputs.mode || 'live-testnet' }}"
-          CHAOS="${{ github.event.inputs.chaos_mode || 'NONE' }}"
           CYCLE_IDX=$(( ($(date +%s) / 1800) ))
-          EP="${{ github.event.inputs.exercise_path || 'AUTO' }}"
-          SCENARIOS="${{ github.event.inputs.scenarios }}"
-          if [ -n "$SCENARIOS" ]; then
-            exec python scripts/run_x01_testnet_exercise.py --mode "$MODE" --cycle-index "$CYCLE_IDX" --scenarios "$SCENARIOS"
+          if [ -n "$INPUT_SCENARIOS" ]; then
+            python scripts/run_x01_testnet_exercise.py --mode "$INPUT_MODE" --cycle-index "$CYCLE_IDX" --scenarios "$INPUT_SCENARIOS"
           else
-            exec python scripts/run_x01_testnet_exercise.py --mode "$MODE" --cycle-index "$CYCLE_IDX" --chaos-mode "$CHAOS" --exercise-path "$EP"
+            python scripts/run_x01_testnet_exercise.py --mode "$INPUT_MODE" --cycle-index "$CYCLE_IDX" --chaos-mode "$INPUT_CHAOS" --exercise-path "$INPUT_EP"
           fi
 
       - name: Always reconcile and flatten residual X01 orders/positions
         if: always()
-        timeout-minutes: 2
+        timeout-minutes: 3
         env:
           DERIBIT_ENVIRONMENT: "TESTNET"
           DERIBIT_BASE_URL: "https://test.deribit.com/api/v2"
@@ -119,7 +123,7 @@ jobs:
           DERIBIT_TESTNET_X01_CLIENT_ID: ${{ secrets.DERIBIT_TESTNET_X01_CLIENT_ID }}
           DERIBIT_TESTNET_X01_CLIENT_SECRET: ${{ secrets.DERIBIT_TESTNET_X01_CLIENT_SECRET }}
           DERIBIT_TESTNET_CLIENT_ID: ${{ secrets.DERIBIT_TESTNET_X01_CLIENT_ID }}
-          DERIBIT_TESTNET_CLIENT_SECRET: ${{ secrets.DERIBIT_TESTNET_CLIENT_SECRET }}
+          DERIBIT_TESTNET_CLIENT_SECRET: ${{ secrets.DERIBIT_TESTNET_X01_CLIENT_SECRET }}
         run: |
           CYCLE_IDX=$(( ($(date +%s) / 1800) ))
-          exec python scripts/run_x01_testnet_exercise.py --mode live-testnet --cycle-index "$CYCLE_IDX" --reconcile-only || true
+          python scripts/run_x01_testnet_exercise.py --mode live-testnet --cycle-index "$CYCLE_IDX" --reconcile-only

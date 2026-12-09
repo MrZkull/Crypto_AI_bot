@@ -479,7 +479,7 @@ def reconcile_and_flatten_x01_account(client: Any, *, cycle_index: int = 0) -> d
             if sym:
                 close_side = "BUY" if signed < 0 else "SELL"
                 flat_lbl = f"x01_{cycle_index}_rec_{uuid.uuid4().hex[:8]}"[:64]
-                raw_c.place_market_order(sym, close_side, abs(signed), reduce_only=False, client_label=flat_lbl)
+                raw_c.place_market_order(sym, close_side, abs(signed), reduce_only=True, client_label=flat_lbl)
                 flattened_positions.append({"instrument_name": inst, "closed_signed_qty": signed})
 
     return {
@@ -823,17 +823,15 @@ def execute_x01_live_cycle(
                 client.place_market_order(sym, exit_side, flip_qty, reduce_only=False, client_label=f"{label}_fl"[:64])
             except ExecutionGatewayBlocked:
                 flip_blocked = True
-            except Exception:
-                flip_blocked = True
             if flip_blocked:
                 native_hits.append("opposite_dir_flip_blocked")
             executed_events.append({"stage": "OPPOSITE_DIR_FLIP_GUARD", "flip_blocked": flip_blocked})
-            if flip_blocked:
-                _force_reset_breakers(client, getattr(client, "execution_gateway", None))
-            clean_c = _make_raw_x01_client(client) if flip_blocked else client
             if sl_id:
-                clean_c.cancel_order(sl_id)
-            clean_c.place_market_order(sym, exit_side, filled_qty, reduce_only=False, client_label=exit_label)
+                client.cancel_order(sl_id)
+            if hasattr(client, "place_reduce_only_market_order"):
+                client.place_reduce_only_market_order(sym, exit_side, filled_qty, client_label=exit_label)
+            else:
+                client.place_market_order(sym, exit_side, filled_qty, reduce_only=True, client_label=exit_label)
             return _finish()
 
         if path_choice == "NATIVE_TP_FILL":

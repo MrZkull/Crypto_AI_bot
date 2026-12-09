@@ -348,6 +348,17 @@ class DeribitExecutionGateway:
         # Resolve reduce-only parent identity before creating a child intent, so
         # an ambiguous/missing parent cannot leave a permanently unresolved row.
         parent_intent = None
+        if not reduce_only:
+            opposite_side = "SELL" if side == "BUY" else "BUY"
+            opposing_parents = self.ledger.find_parent_intents_for_instrument(
+                exchange=self.exchange, environment=self.environment,
+                account_id=self.account_id, instrument_id=instrument, side=opposite_side,
+            )
+            if opposing_parents:
+                raise ExecutionGatewayBlocked(
+                    f"Opposite-direction non-reduce-only order blocked for {instrument}; "
+                    f"close existing {opposite_side} position first"
+                )
         if reduce_only:
             parent_side = "SELL" if side == "BUY" else "BUY"
             parents = self.ledger.find_parent_intents_for_instrument(
@@ -1234,6 +1245,21 @@ class DeribitExecutionGateway:
                     self.ledger.deactivate_protection_links(
                         protective["intent_id"], **self._lease_kwargs()
                     )
+                    resp_order = response.get("order", response) if isinstance(response, Mapping) else {}
+                    resp_state = str((resp_order or {}).get("order_state") or "").strip().lower()
+                    cur_state = str(protective.get("state") or "")
+                    if resp_state != "filled" and cur_state not in {
+                        OrderState.FILLED.value,
+                        OrderState.CANCELLED.value,
+                        OrderState.REJECTED.value,
+                    }:
+                        self.ledger.transition(
+                            protective["intent_id"],
+                            OrderState.CANCELLED,
+                            event_type="CONTROL_CANCEL_ACKNOWLEDGED",
+                            payload={"rpc_method": path, "order_id": str(body["order_id"])},
+                            writer_fence=self.coordinator.writer_fence,
+                        )
             elif path == "/private/cancel_all":
                 self.ledger.deactivate_protection_links(**self._lease_kwargs())
         except Exception:
