@@ -408,13 +408,34 @@ def _persist_x01_neon(dsn: str, record: Mapping[str, Any]) -> bool:
                 try:
                     cur.execute(
                         """
+                        WITH ranked AS (
+                            SELECT ctid,
+                                   ROW_NUMBER() OVER (
+                                       PARTITION BY account_id, cycle_index
+                                       ORDER BY timestamp_utc ASC, run_id ASC
+                                   ) AS rn
+                            FROM x01_exercise_runs
+                            WHERE status IN ('LIVE_TESTNET_EXERCISED', 'DRILL_PASSED')
+                              AND cycle_index > 0
+                        )
+                        UPDATE x01_exercise_runs AS t
+                        SET status = 'SUPERSEDED_DUPLICATE_CYCLE'
+                        FROM ranked AS r
+                        WHERE t.ctid = r.ctid
+                          AND r.rn > 1
+                        """
+                    )
+                    cur.execute(
+                        """
                         CREATE UNIQUE INDEX IF NOT EXISTS idx_x01_runs_unique_completed_cycle
                         ON x01_exercise_runs (account_id, cycle_index)
                         WHERE status IN ('LIVE_TESTNET_EXERCISED', 'DRILL_PASSED')
+                          AND cycle_index > 0
                         """
                     )
+                    conn.commit()
                 except Exception:
-                    pass
+                    conn.rollback()
                 cur.execute(
                     """
                     SELECT column_name
