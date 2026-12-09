@@ -462,6 +462,8 @@ def reconcile_and_flatten_x01_account(client: Any, *, cycle_index: int = 0) -> d
     flattened_positions: list[dict[str, Any]] = []
     if hasattr(client, "require_execution_gateway"):
         client.require_execution_gateway = False
+    if hasattr(client, "_execution_gateway"):
+        client._execution_gateway = None
     if hasattr(client, "execution_gateway"):
         client.execution_gateway = None
     for o in client.get_all_open_orders() or []:
@@ -1190,6 +1192,7 @@ def main(argv: list[str] | None = None) -> int:
                 result["credentials_present"] = True
                 result["live_check_error"] = str(exc)
                 result["status"] = "LIVE_TESTNET_CHECK_FAILED"
+                result["_exit_code"] = 1
             finally:
                 if gateway is not None and callable(getattr(gateway, "close", None)):
                     try:
@@ -1221,8 +1224,9 @@ def main(argv: list[str] | None = None) -> int:
     if _cancel_requested and result.get("status") not in {"DRY_RUN_PLANNED"}:
         result["status"] = "NEEDS_RECONCILE"
     result["neon_persisted"] = _persist_x01_neon(x01_dsn, result)
+    exit_code = int(result.pop("_exit_code", 0) or 0)
     print(json.dumps(result, indent=2, sort_keys=True))
-    return 0
+    return exit_code
 
 
 if __name__ == "__main__":
