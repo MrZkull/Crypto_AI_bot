@@ -623,6 +623,7 @@ def reconcile_and_flatten_x01_account(client: Any, *, cycle_index: int = 0) -> d
     """Reconcile any leftover x01_ open orders and positions across processes (used after REAL_PROCESS_KILL)."""
     reconciled_orders: list[str] = []
     flattened_positions: list[dict[str, Any]] = []
+    _force_reset_breakers(client, getattr(client, "execution_gateway", None))
     for attr in ("_writes_halted", "_order_path_halted", "_mutation_halted"):
         if hasattr(client, attr):
             setattr(client, attr, False)
@@ -1367,6 +1368,8 @@ def main(argv: list[str] | None = None) -> int:
                     if gateway is not None and hasattr(gateway, "reconcile_unresolved_intents"):
                         try:
                             gateway.reconcile_unresolved_intents(client)
+                            if not result.get("startup_reconcile_error"):
+                                _force_reset_breakers(client, gateway)
                         except Exception as rec_exc:
                             result["startup_reconcile_error"] = f"{type(rec_exc).__name__}: {rec_exc}"
                     rec_res = reconcile_and_flatten_x01_account(client, cycle_index=args.cycle_index)
@@ -1408,6 +1411,8 @@ def main(argv: list[str] | None = None) -> int:
                         if gateway is not None and hasattr(gateway, "reconcile_unresolved_intents"):
                             try:
                                 gateway.reconcile_unresolved_intents(client)
+                                if not result.get("startup_reconcile_error"):
+                                    _force_reset_breakers(client, gateway)
                             except Exception as rec_exc:
                                 result["startup_reconcile_error"] = f"{type(rec_exc).__name__}: {rec_exc}"
                         exec_res = execute_x01_live_cycle(
