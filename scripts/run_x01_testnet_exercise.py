@@ -889,14 +889,21 @@ def execute_x01_live_cycle(
                 if dsn_cov:
                     cov_now = summarize_x01_coverage(Path("artifacts/x01_telemetry.jsonl"), neon_dsn=dsn_cov)
                     if cov_now.get("coverage_source") == "neon":
+                        native_map = cov_now.get("native_counts") or {}
+                        sim_map = cov_now.get("simulated_counts") or {}
                         scored = []
                         for idx_r, cand in enumerate(rotation):
-                            kind, bkey = bucket_map[cand]
-                            cnt = int((cov_now.get("native_counts" if kind == "native" else "simulated_counts") or {}).get(bkey, 0))
+                            mapped = bucket_map.get(cand)
+                            if not mapped:
+                                continue
+                            kind, bkey = mapped
+                            src_map = native_map if kind == "native" else sim_map
+                            cnt = int(src_map.get(bkey, 0) or 0)
                             scored.append((cnt, (idx_r - int(cycle_index)) % len(rotation), cand))
-                        scored.sort()
-                        path_choice = scored[0][2]
-                        selection_reason = f"coverage_aware_least_covered:{path_choice}(count={scored[0][0]})"
+                        if scored:
+                            scored.sort()
+                            path_choice = scored[0][2]
+                            selection_reason = f"coverage_aware_least_covered:{path_choice}(count={scored[0][0]})"
             except Exception as sel_exc:
                 selection_reason = f"fallback_after_error:{type(sel_exc).__name__}:{path_choice}"
             print(f"[X01 AUTO SELECT] {selection_reason}", file=sys.stderr)
