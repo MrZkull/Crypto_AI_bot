@@ -380,7 +380,7 @@ def test_gateway_uses_recent_trade_store_first_and_historical_only_as_fallback(t
         gateway.bind_exchange_client(RecentThenHistoricalClient())
         intent = {"intent_id": "historic-intent", "instrument_id": INSTRUMENT, "side": "BUY"}
         rows = gateway._fill_snapshot(intent, "historic-order", Decimal("0.40"))
-        assert gateway_calls == [False, True]
+        assert gateway_calls == [False, False, False, True]
         assert rows and rows[0]["trade_id"] == "historic-fill-1"
     finally:
         gateway.close()

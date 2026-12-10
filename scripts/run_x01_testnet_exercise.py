@@ -1215,7 +1215,10 @@ def execute_x01_live_cycle(
             else:
                 client.place_reduce_only_market_order(sym, exit_side, filled_qty, client_label=exit_label)
                 if sl_id:
-                    client.cancel_order(sl_id)
+                    try:
+                        client.cancel_order(sl_id)
+                    except Exception:
+                        pass
                 simulated_hits.append("programmatic_stop_exit")
 
             if tp_id:
