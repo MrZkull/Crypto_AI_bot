@@ -72,7 +72,7 @@ jobs:
       - name: Run F09 parity, identity & hardening gate
         run: |
           python -m py_compile strategy_venue_interfaces.py scripts/replay_f09_parity.py scripts/run_f09_mainnet_shadow.py scripts/promote_to_live.py
-          pytest tests/test_bulk_hardening_and_parity.py -v
+          PYTHONPATH=. python -m pytest tests/test_bulk_hardening_and_parity.py -v
 
       - name: Run canonical archive audit
         run: |

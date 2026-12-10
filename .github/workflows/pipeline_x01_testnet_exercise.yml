@@ -2,8 +2,7 @@ name: CryptoBot AI ? X01 Testnet Exercise Lane
 
 on:
   schedule:
-    - cron: "0,30 * * * *"
-    - cron: "12,42 * * * *"
+    - cron: "7,37 * * * *"
   workflow_dispatch:
     inputs:
       mode:
@@ -41,6 +40,7 @@ on:
           - NATIVE_STOP_TRIGGER
           - NATIVE_TP_FILL
           - STOP_WITH_RESTING_TP
+          - TRAILING_EDIT
           - OPPOSITE_DIR_FLIP_GUARD
           - MULTI_POSITION_PAIR
       scenarios:
@@ -64,7 +64,7 @@ permissions:
 jobs:
   x01-exercise-cycle:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 25
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

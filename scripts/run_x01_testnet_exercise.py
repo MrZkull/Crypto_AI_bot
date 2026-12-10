@@ -1192,8 +1192,15 @@ def execute_x01_live_cycle(
                 else:
                     raw_tp = anchor_price * (1.03 if side == "BUY" else 0.97)
                     tp_px = float(client.round_price(sym, raw_tp)) if hasattr(client, "round_price") else round(raw_tp, 4)
-                    tp_res = client.place_limit_order(sym, exit_side, min(filled_qty, pos_now), tp_px, use_reduce_only=True, client_label=tp_label)
-                    tp_id = str(((tp_res or {}).get("order") or tp_res or {}).get("order_id") or "")
+                    try:
+                        tp_res = client.place_limit_order(sym, exit_side, min(filled_qty, pos_now), tp_px, use_reduce_only=True, client_label=tp_label)
+                        tp_id = str(((tp_res or {}).get("order") or tp_res or {}).get("order_id") or "")
+                    except Exception:
+                        pos_after = abs(float(client.get_position_size(sym) or 0.0)) if hasattr(client, "get_position_size") else 0.0
+                        if pos_after == 0.0:
+                            triggered = True
+                        else:
+                            raise
             sl_snap: dict[str, Any] = {}
             deadline = time.time() + max(1, int(native_wait_seconds))
             while sl_id and time.time() < deadline:
