@@ -876,7 +876,7 @@ def execute_x01_live_cycle(
         if chaos_mode == "CRASH_AFTER_FILL_BEFORE_STOP":
             path_choice = "LIVE_BRACKET"
         elif chaos_mode == "NONE" and has_bracket_api:
-            rotation = ("LIVE_BRACKET", "STOP_FILL", "PARTIAL_FILL", "NATIVE_STOP_TRIGGER", "NATIVE_TP_FILL", "STOP_WITH_RESTING_TP", "OPPOSITE_DIR_FLIP_GUARD", "MULTI_POSITION_PAIR", "PROBE_CANCEL")
+            rotation = ("LIVE_BRACKET", "STOP_FILL", "PARTIAL_FILL", "NATIVE_STOP_TRIGGER", "NATIVE_TP_FILL", "STOP_WITH_RESTING_TP", "TRAILING_EDIT", "OPPOSITE_DIR_FLIP_GUARD", "MULTI_POSITION_PAIR", "PROBE_CANCEL")
             bucket_map = {
                 "LIVE_BRACKET": ("simulated", "programmatic_tp_exit"),
                 "STOP_FILL": ("simulated", "programmatic_stop_exit"),
@@ -884,6 +884,7 @@ def execute_x01_live_cycle(
                 "NATIVE_STOP_TRIGGER": ("native", "native_stop_trigger"),
                 "NATIVE_TP_FILL": ("native", "native_tp_fill"),
                 "STOP_WITH_RESTING_TP": ("native", "stop_with_resting_tp"),
+                "TRAILING_EDIT": ("native", "trailing_edit"),
                 "OPPOSITE_DIR_FLIP_GUARD": ("native", "opposite_dir_flip_blocked"),
                 "MULTI_POSITION_PAIR": ("native", "multi_position_pair"),
                 "PROBE_CANCEL": ("native", "cancel_replace"),
@@ -983,6 +984,7 @@ def execute_x01_live_cycle(
         "NATIVE_STOP_TRIGGER",
         "NATIVE_TP_FILL",
         "STOP_WITH_RESTING_TP",
+        "TRAILING_EDIT",
         "OPPOSITE_DIR_FLIP_GUARD",
     }:
         entry_label = f"{label}_en"[:64]
@@ -1086,7 +1088,12 @@ def execute_x01_live_cycle(
 
         anchor_price = avg_price if avg_price > 0.0 else ref_price
         is_tight_native = path_choice in {"NATIVE_STOP_TRIGGER", "STOP_WITH_RESTING_TP"}
-        stop_mult = (0.9988 if side == "BUY" else 1.0012) if is_tight_native else (0.97 if side == "BUY" else 1.03)
+        if path_choice == "STOP_WITH_RESTING_TP":
+            stop_mult = 0.9970 if side == "BUY" else 1.0030
+        elif path_choice == "NATIVE_STOP_TRIGGER":
+            stop_mult = 0.9988 if side == "BUY" else 1.0012
+        else:
+            stop_mult = 0.97 if side == "BUY" else 1.03
         raw_stop = anchor_price * stop_mult
         safe_stop = float(client.round_price(sym, raw_stop)) if hasattr(client, "round_price") else round(raw_stop, 4)
         if safe_stop == anchor_price:
@@ -1177,13 +1184,16 @@ def execute_x01_live_cycle(
             if path_choice == "STOP_WITH_RESTING_TP":
                 native_attempts.append("stop_with_resting_tp")
             tp_id = ""
-            if path_choice == "STOP_WITH_RESTING_TP":
-                raw_tp = anchor_price * (1.03 if side == "BUY" else 0.97)
-                tp_px = float(client.round_price(sym, raw_tp)) if hasattr(client, "round_price") else round(raw_tp, 4)
-                tp_res = client.place_limit_order(sym, exit_side, filled_qty, tp_px, use_reduce_only=True, client_label=tp_label)
-                tp_id = str(((tp_res or {}).get("order") or tp_res or {}).get("order_id") or "")
-
             triggered = False
+            if path_choice == "STOP_WITH_RESTING_TP":
+                pos_now = abs(float(client.get_position_size(sym) or 0.0)) if hasattr(client, "get_position_size") else filled_qty
+                if pos_now == 0.0:
+                    triggered = True
+                else:
+                    raw_tp = anchor_price * (1.03 if side == "BUY" else 0.97)
+                    tp_px = float(client.round_price(sym, raw_tp)) if hasattr(client, "round_price") else round(raw_tp, 4)
+                    tp_res = client.place_limit_order(sym, exit_side, min(filled_qty, pos_now), tp_px, use_reduce_only=True, client_label=tp_label)
+                    tp_id = str(((tp_res or {}).get("order") or tp_res or {}).get("order_id") or "")
             sl_snap: dict[str, Any] = {}
             deadline = time.time() + max(1, int(native_wait_seconds))
             while sl_id and time.time() < deadline:
@@ -1239,7 +1249,7 @@ def execute_x01_live_cycle(
             })
             return _finish()
 
-        if path_choice == "LIVE_BRACKET" and sl_id and hasattr(client, "edit_stop_loss_trigger"):
+        if path_choice in {"LIVE_BRACKET", "TRAILING_EDIT"} and sl_id and hasattr(client, "edit_stop_loss_trigger"):
             raw_trailed = anchor_price * (0.98 if side == "BUY" else 1.02)
             trailed_stop = float(client.round_price(sym, raw_trailed)) if hasattr(client, "round_price") else round(raw_trailed, 4)
             if trailed_stop != safe_stop:
@@ -1372,6 +1382,7 @@ def main(argv: list[str] | None = None) -> int:
             "NATIVE_STOP_TRIGGER",
             "NATIVE_TP_FILL",
             "STOP_WITH_RESTING_TP",
+            "TRAILING_EDIT",
             "OPPOSITE_DIR_FLIP_GUARD",
             "MULTI_POSITION_PAIR",
         ],
