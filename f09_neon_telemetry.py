@@ -1,4 +1,4 @@
-﻿"""Append-only Neon PostgreSQL forward telemetry sink for F09."""
+"""Append-only Neon PostgreSQL forward telemetry sink for F09."""
 from __future__ import annotations
 
 import hashlib
@@ -68,6 +68,30 @@ def persist_f09_forward_telemetry_postgres(
                 conn_kwargs["sslrootcert"] = rootcert
         with psycopg.connect(dsn, **conn_kwargs) as conn:
             with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS f09_decision_audit (
+                        id BIGSERIAL PRIMARY KEY,
+                        cycle_id TEXT NOT NULL,
+                        account_id TEXT NOT NULL,
+                        spec_id TEXT NOT NULL,
+                        spec_hash TEXT NOT NULL,
+                        commit_sha TEXT NOT NULL,
+                        data_source_hash TEXT NOT NULL,
+                        bar_timestamp_ms BIGINT,
+                        symbol TEXT NOT NULL,
+                        instrument_name TEXT NOT NULL,
+                        decision TEXT NOT NULL,
+                        reason_code TEXT NOT NULL,
+                        mainnet_close DOUBLE PRECISION,
+                        testnet_fill_price DOUBLE PRECISION,
+                        stop_atr_distance DOUBLE PRECISION,
+                        entry_delay_s DOUBLE PRECISION,
+                        payload_json JSONB NOT NULL,
+                        created_at DOUBLE PRECISION NOT NULL DEFAULT EXTRACT(EPOCH FROM NOW())
+                    )
+                    """
+                )
                 cur.execute(
                     """
                     INSERT INTO f09_forward_cycles (
@@ -151,6 +175,39 @@ def persist_f09_forward_telemetry_postgres(
                             float(dec["shadow_meta_prob"]) if dec.get("shadow_meta_prob") is not None else None,
                             str(dec.get("decision", "SKIP")),
                             str(dec.get("reason_code", "")),
+                            json.dumps(dec, sort_keys=True, default=str),
+                        ),
+                    )
+                    cur.execute(
+                        """
+                        INSERT INTO f09_decision_audit (
+                            cycle_id, account_id, spec_id, spec_hash, commit_sha,
+                            data_source_hash, bar_timestamp_ms, symbol, instrument_name,
+                            decision, reason_code, mainnet_close, testnet_fill_price,
+                            stop_atr_distance, entry_delay_s, payload_json
+                        ) VALUES (
+                            %s, %s, %s, %s, %s,
+                            %s, %s, %s, %s,
+                            %s, %s, %s, %s,
+                            %s, %s, %s
+                        )
+                        """,
+                        (
+                            cycle_id,
+                            str(account_id),
+                            str(spec_id),
+                            str(spec_hash),
+                            str(commit_sha),
+                            str(data_source_hash),
+                            bar_timestamp_ms,
+                            str(dec.get("symbol", "")),
+                            str(dec.get("instrument_name", "")),
+                            str(dec.get("decision", "SKIP")),
+                            str(dec.get("reason_code", "")),
+                            float(dec["mainnet_close"]) if dec.get("mainnet_close") is not None else None,
+                            float(dec["testnet_fill_price"]) if dec.get("testnet_fill_price") is not None else None,
+                            float(dec["stop_atr_distance"]) if dec.get("stop_atr_distance") is not None else None,
+                            float(dec["entry_delay_s"]) if dec.get("entry_delay_s") is not None else None,
                             json.dumps(dec, sort_keys=True, default=str),
                         ),
                     )

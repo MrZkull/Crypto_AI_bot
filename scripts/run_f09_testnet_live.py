@@ -880,6 +880,15 @@ def execute_f09_testnet_cycle(
     late_run_grace_ms = int(float(os.getenv("F09_LATE_RUN_GRACE_SECONDS", "900")) * 1000)
     late_run_entries_skipped = bool(latest_closed_end_ms > 0 and (now_ms - latest_closed_end_ms) > late_run_grace_ms)
 
+    if late_run_entries_skipped:
+        for _c in candidates:
+            _inst = _c.get("instrument_name")
+            if _inst in dec_by_inst:
+                dec_by_inst[_inst]["decision"] = "SKIP"
+                dec_by_inst[_inst]["reason_code"] = "MISSED_ENTRY_WINDOW"
+                dec_by_inst[_inst]["counterfactual_side"] = _c.get("side")
+                dec_by_inst[_inst]["counterfactual_ref_price"] = _c.get("reference_price")
+
     for cand in (candidates if (not late_run_entries_skipped and not daily_risk_blocked) else []):
         if len(open_instruments) + len(executed) >= max_positions:
             break
@@ -1085,6 +1094,20 @@ def execute_f09_testnet_cycle(
         if "slippage_detector" not in locals() or slippage_detector is None:
             slippage_detector = PageHinkleyDriftDetector(delta=0.5, threshold=25.0, min_instances=5, direction="up")
         slippage_detector.update(slip_bps)
+
+        # Anchor stop distance in ATR units from actual testnet fill price (execution-layer translation)
+        stop_atr_dist = float(atr_mult) * float(cand.get("atr") or 0.0)
+        if stop_atr_dist > 0.0:
+            raw_fill_stop = (avg_fill - stop_atr_dist) if cand["side"] == "BUY" else (avg_fill + stop_atr_dist)
+            fill_anchored_stop = float(client.round_price(sym, raw_fill_stop)) if hasattr(client, "round_price") else round(raw_fill_stop, 4)
+            if fill_anchored_stop > 0.0 and ((cand["side"] == "BUY" and fill_anchored_stop < avg_fill) or (cand["side"] == "SELL" and fill_anchored_stop > avg_fill)):
+                stop_px = fill_anchored_stop
+        entry_delay_s = max(0.0, (now_ms - int(latest_closed_end_ms)) / 1000.0) if latest_closed_end_ms > 0 else 0.0
+        if inst in dec_by_inst:
+            dec_by_inst[inst]["mainnet_close"] = cand.get("reference_price")
+            dec_by_inst[inst]["testnet_fill_price"] = avg_fill
+            dec_by_inst[inst]["stop_atr_distance"] = round(stop_atr_dist, 6)
+            dec_by_inst[inst]["entry_delay_s"] = round(entry_delay_s, 3)
 
         stop_res = client.place_stop_loss(
             sym, close_side, filled_qty, stop_px, client_label=stop_label
