@@ -887,7 +887,7 @@ def execute_x01_live_cycle(
             try:
                 dsn_cov = (os.getenv("X01_NEON_DSN") or "").strip()
                 if dsn_cov:
-                    cov_now = summarize_x01_coverage(Path("artifacts/x01_telemetry.jsonl"), neon_dsn=dsn_cov)
+                    cov_now = summarize_x01_scenario_coverage(Path(locals().get("telemetry_file") or "artifacts/x01_telemetry.jsonl"), dsn=dsn_cov, account_id=str(locals().get("account_id") or os.getenv("X01_EXECUTION_ACCOUNT_ID") or "deribit_testnet_x01"))
                     if cov_now.get("coverage_source") == "neon":
                         native_map = cov_now.get("native_counts") or {}
                         sim_map = cov_now.get("simulated_counts") or {}
