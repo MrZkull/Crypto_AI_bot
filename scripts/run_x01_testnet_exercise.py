@@ -703,7 +703,7 @@ def reconcile_and_flatten_x01_account(client: Any, *, cycle_index: int = 0) -> d
                 raw_c.cancel_order(oid)
             reconciled_orders.append(oid)
 
-    _deadline = time.monotonic() + 90.0
+    _deadline = time.monotonic() + 45.0
     for pos in client.get_positions() or []:
         if time.monotonic() > _deadline:
             break
