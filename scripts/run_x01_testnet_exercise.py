@@ -1191,6 +1191,12 @@ def execute_x01_live_cycle(
                         break
                 time.sleep(min(2.0, max(0.05, deadline - time.time())))
 
+            if not triggered and hasattr(client, "get_position_size"):
+                try:
+                    if abs(float(client.get_position_size(sym) or 0.0)) == 0.0:
+                        triggered = True
+                except Exception:
+                    pass
             if triggered:
                 native_hits.append("native_stop_trigger")
                 if path_choice == "STOP_WITH_RESTING_TP":
