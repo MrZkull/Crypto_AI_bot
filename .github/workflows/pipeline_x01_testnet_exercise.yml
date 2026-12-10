@@ -118,7 +118,7 @@ jobs:
 
       - name: Always reconcile and flatten residual X01 orders/positions
         if: always()
-        timeout-minutes: 3
+        timeout-minutes: 5
         env:
           DERIBIT_ENVIRONMENT: "TESTNET"
           DERIBIT_BASE_URL: "https://test.deribit.com/api/v2"

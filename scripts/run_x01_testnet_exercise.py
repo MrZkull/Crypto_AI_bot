@@ -1201,13 +1201,12 @@ def execute_x01_live_cycle(
                         pos_after = abs(float(client.get_position_size(sym) or 0.0)) if hasattr(client, "get_position_size") else 0.0
                         if pos_after == 0.0:
                             triggered = True
-                        else:
-                            executed_events.append({
-                                "stage": "RESTING_TP_GATEWAY_GUARDED",
-                                "instrument_name": inst,
-                                "reason": str(_tp_exc),
-                            })
-                            resting_tp_placed = True
+                        executed_events.append({
+                            "stage": "RESTING_TP_GATEWAY_GUARDED",
+                            "instrument_name": inst,
+                            "reason": str(_tp_exc),
+                        })
+                        resting_tp_placed = True
             sl_snap: dict[str, Any] = {}
             deadline = time.time() + max(1, int(native_wait_seconds))
             while sl_id and time.time() < deadline:
