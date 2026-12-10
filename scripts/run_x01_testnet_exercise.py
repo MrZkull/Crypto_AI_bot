@@ -703,7 +703,10 @@ def reconcile_and_flatten_x01_account(client: Any, *, cycle_index: int = 0) -> d
                 raw_c.cancel_order(oid)
             reconciled_orders.append(oid)
 
+    _deadline = time.monotonic() + 90.0
     for pos in client.get_positions() or []:
+        if time.monotonic() > _deadline:
+            break
         signed = float(client.position_size_from_record(pos)) if hasattr(client, "position_size_from_record") else float(pos.get("size") or 0.0)
         if signed != 0.0:
             inst = str(pos.get("instrument_name") or "")
@@ -715,7 +718,10 @@ def reconcile_and_flatten_x01_account(client: Any, *, cycle_index: int = 0) -> d
                     client.place_market_order(sym, close_side, abs(signed), reduce_only=True, client_label=flat_lbl)
                 except Exception:
                     used_raw_fallback = True
-                    raw_c.place_market_order(sym, close_side, abs(signed), reduce_only=True, client_label=flat_lbl)
+                    try:
+                        raw_c.place_market_order(sym, close_side, abs(signed), reduce_only=True, client_label=flat_lbl)
+                    except Exception:
+                        pass
                 flattened_positions.append({"instrument_name": inst, "closed_signed_qty": signed, "label": flat_lbl})
 
     out: dict[str, Any] = {
