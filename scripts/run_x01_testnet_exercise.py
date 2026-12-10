@@ -1197,7 +1197,7 @@ def execute_x01_live_cycle(
                         tp_res = client.place_limit_order(sym, exit_side, min(filled_qty, pos_now), tp_px, use_reduce_only=True, client_label=tp_label)
                         tp_id = str(((tp_res or {}).get("order") or tp_res or {}).get("order_id") or "")
                         resting_tp_placed = True
-                    except ExecutionGatewayBlocked:
+                    except ExecutionGatewayBlocked as _tp_exc:
                         pos_after = abs(float(client.get_position_size(sym) or 0.0)) if hasattr(client, "get_position_size") else 0.0
                         if pos_after == 0.0:
                             triggered = True
@@ -1205,7 +1205,7 @@ def execute_x01_live_cycle(
                             executed_events.append({
                                 "stage": "RESTING_TP_GATEWAY_GUARDED",
                                 "instrument_name": inst,
-                                "reason": "parent_exposure_or_multi_parent_guard",
+                                "reason": str(_tp_exc),
                             })
                             resting_tp_placed = True
             sl_snap: dict[str, Any] = {}
