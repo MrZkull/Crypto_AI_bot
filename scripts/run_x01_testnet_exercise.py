@@ -1198,6 +1198,17 @@ def execute_x01_live_cycle(
                 except Exception:
                     pass
             if triggered:
+                if sl_id and hasattr(client, "get_order"):
+                    try:
+                        sl_snap = client.get_order(sl_id)
+                    except Exception:
+                        pass
+                gw_obj = getattr(client, "execution_gateway", None)
+                if gw_obj is not None and hasattr(gw_obj, "recover_account_state"):
+                    try:
+                        gw_obj.recover_account_state(client)
+                    except Exception:
+                        pass
                 native_hits.append("native_stop_trigger")
                 if path_choice == "STOP_WITH_RESTING_TP":
                     native_hits.append("stop_with_resting_tp")

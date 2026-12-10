@@ -184,7 +184,14 @@ class DeribitExecutionGateway:
             # deduplicate by trade_id. This is required for orders whose fills span
             # the 24-hour boundary. Historical indexing may lag, so an incomplete
             # merged result fails closed rather than inventing missing fills/fees.
-            recent_rows = getter(str(order_id), historical=False, strict=True)
+            import time as _snap_time
+            recent_rows = []
+            for _attempt in range(3):
+                recent_rows = getter(str(order_id), historical=False, strict=True)
+                if recent_rows:
+                    break
+                if _attempt < 2:
+                    _snap_time.sleep(1.5 * (_attempt + 1))
             if recent_rows:
                 try:
                     return normalize_trade_snapshot(

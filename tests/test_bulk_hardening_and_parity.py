@@ -11,7 +11,9 @@ import pytest
 from deribit_execution_gateway import DeribitExecutionGateway, ExecutionGatewayOutcomeUnknown
 from exchange_reliability import CircuitBreaker, ExecutionLedger, OrderState, UnresolvedExecutionState
 from execution_coordinator import ExecutionCoordinator
-from scripts.promote_to_live import evaluate_promotion_readiness
+from datetime import datetime, timezone
+from deribit_client import DeribitClient
+from scripts.promote_to_live import compute_signoff_digest, evaluate_promotion_readiness
 from scripts.replay_f09_parity import diff_replay_decisions
 from strategy_venue_interfaces import (
     LaneConfig,
@@ -263,24 +265,38 @@ def test_strategy_interfaces_parity_and_promotion_gate():
     )
     assert diff["divergence_count"] == 1
 
+    # Negative test: F09 given X01 subaccount credentials must refuse startup
+    fake_client = DeribitClient.__new__(DeribitClient)
+    fake_client._get = lambda path, params=None: {"id": 99901, "username": "deribit_testnet_x01"}
+    with pytest.raises(PermissionError, match="Subaccount mismatch"):
+        fake_client.verify_subaccount_identity("deribit_testnet_f09", lease_key="deribit:testnet:deribit_testnet_f09")
+
+    summary_bad = {"x01_clean_days": 10, "required_x01_clean_days": 14, "f09_forward_days": 28, "required_f09_forward_days": 28, "passed": False}
+    digest_bad = compute_signoff_digest(summary_bad, "38c9d159", "2099-01-01T00:00:00+00:00")
     not_ready = evaluate_promotion_readiness(
-        gate_o_summary={"clean_days": 3, "required_clean_days": 7},
+        gate_o_summary=summary_bad,
         unresolved_blockers=[],
         stop_breaches=[],
-        human_signoff_token="APPROVED_FOR_MAINNET_CANARY",
-        kill_switch_armed=True,
+        human_signoff_token=digest_bad,
+        commit_sha="38c9d159",
+        signoff_expires_utc="2099-01-01T00:00:00+00:00",
+        kill_switch_tested_ok=True,
         daily_loss_cap_fraction=0.02,
         max_orders_per_hour=12,
         api_key_scopes=["account:read", "trade:read_write"],
     )
     assert not_ready["promoted"] is False
 
+    summary_ok = {"x01_clean_days": 14, "required_x01_clean_days": 14, "f09_forward_days": 28, "required_f09_forward_days": 28, "passed": True}
+    digest_ok = compute_signoff_digest(summary_ok, "38c9d159", "2099-01-01T00:00:00+00:00")
     ready = evaluate_promotion_readiness(
-        gate_o_summary={"clean_days": 7, "required_clean_days": 7},
+        gate_o_summary=summary_ok,
         unresolved_blockers=[],
         stop_breaches=[],
-        human_signoff_token="APPROVED_FOR_MAINNET_CANARY",
-        kill_switch_armed=True,
+        human_signoff_token=digest_ok,
+        commit_sha="38c9d159",
+        signoff_expires_utc="2099-01-01T00:00:00+00:00",
+        kill_switch_tested_ok=True,
         daily_loss_cap_fraction=0.02,
         max_orders_per_hour=12,
         api_key_scopes=["account:read", "trade:read_write"],
