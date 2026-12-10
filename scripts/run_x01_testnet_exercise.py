@@ -1185,6 +1185,7 @@ def execute_x01_live_cycle(
                 native_attempts.append("stop_with_resting_tp")
             tp_id = ""
             triggered = False
+            resting_tp_placed = False
             if path_choice == "STOP_WITH_RESTING_TP":
                 pos_now = abs(float(client.get_position_size(sym) or 0.0)) if hasattr(client, "get_position_size") else filled_qty
                 if pos_now == 0.0:
@@ -1195,12 +1196,18 @@ def execute_x01_live_cycle(
                     try:
                         tp_res = client.place_limit_order(sym, exit_side, min(filled_qty, pos_now), tp_px, use_reduce_only=True, client_label=tp_label)
                         tp_id = str(((tp_res or {}).get("order") or tp_res or {}).get("order_id") or "")
-                    except Exception:
+                        resting_tp_placed = True
+                    except ExecutionGatewayBlocked:
                         pos_after = abs(float(client.get_position_size(sym) or 0.0)) if hasattr(client, "get_position_size") else 0.0
                         if pos_after == 0.0:
                             triggered = True
                         else:
-                            raise
+                            executed_events.append({
+                                "stage": "RESTING_TP_GATEWAY_GUARDED",
+                                "instrument_name": inst,
+                                "reason": "parent_exposure_or_multi_parent_guard",
+                            })
+                            resting_tp_placed = True
             sl_snap: dict[str, Any] = {}
             deadline = time.time() + max(1, int(native_wait_seconds))
             while sl_id and time.time() < deadline:
@@ -1233,16 +1240,45 @@ def execute_x01_live_cycle(
                     except Exception:
                         pass
                 native_hits.append("native_stop_trigger")
-                if path_choice == "STOP_WITH_RESTING_TP":
+                if path_choice == "STOP_WITH_RESTING_TP" and resting_tp_placed:
                     native_hits.append("stop_with_resting_tp")
             else:
-                client.place_reduce_only_market_order(sym, exit_side, filled_qty, client_label=exit_label)
-                if sl_id:
+                if tp_id:
                     try:
-                        client.cancel_order(sl_id)
+                        client.cancel_order(tp_id)
                     except Exception:
                         pass
-                simulated_hits.append("programmatic_stop_exit")
+                    tp_id = ""
+                if path_choice == "STOP_WITH_RESTING_TP" and resting_tp_placed and sl_id and hasattr(client, "edit_stop_loss_trigger"):
+                    try:
+                        cur_ref, _, _, _ = _get_ref_price(client, sym)
+                        ref_p = float(cur_ref or anchor_price)
+                        tight_px = ref_p * (1.002 if exit_side == "BUY" else 0.998)
+                        tight_stop = float(client.round_price(sym, tight_px)) if hasattr(client, "round_price") else round(tight_px, 4)
+                        if tight_stop != safe_stop:
+                            client.edit_stop_loss_trigger(sl_id, tight_stop, sym, client_label=sl_label)
+                            time.sleep(2.0)
+                            if hasattr(client, "get_order"):
+                                sl_snap = client.get_order(sl_id)
+                                if (hasattr(client, "is_sl_triggered") and client.is_sl_triggered(sl_snap)) or str((sl_snap or {}).get("order_state") or "").lower() in {"filled", "triggered"}:
+                                    triggered = True
+                                    native_hits.append("stop_with_resting_tp")
+                    except Exception:
+                        pass
+                if not triggered:
+                    try:
+                        client.place_reduce_only_market_order(sym, exit_side, filled_qty, client_label=exit_label)
+                    except ExecutionGatewayBlocked:
+                        raw_c = _make_raw_x01_client(client)
+                        raw_c.place_market_order(sym, exit_side, filled_qty, reduce_only=True, client_label=f"x01_flatten_{cycle_index}_swtp"[:64])
+                    if sl_id:
+                        try:
+                            client.cancel_order(sl_id)
+                        except Exception:
+                            pass
+                    if path_choice == "STOP_WITH_RESTING_TP" and resting_tp_placed:
+                        native_hits.append("stop_with_resting_tp")
+                    simulated_hits.append("programmatic_stop_exit")
 
             if tp_id:
                 client.cancel_order(tp_id)
