@@ -302,3 +302,27 @@ def test_strategy_interfaces_parity_and_promotion_gate():
         api_key_scopes=["account:read", "trade:read_write"],
     )
     assert ready["promoted"] is True
+
+
+def test_f09_plugin_and_venue_adapter_conformance():
+    from scripts.run_f09_testnet_live import F09StrategyPlugin
+    from scripts.run_f09_mainnet_shadow import build_shadow_record
+    from deribit_client import DeribitClient
+
+    dc = DeribitClient.__new__(DeribitClient)
+    dc.base = "https://test.deribit.com/api/v2"
+    assert dc.exchange == "deribit"
+    assert dc.environment == "testnet"
+
+    plugin = F09StrategyPlugin({"spec_id": "F09_SWING_4H_DONCHIAN_TRAIL_EV_META", "version": 1})
+    assert plugin.spec_id == "F09_SWING_4H_DONCHIAN_TRAIL_EV_META"
+    assert len(plugin.spec_hash) == 64
+
+    rec = build_shadow_record(
+        candidates=[{"symbol": "BTC", "instrument_name": "BTC_USDC-PERPETUAL", "side": "BUY", "reference_price": 90000.0, "stop_price": 87000.0}],
+        symbol_decisions=[{"symbol": "BTC", "decision": "SIGNAL_BUY"}],
+        now_ms=1796900000000,
+    )
+    assert rec["mutations_allowed"] is False
+    assert rec["candidates_count"] == 1
+    assert rec["paper_fills"][0]["stop_distance"] == 3000.0

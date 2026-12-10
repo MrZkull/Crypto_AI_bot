@@ -231,6 +231,16 @@ class PostgresExecutionLedger:
                 last_exc = exc
                 if attempt < 2:
                     time.sleep((0.4 * (2 ** attempt)) + random.uniform(0.0, 0.25))
+        import os as _os, sys as _sys
+        _alert_msg = f"[ALERT][NEON_CONNECT_EXHAUSTED] All Postgres connection retries failed: {type(last_exc).__name__}: {last_exc}"
+        print(_alert_msg, file=_sys.stderr)
+        _hook = (_os.getenv("NEON_ALERT_WEBHOOK_URL") or _os.getenv("F09_DEADMAN_WEBHOOK_URL") or "").strip()
+        if _hook:
+            try:
+                from strategy_venue_interfaces import ping_deadman_switch
+                ping_deadman_switch(_hook, {"event": "NEON_CONNECT_EXHAUSTED", "error": str(last_exc)})
+            except Exception:
+                pass
         raise last_exc
 
     def _initialize_schema(self) -> None:

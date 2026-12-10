@@ -519,6 +519,41 @@ def compute_f09_trailing_stop_update(
     raise ValueError(f"Unsupported side: {side}")
 
 
+class F09StrategyPlugin:
+    """StrategyPlugin adapter wrapping F09_v1_FROZEN evaluation."""
+
+    def __init__(self, spec: Mapping[str, Any]) -> None:
+        self.spec = dict(spec)
+        self.spec_id = str(spec.get("spec_id", "F09_SWING_4H_DONCHIAN_TRAIL_EV_META"))
+        self.spec_hash = compute_spec_hash(spec)
+
+    def evaluate(
+        self,
+        candles_4h: Any,
+        funding_hourly: Any,
+        *,
+        now_ms: int,
+    ) -> tuple[list[Any], list[dict[str, Any]]]:
+        from strategy_venue_interfaces import StrategyIntent
+        cands, decs = evaluate_latest_f09_candidates(candles_4h, funding_hourly, self.spec)
+        intents = [
+            StrategyIntent(
+                signal_key=str(c["signal_key"]),
+                symbol=str(c["symbol"]),
+                instrument_name=str(c["instrument_name"]),
+                bar_close_ms=int(c["timestamp_ms"]) + (4 * 3600 * 1000),
+                side=str(c["side"]),
+                reference_price=Decimal(str(c["reference_price"])),
+                stop_price=Decimal(str(c["stop_price"])),
+                spec_id=self.spec_id,
+                spec_hash=self.spec_hash,
+                metadata={"atr": c.get("atr"), "liq_rank": c.get("liq_rank"), "now_ms": int(now_ms)},
+            )
+            for c in cands
+        ]
+        return intents, decs
+
+
 def ratchet_open_position_stops(
     *,
     client: Any,
@@ -1323,6 +1358,49 @@ def main(argv: Optional[list[str]] = None) -> int:
             )
             telemetry_sink = pg_status
             res["neon_telemetry_status"] = pg_status
+
+        # Append read-only mainnet paper shadow record on every 4H evaluation
+        try:
+            from scripts.run_f09_mainnet_shadow import build_shadow_record
+            shadow_cands = [
+                {
+                    "symbol": d.get("symbol"),
+                    "instrument_name": d.get("instrument_name"),
+                    "side": str(d.get("decision", "")).replace("SIGNAL_", ""),
+                    "reference_price": d.get("mainnet_close") or 0.0,
+                    "stop_price": d.get("donchian_low") if d.get("decision") == "SIGNAL_BUY" else d.get("donchian_high") or 0.0,
+                }
+                for d in symbol_decisions
+                if str(d.get("decision", "")).startswith("SIGNAL_")
+            ]
+            shadow_rec = build_shadow_record(
+                candidates=shadow_cands,
+                symbol_decisions=symbol_decisions,
+                now_ms=int(now.timestamp() * 1000),
+            )
+            shadow_path = Path("artifacts/f09_mainnet_shadow.jsonl")
+            shadow_path.parent.mkdir(parents=True, exist_ok=True)
+            with shadow_path.open("a", encoding="utf-8") as _sfh:
+                _sfh.write(json.dumps(shadow_rec, sort_keys=True) + "\n")
+            res["mainnet_shadow_logged"] = True
+        except Exception as _sexc:
+            res["mainnet_shadow_logged"] = False
+            res["mainnet_shadow_error"] = type(_sexc).__name__
+
+        # Ping external dead-man's switch if configured
+        _dm_url = (os.getenv("F09_DEADMAN_WEBHOOK_URL") or "").strip()
+        if _dm_url:
+            from strategy_venue_interfaces import ping_deadman_switch
+            res["deadman_ping_ok"] = ping_deadman_switch(
+                _dm_url,
+                {
+                    "lane": "F09",
+                    "status": res.get("status"),
+                    "commit_sha": commit_sha,
+                    "bar_timestamp_ms": res.get("bar_timestamp_ms"),
+                    "neon_telemetry_status": telemetry_sink,
+                },
+            )
 
         print(
             format_f09_console_report(

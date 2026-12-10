@@ -513,6 +513,15 @@ class DeribitClient:
         return self._request(path, params=params)
 
 
+    @property
+    def exchange(self) -> str:
+        return "deribit"
+
+    @property
+    def environment(self) -> str:
+        base_url = str(getattr(self, "base", "") or "").lower()
+        return "testnet" if "test." in base_url else "mainnet"
+
     def verify_subaccount_identity(self, expected_account_id: str, *, lease_key: str = "") -> dict:
         """Fail-closed 3-way check: exchange subaccount == ledger account_id == lease_key."""
         exp = str(expected_account_id or "").strip()
