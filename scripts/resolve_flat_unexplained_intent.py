@@ -58,7 +58,7 @@ def _fix_mark_reference_stats(dsn: str) -> dict:
                     '{source}', '"operator_batch_mark_reference"'::jsonb, true
                 )
             )::text
-            WHERE event_type = 'FLAT_UNEXPLAINED_OPERATOR_RESOLVED'
+            WHERE event_type = 'POSITION_FLAT_UNEXPLAINED_RESOLVED'
               AND (
                   payload_json::jsonb->>'price_source' = 'deribit_public_mark_reference'
                   OR payload_json::jsonb->>'resolved_by' = 'operator_backfill_cli'
@@ -78,7 +78,7 @@ def _fix_mark_reference_stats(dsn: str) -> dict:
             WHERE protection_state = 'FLAT_VERIFIED'
               AND intent_id IN (
                   SELECT intent_id FROM order_events
-                  WHERE event_type = 'FLAT_UNEXPLAINED_OPERATOR_RESOLVED'
+                  WHERE event_type = 'POSITION_FLAT_UNEXPLAINED_RESOLVED'
                     AND (
                         payload_json::jsonb->>'price_source' = 'deribit_public_mark_reference'
                         OR payload_json::jsonb->>'resolved_by' = 'operator_backfill_cli'
