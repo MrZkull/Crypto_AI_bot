@@ -169,6 +169,8 @@ class CircuitBreaker:
         self._opened_at: Optional[float] = None
         self._state = BreakerState.CLOSED
         self._manual_ack_required = False
+        self._latch_incidents: dict[str, str] = {}
+        self._unattributed_latch_reasons: list[str] = []
         self._lock = threading.RLock()
 
     @property
@@ -223,17 +225,61 @@ class CircuitBreaker:
             elif self._state == BreakerState.CLOSED:
                 self._failures = 0
 
-    def record_failure(self, *, order_path: bool = False) -> None:
+    def record_failure(
+        self,
+        *,
+        order_path: bool = False,
+        incident_id: Optional[str] = None,
+        reason: Optional[str] = None,
+    ) -> None:
         with self._lock:
             if order_path:
                 self._manual_ack_required = True
                 self._state = BreakerState.HALTED
                 self._opened_at = time.monotonic()
+                why = str(reason or "order_path_failure")
+                if incident_id:
+                    self._latch_incidents[str(incident_id)] = why
+                else:
+                    self._unattributed_latch_reasons.append(why)
                 return
             self._failures += 1
             if self._failures >= self.failure_threshold:
                 self._state = BreakerState.OPEN
                 self._opened_at = time.monotonic()
+
+    def latch_snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            self._advance_time()
+            return {
+                "state": self._state.value,
+                "manual_ack_required": bool(self._manual_ack_required),
+                "latch_incidents": dict(self._latch_incidents),
+                "unattributed_latch_reasons": list(self._unattributed_latch_reasons),
+            }
+
+    def resolve_latch_incident(
+        self,
+        incident_id: str,
+        *,
+        allow_auto_release: bool = False,
+        verified_zero_exposure: bool = False,
+    ) -> bool:
+        with self._lock:
+            self._latch_incidents.pop(str(incident_id), None)
+            if (
+                allow_auto_release
+                and verified_zero_exposure
+                and self._state == BreakerState.HALTED
+                and not self._latch_incidents
+                and not self._unattributed_latch_reasons
+            ):
+                self._manual_ack_required = False
+                self._state = BreakerState.CLOSED
+                self._failures = 0
+                self._opened_at = None
+                return True
+            return False
 
     def manual_reset(self, *, acknowledged_by: str) -> None:
         if not str(acknowledged_by or "").strip():
@@ -243,6 +289,8 @@ class CircuitBreaker:
             self._state = BreakerState.CLOSED
             self._failures = 0
             self._opened_at = None
+            self._latch_incidents.clear()
+            self._unattributed_latch_reasons.clear()
 
 
 def retry_read(
@@ -1093,7 +1141,7 @@ class ExecutionLedger:
         query = """SELECT * FROM order_intents
             WHERE exchange=? AND environment=? AND account_id=?
               AND ((reduce_only=0 AND state IN ('INTENT_CREATED','SUBMITTING','ACKNOWLEDGED','PARTIALLY_FILLED','UNKNOWN','RECONCILING'))
-                   OR (reduce_only=1 AND state IN ('INTENT_CREATED','SUBMITTING','PARTIALLY_FILLED','UNKNOWN','RECONCILING'))
+                   OR (reduce_only=1 AND state IN ('INTENT_CREATED','SUBMITTING','UNKNOWN','RECONCILING'))
                    OR (reduce_only=0 AND CAST(filled_quantity AS NUMERIC) > 0
                        AND (protection_state NOT IN ('PROTECTED','FLAT_VERIFIED')
                             OR (protection_state='PROTECTED' AND CAST(protected_quantity AS NUMERIC) < CAST(required_protection_quantity AS NUMERIC))
@@ -1785,6 +1833,7 @@ class ExecutionLedger:
         fee: Any = "0",
         fee_currency: str = "USDC",
         evidence: Optional[Mapping[str, Any]] = None,
+        excluded_from_stats: bool = False,
         writer_fence: Optional[WriterFence] = None,
     ) -> dict:
         """Operator backfill: attach verified exit evidence to a FLAT_UNEXPLAINED intent."""
@@ -1803,7 +1852,7 @@ class ExecutionLedger:
             "fee": str(fee_dec),
             "fee_currency": str(fee_currency or "USDC").upper(),
             "resolved_by": actor,
-            "excluded_from_stats": False,
+            "excluded_from_stats": bool(excluded_from_stats),
         })
         now = time.time()
         with self._lock:

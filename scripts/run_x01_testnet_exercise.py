@@ -596,22 +596,85 @@ class _DirectTestnetHelper:
 
 
 
-def _force_reset_breakers(client, gateway=None) -> None:
+def _breaker_snapshot(client, gateway=None) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for name, cb in (
+        ("client_order_breaker", getattr(client, "_order_breaker", None)),
+        ("gateway_breaker", getattr(getattr(gateway, "coordinator", None), "breaker", None)),
+    ):
+        if cb is None:
+            continue
+        if hasattr(cb, "latch_snapshot"):
+            out[name] = cb.latch_snapshot()
+        else:
+            st = getattr(cb, "state", None)
+            out[name] = {
+                "state": st.value if hasattr(st, "value") else str(st),
+                "manual_ack_required": bool(getattr(cb, "_manual_ack_required", False)),
+                "latch_incidents": {},
+                "unattributed_latch_reasons": [],
+            }
+    return out
+
+
+def _release_x01_startup_breaker_if_verified(client, gateway, ledger, account_id: str) -> dict[str, Any]:
+    """Release HALTED latch on X01 startup reconcile ONLY when all latched intents resolved with zero exposure."""
+    snap_before = _breaker_snapshot(client, gateway)
+    remaining = []
+    if ledger is not None and hasattr(ledger, "unresolved_intents"):
+        try:
+            remaining = ledger.unresolved_intents(
+                exchange="DERIBIT", environment="testnet", account_id=account_id
+            )
+        except Exception as exc:
+            return {"released": False, "reason": f"unresolved_query_failed:{exc}", "before": snap_before}
+    still_unknown = [
+        r.get("intent_id") for r in remaining
+        if str(r.get("state") or "") in {"UNKNOWN", "RECONCILING"}
+    ]
+    if still_unknown:
+        return {"released": False, "reason": "remaining_unknown_or_reconciling", "still_unknown": still_unknown, "before": snap_before}
     try:
-        from exchange_reliability import BreakerState
-    except Exception:
-        return
-    candidates = [
+        live_pos = [
+            p for p in (client.get_positions() or [])
+            if float(client.position_size_from_record(p) if hasattr(client, "position_size_from_record") else (p.get("size") or 0.0)) != 0.0
+        ]
+    except Exception as exc:
+        return {"released": False, "reason": f"position_read_failed:{exc}", "before": snap_before}
+    if live_pos:
+        return {"released": False, "reason": "nonzero_live_exposure", "before": snap_before}
+
+    released_any = False
+    for cb in (
         getattr(client, "_order_breaker", None),
         getattr(getattr(gateway, "coordinator", None), "breaker", None),
-    ]
-    for cb in candidates:
-        if cb is not None and hasattr(cb, "_lock"):
-            with cb._lock:
-                cb._manual_ack_required = False
-                cb._failures = 0
-                cb._opened_at = None
-                cb._state = BreakerState.CLOSED
+    ):
+        if cb is None or not hasattr(cb, "latch_snapshot"):
+            continue
+        snap = cb.latch_snapshot()
+        if snap.get("state") != "HALTED":
+            continue
+        if snap.get("unattributed_latch_reasons"):
+            continue
+        incidents = dict(snap.get("latch_incidents") or {})
+        all_zero_fill = True
+        for iid in list(incidents.keys()):
+            row = ledger.get_intent(iid) if (ledger is not None and hasattr(ledger, "get_intent")) else None
+            if row is not None:
+                st = str(row.get("state") or "")
+                fq = Decimal(str(row.get("filled_quantity") or "0"))
+                if st in {"UNKNOWN", "RECONCILING"} or fq != 0:
+                    all_zero_fill = False
+                    break
+        if all_zero_fill:
+            for iid in list(incidents.keys()):
+                if cb.resolve_latch_incident(iid, allow_auto_release=True, verified_zero_exposure=True):
+                    released_any = True
+    return {
+        "released": released_any,
+        "before": snap_before,
+        "after": _breaker_snapshot(client, gateway),
+    }
 
 
 def _make_raw_x01_client(client: Any):
@@ -620,19 +683,24 @@ def _make_raw_x01_client(client: Any):
 
 
 def reconcile_and_flatten_x01_account(client: Any, *, cycle_index: int = 0) -> dict[str, Any]:
-    """Reconcile any leftover x01_ open orders and positions across processes (used after REAL_PROCESS_KILL)."""
+    """Reconcile leftover x01_ orders/positions via bound gateway (x01_flatten_), logging any latched breaker anomaly."""
     reconciled_orders: list[str] = []
     flattened_positions: list[dict[str, Any]] = []
-    _force_reset_breakers(client, getattr(client, "execution_gateway", None))
-    for attr in ("_writes_halted", "_order_path_halted", "_mutation_halted"):
-        if hasattr(client, attr):
-            setattr(client, attr, False)
+    gateway = getattr(client, "execution_gateway", None) or getattr(client, "_execution_gateway", None)
+    breaker_before = _breaker_snapshot(client, gateway)
+    breaker_halted = any(v.get("state") == "HALTED" for v in breaker_before.values())
+    used_raw_fallback = False
     raw_c = _make_raw_x01_client(client)
+
     for o in client.get_all_open_orders() or []:
         lbl = str(o.get("label") or "")
         oid = str(o.get("order_id") or "")
         if lbl.startswith("x01_") and oid:
-            raw_c.cancel_order(oid)
+            try:
+                client.cancel_order(oid)
+            except Exception:
+                used_raw_fallback = True
+                raw_c.cancel_order(oid)
             reconciled_orders.append(oid)
 
     for pos in client.get_positions() or []:
@@ -642,16 +710,24 @@ def reconcile_and_flatten_x01_account(client: Any, *, cycle_index: int = 0) -> d
             sym = _resolve_x01_symbol_map_key(inst)
             if sym:
                 close_side = "BUY" if signed < 0 else "SELL"
-                flat_lbl = f"x01_{cycle_index}_rec_{uuid.uuid4().hex[:8]}"[:64]
-                raw_c.place_market_order(sym, close_side, abs(signed), reduce_only=True, client_label=flat_lbl)
-                flattened_positions.append({"instrument_name": inst, "closed_signed_qty": signed})
+                flat_lbl = f"x01_flatten_{cycle_index}_{uuid.uuid4().hex[:8]}"[:64]
+                try:
+                    client.place_market_order(sym, close_side, abs(signed), reduce_only=True, client_label=flat_lbl)
+                except Exception:
+                    used_raw_fallback = True
+                    raw_c.place_market_order(sym, close_side, abs(signed), reduce_only=True, client_label=flat_lbl)
+                flattened_positions.append({"instrument_name": inst, "closed_signed_qty": signed, "label": flat_lbl})
 
-    return {
+    out: dict[str, Any] = {
         "reconciled_orders": reconciled_orders,
         "flattened_positions": flattened_positions,
         "testnet_positions_count": len(client.get_positions() or []),
         "testnet_open_orders_count": len(client.get_all_open_orders() or []),
+        "cleanup_used_raw_fallback": used_raw_fallback,
     }
+    if breaker_halted:
+        out["post_step_breaker_anomaly"] = breaker_before
+    return out
 
 
 def execute_x01_live_cycle(
@@ -795,7 +871,35 @@ def execute_x01_live_cycle(
             path_choice = "LIVE_BRACKET"
         elif chaos_mode == "NONE" and has_bracket_api:
             rotation = ("LIVE_BRACKET", "STOP_FILL", "PARTIAL_FILL", "NATIVE_STOP_TRIGGER", "NATIVE_TP_FILL", "STOP_WITH_RESTING_TP", "OPPOSITE_DIR_FLIP_GUARD", "MULTI_POSITION_PAIR", "PROBE_CANCEL")
+            bucket_map = {
+                "LIVE_BRACKET": ("simulated", "programmatic_tp_exit"),
+                "STOP_FILL": ("simulated", "programmatic_stop_exit"),
+                "PARTIAL_FILL": ("native", "partial_fill"),
+                "NATIVE_STOP_TRIGGER": ("native", "native_stop_trigger"),
+                "NATIVE_TP_FILL": ("native", "native_tp_fill"),
+                "STOP_WITH_RESTING_TP": ("native", "stop_with_resting_tp"),
+                "OPPOSITE_DIR_FLIP_GUARD": ("native", "opposite_dir_flip_blocked"),
+                "MULTI_POSITION_PAIR": ("native", "multi_position_pair"),
+                "PROBE_CANCEL": ("native", "cancel_replace"),
+            }
             path_choice = rotation[int(cycle_index) % len(rotation)]
+            selection_reason = f"fallback_modulo:{path_choice}"
+            try:
+                dsn_cov = (os.getenv("X01_NEON_DSN") or "").strip()
+                if dsn_cov:
+                    cov_now = summarize_x01_coverage(Path("artifacts/x01_telemetry.jsonl"), neon_dsn=dsn_cov)
+                    if cov_now.get("coverage_source") == "neon":
+                        scored = []
+                        for idx_r, cand in enumerate(rotation):
+                            kind, bkey = bucket_map[cand]
+                            cnt = int((cov_now.get("native_counts" if kind == "native" else "simulated_counts") or {}).get(bkey, 0))
+                            scored.append((cnt, (idx_r - int(cycle_index)) % len(rotation), cand))
+                        scored.sort()
+                        path_choice = scored[0][2]
+                        selection_reason = f"coverage_aware_least_covered:{path_choice}(count={scored[0][0]})"
+            except Exception as sel_exc:
+                selection_reason = f"fallback_after_error:{type(sel_exc).__name__}:{path_choice}"
+            print(f"[X01 AUTO SELECT] {selection_reason}", file=sys.stderr)
         else:
             path_choice = "PROBE_CANCEL"
 
@@ -1349,27 +1453,18 @@ def main(argv: list[str] | None = None) -> int:
                     backend_override=backend_req,
                 )
                 result["ledger_backend"] = actual_backend
-                if hasattr(client, "_get_order_breaker"):
-                    try:
-                        from exchange_reliability import BreakerState
-                        ob = client._get_order_breaker()
-                        with getattr(ob, "_lock", __import__("threading").RLock()):
-                            ob._manual_ack_required = False
-                            ob._failures = 0
-                            ob._opened_at = None
-                            ob._state = BreakerState.CLOSED
-                    except Exception:
-                        pass
                 client.bind_execution_gateway(gateway)
-                _force_reset_breakers(client, gateway)
+                result["startup_breaker_initial"] = _breaker_snapshot(client, gateway)
 
                 if args.reconcile_only:
                     result["reconcile_only"] = True
                     if gateway is not None and hasattr(gateway, "reconcile_unresolved_intents"):
                         try:
-                            gateway.reconcile_unresolved_intents(client)
+                            gateway.reconcile_unresolved_intents(client, lane="X01")
                             if not result.get("startup_reconcile_error"):
-                                _force_reset_breakers(client, gateway)
+                                result["startup_breaker_release"] = _release_x01_startup_breaker_if_verified(
+                                    client, gateway, ledger, account_id
+                                )
                         except Exception as rec_exc:
                             result["startup_reconcile_error"] = f"{type(rec_exc).__name__}: {rec_exc}"
                     rec_res = reconcile_and_flatten_x01_account(client, cycle_index=args.cycle_index)
@@ -1408,19 +1503,58 @@ def main(argv: list[str] | None = None) -> int:
                         result["credentials_present"] = True
                         result["status"] = "DUPLICATE_CYCLE_SKIPPED"
                     else:
+                        startup_breaches: list[str] = []
                         try:
-                            pre_rec = reconcile_and_flatten_x01_account(client, cycle_index=args.cycle_index)
-                            if pre_rec.get("reconciled_orders") or pre_rec.get("flattened_positions"):
+                            res_orders = [
+                                o for o in (client.get_all_open_orders() or [])
+                                if str(o.get("label") or "").startswith("x01_")
+                            ]
+                            res_positions = [
+                                p for p in (client.get_positions() or [])
+                                if float(client.position_size_from_record(p) if hasattr(client, "position_size_from_record") else (p.get("size") or 0.0)) != 0.0
+                            ]
+                            if res_orders or res_positions:
+                                result["startup_residual_anomaly"] = {
+                                    "open_order_ids": [str(o.get("order_id") or "") for o in res_orders],
+                                    "open_position_instruments": [str(p.get("instrument_name") or "") for p in res_positions],
+                                }
+                                if res_positions:
+                                    startup_breaches.append("unexplained_position")
+                                pre_rec = reconcile_and_flatten_x01_account(client, cycle_index=args.cycle_index)
                                 result["startup_pre_cleanup"] = pre_rec
-                        except Exception:
-                            pass
+                        except Exception as pre_exc:
+                            result["startup_pre_cleanup_error"] = f"{type(pre_exc).__name__}: {pre_exc}"
+
                         if gateway is not None and hasattr(gateway, "reconcile_unresolved_intents"):
                             try:
-                                gateway.reconcile_unresolved_intents(client)
+                                gateway.reconcile_unresolved_intents(client, lane="X01")
                                 if not result.get("startup_reconcile_error"):
-                                    _force_reset_breakers(client, gateway)
+                                    result["startup_breaker_release"] = _release_x01_startup_breaker_if_verified(
+                                        client, gateway, ledger, account_id
+                                    )
                             except Exception as rec_exc:
                                 result["startup_reconcile_error"] = f"{type(rec_exc).__name__}: {rec_exc}"
+
+                        # Preflight one-line summary: unresolved count, breaker state/reason, oldest blocker age
+                        try:
+                            now_pf = datetime.now(timezone.utc).timestamp()
+                            pf_unres = ledger.unresolved_intents(
+                                exchange="DERIBIT", environment="testnet", account_id=account_id
+                            ) if (ledger is not None and hasattr(ledger, "unresolved_intents")) else []
+                            oldest_age = max((round(now_pf - float(b.get("updated_at") or now_pf), 1) for b in pf_unres), default=0.0)
+                            pf_brk = _breaker_snapshot(client, gateway)
+                            result["preflight_summary"] = {
+                                "unresolved_count": len(pf_unres),
+                                "oldest_blocker_age_sec": oldest_age,
+                                "breaker": pf_brk,
+                            }
+                            print(
+                                f"[X01 PREFLIGHT] unresolved={len(pf_unres)} oldest_blocker_age_s={oldest_age} breaker={json.dumps(pf_brk, sort_keys=True)}",
+                                file=sys.stderr,
+                            )
+                        except Exception:
+                            pass
+
                         exec_res = execute_x01_live_cycle(
                             client,
                             planned,
@@ -1430,6 +1564,12 @@ def main(argv: list[str] | None = None) -> int:
                             native_wait_seconds=args.native_wait_seconds,
                         )
                         result.update(exec_res)
+                        if startup_breaches:
+                            merged_b = list(result.get("stop_breaches") or [])
+                            for sb in startup_breaches:
+                                if sb not in merged_b:
+                                    merged_b.append(sb)
+                            result["stop_breaches"] = merged_b
                         result["credentials_present"] = True
                         if result.get("startup_reconcile_error"):
                             result["status"] = "RECONCILE_ERROR"

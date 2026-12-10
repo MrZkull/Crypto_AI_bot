@@ -705,7 +705,7 @@ class PostgresExecutionLedger:
         query = """SELECT * FROM order_intents
             WHERE exchange=%s AND environment=%s AND account_id=%s
               AND ((reduce_only=FALSE AND state IN ('INTENT_CREATED','SUBMITTING','ACKNOWLEDGED','PARTIALLY_FILLED','UNKNOWN','RECONCILING'))
-                   OR (reduce_only=TRUE AND state IN ('INTENT_CREATED','SUBMITTING','PARTIALLY_FILLED','UNKNOWN','RECONCILING'))
+                   OR (reduce_only=TRUE AND state IN ('INTENT_CREATED','SUBMITTING','UNKNOWN','RECONCILING'))
                    OR (reduce_only=FALSE AND CAST(filled_quantity AS NUMERIC) > 0
                        AND (protection_state NOT IN ('PROTECTED','FLAT_VERIFIED')
                             OR (protection_state='PROTECTED' AND CAST(protected_quantity AS NUMERIC) < CAST(required_protection_quantity AS NUMERIC))
@@ -1363,6 +1363,7 @@ class PostgresExecutionLedger:
         fee: Any = "0",
         fee_currency: str = "USDC",
         evidence: Optional[Mapping[str, Any]] = None,
+        excluded_from_stats: bool = False,
         writer_fence: Optional[WriterFence] = None,
     ) -> dict:
         """Operator backfill: attach verified exit evidence to a FLAT_UNEXPLAINED intent."""
@@ -1381,7 +1382,7 @@ class PostgresExecutionLedger:
             "fee": str(fee_dec),
             "fee_currency": str(fee_currency or "USDC").upper(),
             "resolved_by": actor,
-            "excluded_from_stats": False,
+            "excluded_from_stats": bool(excluded_from_stats),
         })
         now = time.time()
         with self._connect() as conn:

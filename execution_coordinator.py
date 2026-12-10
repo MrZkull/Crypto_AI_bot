@@ -102,7 +102,10 @@ class ExecutionCoordinator:
 
     def mark_unknown(self, intent_id: str, *, reason: str) -> dict:
         result = self.ledger.transition(intent_id, OrderState.UNKNOWN, event_type='ORDER_OUTCOME_UNKNOWN', payload={'reason': str(reason)}, writer_fence=self.writer_fence)
-        self.breaker.record_failure(order_path=True)
+        try:
+            self.breaker.record_failure(order_path=True, incident_id=str(intent_id), reason=str(reason))
+        except TypeError:
+            self.breaker.record_failure(order_path=True)
         return result
 
     def reconcile_unknown(self, intent_id: str, lookup: Callable[[dict], Optional[Mapping[str, Any]]]) -> dict:

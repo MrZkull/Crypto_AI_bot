@@ -1,6 +1,9 @@
 name: CryptoBot AI ? X01 Testnet Exercise Lane
 
 on:
+  schedule:
+    - cron: "0,30 * * * *"
+    - cron: "12,42 * * * *"
   workflow_dispatch:
     inputs:
       mode:

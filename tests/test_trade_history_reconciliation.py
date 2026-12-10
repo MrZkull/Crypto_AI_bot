@@ -578,7 +578,14 @@ def test_resolve_flat_unexplained_operator_backfill(tmp_path):
         ledger.record_fill(intent["intent_id"], cumulative_filled_quantity="0.1", average_fill_price="2000", writer_fence=fence)
         ledger.mark_flat_unexplained(
             intent["intent_id"],
-            evidence={"reason": "no_trade_history"},
+            evidence={
+                "reason": "no_trade_history",
+                "positions_snapshot_complete": True,
+                "open_orders_snapshot_complete": True,
+                "signed_position_zero": True,
+                "open_order_count": 0,
+                "snapshot_timestamps": ["2026-12-10T00:00:00Z", "2026-12-10T00:00:01Z"],
+            },
             writer_fence=fence,
         )
         resolved = ledger.resolve_flat_unexplained(

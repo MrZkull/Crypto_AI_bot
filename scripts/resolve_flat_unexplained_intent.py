@@ -1,4 +1,4 @@
-"""Operator backfill helper to resolve FLAT_UNEXPLAINED intent(s) in Neon Postgres."""
+"""Operator backfill & audit helper for FLAT_UNEXPLAINED intents in Neon Postgres."""
 from __future__ import annotations
 
 import json
@@ -7,6 +7,7 @@ import sys
 import urllib.request
 from decimal import Decimal
 
+import psycopg
 from postgres_execution_ledger import PostgresExecutionLedger
 
 _PRICE_CACHE: dict[str, Decimal] = {}
@@ -27,6 +28,69 @@ def _fetch_public_deribit_price(instrument_name: str) -> Decimal:
     return val
 
 
+def _run_audit_breakdown(dsn: str, ledger: PostgresExecutionLedger, account_id: str) -> dict:
+    with psycopg.connect(dsn) as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT payload_json::jsonb->>'reason' AS reason, count(*)
+            FROM order_events
+            WHERE event_type = 'POSITION_FLAT_UNEXPLAINED'
+            GROUP BY 1
+            ORDER BY 2 DESC
+            """
+        )
+        breakdown = [{"reason": r[0], "count": int(r[1])} for r in cur.fetchall()]
+    unresolved = ledger.unresolved_intents(exchange="DERIBIT", environment="testnet", account_id=account_id)
+    return {
+        "position_flat_unexplained_breakdown": breakdown,
+        "admission_gate_unresolved_count": len(unresolved),
+    }
+
+
+def _fix_mark_reference_stats(dsn: str) -> dict:
+    with psycopg.connect(dsn) as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            UPDATE order_events
+            SET payload_json = (
+                jsonb_set(
+                    jsonb_set(payload_json::jsonb, '{excluded_from_stats}', 'true'::jsonb, true),
+                    '{source}', '"operator_batch_mark_reference"'::jsonb, true
+                )
+            )::text
+            WHERE event_type = 'FLAT_UNEXPLAINED_OPERATOR_RESOLVED'
+              AND (
+                  payload_json::jsonb->>'price_source' = 'deribit_public_mark_reference'
+                  OR payload_json::jsonb->>'resolved_by' = 'operator_backfill_cli'
+              )
+            """
+        )
+        updated_events = cur.rowcount
+        cur.execute(
+            """
+            UPDATE order_intents
+            SET payload_json = (
+                jsonb_set(
+                    jsonb_set(payload_json::jsonb, '{excluded_from_stats}', 'true'::jsonb, true),
+                    '{source}', '"operator_batch_mark_reference"'::jsonb, true
+                )
+            )::text
+            WHERE protection_state = 'FLAT_VERIFIED'
+              AND intent_id IN (
+                  SELECT intent_id FROM order_events
+                  WHERE event_type = 'FLAT_UNEXPLAINED_OPERATOR_RESOLVED'
+                    AND (
+                        payload_json::jsonb->>'price_source' = 'deribit_public_mark_reference'
+                        OR payload_json::jsonb->>'resolved_by' = 'operator_backfill_cli'
+                    )
+              )
+            """
+        )
+        updated_intents = cur.rowcount
+        conn.commit()
+    return {"updated_events": updated_events, "updated_intents": updated_intents}
+
+
 def main() -> int:
     target = (sys.argv[1] if len(sys.argv) > 1 else os.getenv("RESOLVE_INTENT_ID", "")).strip()
     if not target:
@@ -38,6 +102,16 @@ def main() -> int:
 
     account_id = (os.getenv("X01_EXECUTION_ACCOUNT_ID") or "deribit_testnet_x01").strip()
     ledger = PostgresExecutionLedger(dsn, require_writer_fence=False)
+
+    if target.upper() == "AUDIT_BREAKDOWN":
+        print(json.dumps({"status": "AUDIT_ONLY", **_run_audit_breakdown(dsn, ledger, account_id)}, indent=2))
+        return 0
+
+    if target.upper() == "FIX_MARK_STATS":
+        fix_res = _fix_mark_reference_stats(dsn)
+        audit_res = _run_audit_breakdown(dsn, ledger, account_id)
+        print(json.dumps({"status": "MARK_STATS_FIXED", **fix_res, **audit_res}, indent=2))
+        return 0
 
     if target.upper() in {"ALL", "ALL_X01"}:
         candidates = [
@@ -66,9 +140,11 @@ def main() -> int:
             resolved_by="operator_backfill_cli",
             fee="0",
             fee_currency="USDC",
+            excluded_from_stats=True,
             evidence={
-                "audit_note": "Verified flat across two independent Deribit Testnet position reads; legacy partial-fill micro-rounding audited.",
+                "source": "operator_batch_mark_reference",
                 "price_source": "deribit_public_mark_reference",
+                "audit_note": "Mark reference used only to unblock ledger; excluded_from_stats=True.",
             },
         )
         resolved_items.append({
@@ -77,12 +153,14 @@ def main() -> int:
             "instrument_id": updated["instrument_id"],
             "protection_state": updated["protection_state"],
             "exit_price_reference": str(exit_px),
+            "excluded_from_stats": True,
         })
 
     print(json.dumps({
         "status": "RESOLVED",
         "resolved_count": len(resolved_items),
         "resolved": resolved_items,
+        **_run_audit_breakdown(dsn, ledger, account_id),
     }, indent=2))
     return 0
 
