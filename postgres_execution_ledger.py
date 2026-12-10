@@ -222,7 +222,16 @@ class PostgresExecutionLedger:
             rootcert = self._default_sslrootcert()
             if rootcert:
                 kwargs["sslrootcert"] = rootcert
-        return self._psycopg.connect(self._dsn, **kwargs)
+        import random, time
+        last_exc = None
+        for attempt in range(3):
+            try:
+                return self._psycopg.connect(self._dsn, **kwargs)
+            except Exception as exc:
+                last_exc = exc
+                if attempt < 2:
+                    time.sleep((0.4 * (2 ** attempt)) + random.uniform(0.0, 0.25))
+        raise last_exc
 
     def _initialize_schema(self) -> None:
         try:
@@ -420,6 +429,28 @@ class PostgresExecutionLedger:
             or float(row["expires_at"]) <= float(row["now_epoch"])
         ):
             raise StaleWriterFence("Writer lease is missing, expired, or superseded by a newer generation")
+
+
+    def get_admission_blockers(
+        self, *, exchange: str, environment: str, account_id: str
+    ) -> list[dict]:
+        """Single canonical blocker predicate shared by preflight diagnostics and admission gate."""
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """SELECT * FROM order_intents
+                    WHERE exchange=%s AND environment=%s AND account_id=%s
+                      AND (state IN ('INTENT_CREATED','SUBMITTING','PARTIALLY_FILLED','UNKNOWN','RECONCILING')
+                           OR (state = 'ACKNOWLEDGED' AND reduce_only = FALSE)
+                           OR (reduce_only=FALSE
+                               AND CAST(filled_quantity AS NUMERIC) > 0
+                               AND (protection_state NOT IN ('PROTECTED','FLAT_VERIFIED','FLAT_UNEXPLAINED')
+                                    OR (protection_state='PROTECTED' AND CAST(protected_quantity AS NUMERIC) < CAST(required_protection_quantity AS NUMERIC))
+                                    OR (protection_state IN ('FLAT_VERIFIED','FLAT_UNEXPLAINED') AND CAST(required_protection_quantity AS NUMERIC) <> 0))))
+                    ORDER BY created_at""",
+                    (str(exchange).upper(), str(environment).lower(), str(account_id)),
+                )
+                return [self._normalise_intent(r) for r in cur.fetchall()]
 
     def create_intent(
         self,

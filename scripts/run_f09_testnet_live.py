@@ -264,9 +264,11 @@ def refresh_live_4h_candles(
                     bar_count=("timestamp_ms", "count"),
                 )
             )
-            # Drop incomplete 4h buckets except the currently forming bar
-            latest_bucket = int(df_4h["bar_4h_ms"].max())
-            df_4h = df_4h[(df_4h["bar_count"] == 4) | (df_4h["bar_4h_ms"] == latest_bucket)].copy()
+            # Strictly require closed 4H bars (4 hourly bars and bar_end <= now_utc)
+            now_cutoff_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+            df_4h = df_4h[
+                (df_4h["bar_count"] == 4) & ((df_4h["bar_4h_ms"] + FOUR_HOURS_MS) <= now_cutoff_ms)
+            ].copy()
             if df_4h.empty:
                 continue
             df_4h["instrument_name"] = inst
@@ -422,6 +424,11 @@ def evaluate_latest_f09_candidates(
             "btc_ema200": btc200,
             "atr": atr_val,
             "funding_zscore_72h": round(fz_val, 4) if fz_val is not None else None,
+            "bar_close_ms": int(row.timestamp_ms) + FOUR_HOURS_MS,
+            "funding_source": "DERIBIT_MAINNET_PUBLIC",
+            "fz_window_hours": 72,
+            "rank_source": "MAINNET_30D_DOLLAR_VOL",
+            "age_source": "FETCHED_HISTORY_WINDOW",
             "shadow_meta_prob": None,
         }
 
@@ -1049,8 +1056,10 @@ def execute_f09_testnet_cycle(
             continue
 
         qty = float(size_res.quantity)
-        entry_label = f"f09e_{sym.lower()}_{uuid.uuid4().hex[:14]}"
-        stop_label = f"f09s_{sym.lower()}_{uuid.uuid4().hex[:14]}"
+        bar_close_ms = int(cand.get("timestamp_ms") or 0) + FOUR_HOURS_MS
+        spec_tag = str(spec.get("spec_hash") or "f09v1")[:8]
+        entry_label = f"f09e_{sym.lower()}_{bar_close_ms}_{spec_tag}"[:64]
+        stop_label = f"f09s_{sym.lower()}_{bar_close_ms}_{spec_tag}"[:64]
         close_side = "SELL" if cand["side"] == "BUY" else "BUY"
 
         try:

@@ -122,6 +122,7 @@ class DeribitExecutionGateway:
         lease_release: Optional[Callable[[], bool]] = None,
         ledger_close: Optional[Callable[[], None]] = None,
         register_atexit: bool = False,
+        allow_offline_adapter: bool = True,
     ) -> None:
         if not isinstance(coordinator, ExecutionCoordinator):
             raise TypeError("A configured ExecutionCoordinator is required")
@@ -136,6 +137,7 @@ class DeribitExecutionGateway:
         self._closed = False
         self._mutation_lock = threading.RLock()
         self._exchange_client = None
+        self.allow_offline_adapter = bool(allow_offline_adapter)
         if coordinator.writer_fence is None:
             raise ExecutionGatewayBlocked("A current WriterFence generation is required")
         if str(self.exchange).upper() != "DERIBIT" or str(self.environment).lower() != "testnet":
@@ -160,6 +162,16 @@ class DeribitExecutionGateway:
             return None
         source = client or self._exchange_client
         if source is None:
+            if not getattr(self, "allow_offline_adapter", True):
+                current = self.ledger.get_intent(str(intent["intent_id"]))
+                if current and current.get("state") not in {OrderState.UNKNOWN.value, OrderState.REJECTED.value, OrderState.CANCELLED.value}:
+                    try:
+                        self.coordinator.mark_unknown(str(intent["intent_id"]), reason="live_fill_missing_exchange_client")
+                    except Exception:
+                        self.coordinator.breaker.record_failure(order_path=True)
+                raise ExecutionGatewayOutcomeUnknown(
+                    "Live fill verification requires a bound exchange client for exact-order trade/fee snapshots"
+                )
             return None
         getter = getattr(source, "get_user_trades_by_order", None)
         if not callable(getter):
@@ -611,6 +623,11 @@ class DeribitExecutionGateway:
         else:
             parents = []
         for parent_id in parents:
+            parent = self.ledger.get_intent(parent_id)
+            rem_qty = Decimal(str(parent.get("required_protection_quantity") or "0"))
+            prot_state = str(parent.get("protection_state") or "")
+            if rem_qty <= 0 or prot_state in {"FLAT_VERIFIED", "FLAT_UNEXPLAINED"}:
+                continue
             self.ledger.mark_unprotected(
                 parent_id,
                 payload={"reason": "protective_order_mutation_requested", "rpc_method": path},
@@ -1824,4 +1841,11 @@ def create_deribit_execution_gateway(ledger, breaker: CircuitBreaker, *, account
     coordinator = ExecutionCoordinator(ledger, breaker, exchange="DERIBIT", environment="testnet", account_id=account, writer_fence=fence)
     renew = lambda: ledger.renew_fenced_run_lease(fence, ttl_seconds=ttl_seconds)
     release = lambda: ledger.release_fenced_run_lease(fence)
-    return DeribitExecutionGateway(coordinator, lease_renew=renew, lease_release=release, ledger_close=(ledger.close if close_ledger else None))
+    is_live_postgres = "Postgres" in type(ledger).__name__
+    return DeribitExecutionGateway(
+        coordinator,
+        lease_renew=renew,
+        lease_release=release,
+        ledger_close=(ledger.close if close_ledger else None),
+        allow_offline_adapter=(not is_live_postgres),
+    )

@@ -512,6 +512,25 @@ class DeribitClient:
             raise PermissionError("Mutating Deribit method cannot be called through _get")
         return self._request(path, params=params)
 
+
+    def verify_subaccount_identity(self, expected_account_id: str, *, lease_key: str = "") -> dict:
+        """Fail-closed 3-way check: exchange subaccount == ledger account_id == lease_key."""
+        exp = str(expected_account_id or "").strip()
+        if not exp:
+            raise PermissionError("expected_account_id is required for subaccount identity verification")
+        if lease_key and exp not in str(lease_key):
+            raise PermissionError(f"Lease key '{lease_key}' does not match account_id '{exp}'")
+        summary = self._get("/private/get_account_summary", {"currency": "USDC", "extended": False})
+        if not isinstance(summary, dict):
+            raise PermissionError("Unable to verify exchange subaccount identity from get_account_summary")
+        sub_id = str(summary.get("id") or "").strip()
+        username = str(summary.get("username") or "").strip()
+        if exp not in {sub_id, username} and not username.endswith(exp):
+            raise PermissionError(
+                f"Subaccount mismatch: expected={exp!r}, exchange_id={sub_id!r}, username={username!r}"
+            )
+        return {"verified": True, "account_id": exp, "exchange_id": sub_id, "username": username}
+
     def bind_execution_gateway(self, gateway) -> None:
         """Bind the durable lifecycle gateway; never auto-enable mutations."""
         if not self.allow_mutations or self.base != TESTNET_BASE:
@@ -525,6 +544,10 @@ class DeribitClient:
             raise ValueError("Deribit client and execution gateway must share the same order circuit breaker")
         if self._execution_gateway is not None and self._execution_gateway is not gateway:
             raise RuntimeError("A different execution gateway is already bound")
+        if hasattr(gateway, "bind_exchange_client") and getattr(gateway, "_exchange_client", None) is None:
+            gateway.bind_exchange_client(self)
+        if hasattr(gateway, "allow_offline_adapter"):
+            gateway.allow_offline_adapter = False
         self._execution_gateway = gateway
         self.execution_gateway = gateway
         self.require_execution_gateway = True

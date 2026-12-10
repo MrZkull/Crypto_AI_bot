@@ -1545,9 +1545,16 @@ def main(argv: list[str] | None = None) -> int:
                         # Preflight one-line summary: unresolved count, breaker state/reason, oldest blocker age
                         try:
                             now_pf = datetime.now(timezone.utc).timestamp()
-                            pf_unres = ledger.unresolved_intents(
-                                exchange="DERIBIT", environment="testnet", account_id=account_id
-                            ) if (ledger is not None and hasattr(ledger, "unresolved_intents")) else []
+                            if ledger is not None and hasattr(ledger, "get_admission_blockers"):
+                                pf_unres = ledger.get_admission_blockers(
+                                    exchange="DERIBIT", environment="testnet", account_id=account_id
+                                )
+                            elif ledger is not None and hasattr(ledger, "unresolved_intents"):
+                                pf_unres = ledger.unresolved_intents(
+                                    exchange="DERIBIT", environment="testnet", account_id=account_id
+                                )
+                            else:
+                                pf_unres = []
                             oldest_age = max((round(now_pf - float(b.get("updated_at") or now_pf), 1) for b in pf_unres), default=0.0)
                             pf_brk = _breaker_snapshot(client, gateway)
                             result["preflight_summary"] = {

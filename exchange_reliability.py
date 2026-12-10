@@ -1134,6 +1134,12 @@ class ExecutionLedger:
                 raise
         return self.get_intent(intent_id)
 
+    def get_admission_blockers(
+        self, *, exchange: str, environment: str, account_id: str
+    ) -> list[dict]:
+        """Single canonical blocker predicate shared by preflight diagnostics and admission gate."""
+        return self.unresolved_intents(exchange=exchange, environment=environment, account_id=account_id)
+
     def unresolved_intents(
         self, *, exchange: str, environment: str, account_id: str
     ) -> list[dict]:
