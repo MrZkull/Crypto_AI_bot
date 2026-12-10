@@ -1408,6 +1408,12 @@ def main(argv: list[str] | None = None) -> int:
                         result["credentials_present"] = True
                         result["status"] = "DUPLICATE_CYCLE_SKIPPED"
                     else:
+                        try:
+                            pre_rec = reconcile_and_flatten_x01_account(client, cycle_index=args.cycle_index)
+                            if pre_rec.get("reconciled_orders") or pre_rec.get("flattened_positions"):
+                                result["startup_pre_cleanup"] = pre_rec
+                        except Exception:
+                            pass
                         if gateway is not None and hasattr(gateway, "reconcile_unresolved_intents"):
                             try:
                                 gateway.reconcile_unresolved_intents(client)
