@@ -1,4 +1,4 @@
-﻿"""Pre-registered Gate O (Operations) and Gate E (Bayesian Sequential Edge) evaluator for F09."""
+"""Pre-registered Gate O (Operations) and Gate E (Bayesian Sequential Edge) evaluator for F09."""
 from __future__ import annotations
 
 import math
@@ -167,4 +167,32 @@ def apply_mainnet_correlation_overlay(
         "halted": False,
         "approved_entries": approved,
         "blocked_entries": blocked,
+    }
+
+
+def evaluate_gate_o_split(metrics: Mapping[str, Any]) -> dict[str, Any]:
+    """Split Gate O into Plumbing Health (flat F09 heartbeat counts) vs F09 Entry-Path Canary."""
+    plumbing_checks = {
+        "x01_clean_days_gte_14": float(metrics.get("x01_clean_days", 0)) >= 14.0,
+        "f09_heartbeat_days_gte_28": float(metrics.get("f09_forward_days", 0)) >= 28.0,
+        "zero_unprotected_positions": int(metrics.get("unprotected_positions", 1)) == 0,
+        "zero_unreconciled_positions": int(metrics.get("unreconciled_positions", 1)) == 0,
+        "slot_realization_gte_99pct": float(metrics.get("slot_realization_pct", 0.0)) >= 99.0,
+        "kill_switch_drills_passed": bool(metrics.get("kill_switch_drills_passed", False)),
+    }
+    canary_checks = {
+        "f09_canary_entry_fill_verified": int(metrics.get("f09_canary_fills_verified", 0)) >= 1,
+        "f09_canary_trailing_stop_edit_verified": bool(metrics.get("f09_canary_trailing_edit_verified", False)),
+        "f09_canary_reconcile_verified": bool(metrics.get("f09_canary_reconcile_verified", False)),
+    }
+    plumbing_ok = all(plumbing_checks.values())
+    canary_ok = all(canary_checks.values())
+    return {
+        "gate": "GATE_O_SPLIT",
+        "plumbing_health_passed": plumbing_ok,
+        "f09_path_canary_passed": canary_ok,
+        "all_gate_o_passed": plumbing_ok and canary_ok,
+        "plumbing_checks": plumbing_checks,
+        "canary_checks": canary_checks,
+        "note": "Strategy edge (SPRT / Gate E) is evaluated separately from Gate O plumbing & canary checks.",
     }

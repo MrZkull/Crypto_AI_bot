@@ -47,28 +47,46 @@ def compute_effective_number_of_bets(
             "verdict": "SINGLE_FACTOR_DOMINATED",
         }
 
-    corr = np.corrcoef(vals, rowvar=False)
-    corr = np.nan_to_num(corr, nan=0.0)
-    np.fill_diagonal(corr, 1.0)
-    eigvals = np.linalg.eigvalsh(corr)
-    eigvals = np.clip(eigvals, 0.0, None)
-    eig_sum = float(np.sum(eigvals))
-    eig_sq_sum = float(np.sum(eigvals ** 2))
-    eff_n = (eig_sum ** 2) / eig_sq_sum if eig_sq_sum > 0 else 1.0
-    top1_share = (float(np.max(eigvals)) / eig_sum) * 100.0 if eig_sum > 0 else 100.0
+    from sklearn.covariance import LedoitWolf
+
+    def _eff_n_from_matrix(mat: np.ndarray) -> tuple[float, float, np.ndarray]:
+        lw = LedoitWolf().fit(mat)
+        cov_lw = lw.covariance_
+        d = np.sqrt(np.clip(np.diag(cov_lw), 1e-16, None))
+        corr_lw = cov_lw / np.outer(d, d)
+        corr_lw = np.clip(np.nan_to_num(corr_lw, nan=0.0), -1.0, 1.0)
+        np.fill_diagonal(corr_lw, 1.0)
+        eigs = np.clip(np.linalg.eigvalsh(corr_lw), 0.0, None)
+        s1 = float(np.sum(eigs))
+        s2 = float(np.sum(eigs ** 2))
+        en = (s1 ** 2) / s2 if s2 > 0 else 1.0
+        t1 = (float(np.max(eigs)) / s1) * 100.0 if s1 > 0 else 100.0
+        return en, t1, cov_lw
+
+    eff_n, top1_share, cov = _eff_n_from_matrix(vals)
+
+    # Stress-window Effective-N: top 20% absolute cross-sectional market moves (tail correlation regime)
+    mkt_abs = np.mean(np.abs(vals), axis=1)
+    stress_mask = mkt_abs >= float(np.quantile(mkt_abs, 0.80))
+    if int(np.sum(stress_mask)) >= max(10, k):
+        stress_eff_n, stress_top1_share, _ = _eff_n_from_matrix(vals[stress_mask])
+    else:
+        stress_eff_n, stress_top1_share = eff_n, top1_share
 
     w = np.ones(k, dtype=np.float64) / k if weights is None else np.asarray(weights, dtype=np.float64)[:k]
     w = w / np.sum(w)
-    cov = np.cov(vals, rowvar=False)
     port_vol = math.sqrt(max(float(w @ cov @ w), 1e-16))
     weighted_vol = float(w @ stds)
     div_ratio = weighted_vol / port_vol
 
     return {
         "num_assets": k,
+        "estimator": "LEDOIT_WOLF_SHRINKAGE",
         "effective_n_eigenvalue": round(float(eff_n), 3),
+        "stress_window_effective_n": round(float(stress_eff_n), 3),
         "breadth_efficiency_pct": round((float(eff_n) / k) * 100.0, 2),
         "top1_eigenvalue_share_pct": round(top1_share, 2),
+        "stress_top1_eigenvalue_share_pct": round(stress_top1_share, 2),
         "diversification_ratio": round(float(div_ratio), 3),
         "verdict": "HIGH_BTC_BETA_CONCENTRATION" if eff_n < max(3.0, 0.25 * k) else "MEANINGFUL_BREADTH",
     }

@@ -104,7 +104,8 @@ def build_x01_gateway(client: Any, *, account_id: str, owner_id: str, backend_ov
             initialize_schema=True,
         )
         gw = None
-        for _lease_attempt in range(8):
+        # Total backoff (~135s) intentionally exceeds the 120s lease TTL so REAL_PROCESS_KILL recovers cleanly
+        for _lease_attempt in range(15):
             try:
                 gw = create_deribit_execution_gateway(
                     ledger,
@@ -115,7 +116,7 @@ def build_x01_gateway(client: Any, *, account_id: str, owner_id: str, backend_ov
                 )
                 break
             except ExecutionGatewayBlocked as _lease_exc:
-                if "writer lease" not in str(_lease_exc).lower() or _lease_attempt == 7:
+                if "writer lease" not in str(_lease_exc).lower() or _lease_attempt == 14:
                     raise
                 time.sleep(min(10.0, 2.0 * (_lease_attempt + 1)))
         return gw, ledger, None, "postgres"
@@ -734,7 +735,7 @@ def _safe_reduce_only_exit(
         msg = str(exc).lower()
         already_closed_err = any(
             tok in msg
-            for tok in ("11030", "invalid_reduce_only_order", "already_closed", "already_filled")
+            for tok in ("invalid_reduce_only_order", "already_closed", "already_filled")
         )
         post_sz = _live_instrument_position_size(client, inst)
         if post_sz is not None and abs(post_sz) <= 1e-12:
@@ -753,13 +754,20 @@ def _safe_reduce_only_exit(
                 return raw_res if isinstance(raw_res, dict) else {"order": {}, "raw_fallback": True}
             except Exception as raw_exc:
                 raw_msg = str(raw_exc).lower()
-                if any(tok in raw_msg for tok in ("11030", "invalid_reduce_only_order", "already_closed")):
+                raw_post_sz = _live_instrument_position_size(client, inst)
+                if (
+                    any(tok in raw_msg for tok in ("invalid_reduce_only_order", "already_closed", "already_filled"))
+                    and raw_post_sz is not None
+                    and abs(raw_post_sz) <= 1e-12
+                ):
                     return {"already_flat": True, "already_closed_err": str(raw_exc), "order": {}}
                 raise
         raise
 
 
-def _heal_stale_protected_parents_if_flat(client: Any, gateway: Any, ledger: Any, account_id: str) -> list[dict[str, Any]]:
+def _heal_stale_protected_parents_if_flat(client: Any, gateway: Any, ledger: Any, account_id: str, *, lane: str = "X01") -> list[dict[str, Any]]:
+    if str(lane or "").upper() != "X01" or "f09" in str(account_id or "").lower():
+        raise PermissionError("_heal_stale_protected_parents_if_flat is strictly restricted to X01")
     """Fail-closed self-heal: mark orphaned x01_ PROTECTED parents FLAT_VERIFIED only when exchange is verifiably flat."""
     healed: list[dict[str, Any]] = []
     if ledger is None or not hasattr(ledger, "find_parent_intents_for_instrument") or not hasattr(ledger, "mark_flat_verified"):
@@ -804,7 +812,7 @@ def _heal_stale_protected_parents_if_flat(client: Any, gateway: Any, ledger: Any
                         except TypeError:
                             ledger.deactivate_protection_links(**lease_kw)
                     healed.append({"intent_id": iid, "client_order_id": cid, "instrument_id": inst})
-                    print(f"[X01 SELF-HEAL] marked stale PROTECTED parent {iid} ({inst}) FLAT_VERIFIED", flush=True)
+                    print(f"[X01 AUDIT][SELF-HEAL] marked stale PROTECTED parent {iid} ({inst}) FLAT_VERIFIED without exit-trade match", flush=True)
                 except Exception:
                     pass
     return healed

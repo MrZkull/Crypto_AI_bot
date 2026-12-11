@@ -1,4 +1,4 @@
-﻿"""Deterministic Mainnet-data paper shadow simulator & PSR promotion evaluator for F09."""
+"""Deterministic Mainnet-data paper shadow simulator & PSR promotion evaluator for F09."""
 from __future__ import annotations
 
 import math
@@ -99,28 +99,45 @@ def simulate_mainnet_paper_shadow(
         exit_px = float(df["close"].iloc[exit_idx])
         exit_reason = "MAX_HOLD_BARS"
 
+        risk_dist = abs(entry_fill - stop_px)
+        worst_adverse = 0.0
+        best_favorable = 0.0
         for j in range(entry_idx, exit_idx + 1):
             low_j = float(df["low"].iloc[j])
             high_j = float(df["high"].iloc[j])
-            if side == "BUY" and low_j <= stop_px:
-                exit_px = stop_px
-                exit_reason = "STOP_LOSS"
-                break
-            if side == "SELL" and high_j >= stop_px:
-                exit_px = stop_px
-                exit_reason = "STOP_LOSS"
-                break
+            if side == "BUY":
+                worst_adverse = max(worst_adverse, max(0.0, entry_fill - low_j))
+                best_favorable = max(best_favorable, max(0.0, high_j - entry_fill))
+                if low_j <= stop_px:
+                    exit_px = stop_px
+                    exit_reason = "STOP_LOSS"
+                    break
+            else:
+                worst_adverse = max(worst_adverse, max(0.0, high_j - entry_fill))
+                best_favorable = max(best_favorable, max(0.0, entry_fill - low_j))
+                if high_j >= stop_px:
+                    exit_px = stop_px
+                    exit_reason = "STOP_LOSS"
+                    break
 
         gross_ret = ((exit_px - entry_fill) / entry_fill) if side == "BUY" else ((entry_fill - exit_px) / entry_fill)
         net_ret = gross_ret - (cost_frac * 0.5)
+        risk_frac = (risk_dist / entry_fill) if entry_fill > 0 and risk_dist > 0 else 0.0
+        r_mult = (net_ret / risk_frac) if risk_frac > 1e-9 else 0.0
+        mae_r = (worst_adverse / risk_dist) if risk_dist > 1e-9 else 0.0
+        mfe_r = (best_favorable / risk_dist) if risk_dist > 1e-9 else 0.0
         trades.append({
             "signal_key": sig.get("signal_key", ""),
             "instrument_name": inst,
             "side": side,
             "entry_fill": round(entry_fill, 6),
+            "stop_price": round(stop_px, 6),
             "exit_price": round(exit_px, 6),
             "exit_reason": exit_reason,
             "net_return": round(float(net_ret), 6),
+            "r_multiple": round(float(r_mult), 4),
+            "mae_r": round(float(mae_r), 4),
+            "mfe_r": round(float(mfe_r), 4),
         })
 
     rets = [t["net_return"] for t in trades]
@@ -133,14 +150,34 @@ def simulate_mainnet_paper_shadow(
     psr = compute_probabilistic_sharpe_ratio(rets)
     verdict = "INSUFFICIENT_EVIDENCE" if len(trades) < int(min_trades_for_gate) else "READY_FOR_GATE_CHECK"
 
+    r_vals = [float(t["r_multiple"]) for t in trades]
+    win_rs = [r for r in r_vals if r > 0.0]
+    loss_rs = [abs(r) for r in r_vals if r <= 0.0]
+    win_rate_pct = round((len(win_rs) / len(r_vals)) * 100.0, 2) if r_vals else 0.0
+    avg_win_r = round(float(np.mean(win_rs)), 4) if win_rs else 0.0
+    avg_loss_r = round(float(np.mean(loss_rs)), 4) if loss_rs else 0.0
+    payoff_ratio = round(avg_win_r / avg_loss_r, 4) if avg_loss_r > 1e-9 else 0.0
+    expectancy_r = round(float(np.mean(r_vals)), 4) if r_vals else 0.0
+    # Risk-sized equity curve (1% risk per trade, matching live constitution bounds)
+    sized_rets = [max(-0.02, r * 0.01) for r in r_vals]
+    sized_eq = np.cumprod(1.0 + np.asarray(sized_rets, dtype=np.float64)) if sized_rets else np.array([1.0])
+    sized_peaks = np.maximum.accumulate(sized_eq)
+    sized_mdd_pct = round(float(np.max((sized_peaks - sized_eq) / sized_peaks)) * 100.0, 2) if sized_rets else 0.0
+
     return {
         "source": "DETERMINISTIC_MAINNET_PAPER_SHADOW",
         "fill_model": "next_bar_open",
         "cost_bps": float(cost_bps),
         "trade_count": len(trades),
+        "win_rate_pct": win_rate_pct,
+        "avg_win_r": avg_win_r,
+        "avg_loss_r": avg_loss_r,
+        "payoff_ratio": payoff_ratio,
+        "expectancy_r": expectancy_r,
         "promotion_verdict": verdict,
         "psr": psr,
         "profit_factor": pf,
         "max_drawdown_pct": mdd_pct,
+        "risk_sized_max_drawdown_pct": sized_mdd_pct,
         "trades": trades,
     }

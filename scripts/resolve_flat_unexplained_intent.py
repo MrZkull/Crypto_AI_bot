@@ -136,7 +136,27 @@ def main() -> int:
         print(json.dumps({"status": "AUDIT_PARENTS", "open_parent_count": len(parents), "open_parents": parents, **audit_res}, indent=2))
         return 0
 
-    if target.upper() == "CLEAN_ALL_X01":
+    if target.upper() in {"CLEAN_ALL_X01", "CLEAN_ALL_X01:CONFIRM"}:
+        if "x01" not in str(account_id).lower():
+            raise PermissionError("CLEAN_ALL_X01 is strictly restricted to X01 accounts")
+        dry_run_clean = target.upper() != "CLEAN_ALL_X01:CONFIRM"
+        print(f"[X01 AUDIT ALERT] CLEAN_ALL_X01 invoked (dry_run={dry_run_clean}, account={account_id})", flush=True)
+        if dry_run_clean:
+            blockers_preview = [
+                {"intent_id": r["intent_id"], "client_order_id": r.get("client_order_id"), "protection_state": r.get("protection_state")}
+                for r in ledger.get_admission_blockers(exchange="DERIBIT", environment="testnet", account_id=account_id)
+                if str(r.get("protection_state") or "") == "FLAT_UNEXPLAINED" and str(r.get("client_order_id") or "").startswith("x01_")
+            ]
+            parents_preview = _list_open_parent_rows(dsn, account_id)
+            print(json.dumps({
+                "status": "CLEAN_ALL_X01_DRY_RUN_PREVIEW",
+                "hint": "Pass CLEAN_ALL_X01:CONFIRM to execute mutation",
+                "flat_unexplained_to_resolve": len(blockers_preview),
+                "open_parents_to_clean": len(parents_preview),
+                "preview_blockers": blockers_preview[:10],
+                "preview_parents": parents_preview[:10],
+            }, indent=2))
+            return 0
         resolved_fu = []
         for row in ledger.get_admission_blockers(exchange="DERIBIT", environment="testnet", account_id=account_id):
             cid = str(row.get("client_order_id") or "")
