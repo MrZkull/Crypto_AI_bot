@@ -38,6 +38,8 @@ def compute_near_miss_telemetry(
     btc_instrument: str = "BTC_USDC-PERPETUAL",
 ) -> pd.DataFrame:
     """Measure per-bar distance to Donchian breakout and EMA200 in ATR multiples."""
+    if candles_4h is None or candles_4h.empty or "instrument_name" not in candles_4h.columns:
+        return pd.DataFrame()
     frames: list[pd.DataFrame] = []
     for inst, grp in candles_4h.groupby("instrument_name", sort=False):
         df = grp.sort_values("timestamp_ms").drop_duplicates("timestamp_ms").reset_index(drop=True).copy()
@@ -448,6 +450,25 @@ def compute_cscv_pbo(
     }
 
 
+def _aggregate_1h_to_4h(df_1h: pd.DataFrame) -> pd.DataFrame:
+    if df_1h.empty:
+        return pd.DataFrame()
+    g = df_1h.sort_values("timestamp_ms").drop_duplicates("timestamp_ms").copy()
+    g["bucket_4h_ms"] = (g["timestamp_ms"] // FOUR_HOURS_MS) * FOUR_HOURS_MS
+    agg = (
+        g.groupby("bucket_4h_ms", as_index=False)
+        .agg(
+            open=("open", "first"),
+            high=("high", "max"),
+            low=("low", "min"),
+            close=("close", "last"),
+            volume=("volume", "sum"),
+        )
+        .rename(columns={"bucket_4h_ms": "timestamp_ms"})
+    )
+    return agg
+
+
 def fetch_paginated_4h_mainnet_cache(
     instruments: Sequence[str],
     *,
@@ -455,14 +476,14 @@ def fetch_paginated_4h_mainnet_cache(
     end_ms: int,
     cache_path: Path = ROOT / "data" / "offline_replay_cache" / "deribit_4h_multiyear.parquet",
 ) -> pd.DataFrame:
-    """Fetch paginated unauthenticated Deribit Mainnet 4H candles and cache to local Parquet."""
+    """Fetch paginated unauthenticated Deribit Mainnet 1H/4H candles, aggregate to 4H, and cache."""
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     client = MainnetPublicClient()
     frames: list[pd.DataFrame] = []
-    chunk_ms = 900 * FOUR_HOURS_MS  # ~150 days per request
+    chunk_ms = 30 * 86_400_000  # 30-day chunks (~720 1H bars per call)
 
     for inst in instruments:
-        rows = []
+        rows_1h = []
         cur = int(start_ms)
         while cur < end_ms:
             nxt = min(end_ms, cur + chunk_ms)
@@ -473,7 +494,7 @@ def fetch_paginated_4h_mainnet_cache(
                         "instrument_name": inst,
                         "start_timestamp": cur,
                         "end_timestamp": nxt,
-                        "resolution": "240",
+                        "resolution": "60",
                     },
                 )
             except Exception:
@@ -486,22 +507,23 @@ def fetch_paginated_4h_mainnet_cache(
             closes = list((res or {}).get("close") or [])
             vols = list((res or {}).get("volume") or [])
             for t, o, h, l, c, v in zip(ticks, opens, highs, lows, closes, vols):
-                rows.append({
-                    "instrument_name": inst,
+                rows_1h.append({
                     "timestamp_ms": int(t),
                     "open": float(o),
                     "high": float(h),
                     "low": float(l),
                     "close": float(c),
                     "volume": float(v),
-                    "is_proxy_inverse": bool(inst.endswith("-PERPETUAL") and "_USDC-" not in inst),
-                    "is_pre_usdc_launch": bool(int(t) < USDC_PERP_LAUNCH_MS),
                 })
             cur = nxt
-            time.sleep(0.08)
-        if rows:
-            df_i = pd.DataFrame(rows).drop_duplicates("timestamp_ms").sort_values("timestamp_ms")
-            frames.append(df_i)
+            time.sleep(0.05)
+        if rows_1h:
+            df_4h = _aggregate_1h_to_4h(pd.DataFrame(rows_1h))
+            if not df_4h.empty:
+                df_4h["instrument_name"] = inst
+                df_4h["is_proxy_inverse"] = bool(inst.endswith("-PERPETUAL") and "_USDC-" not in inst)
+                df_4h["is_pre_usdc_launch"] = df_4h["timestamp_ms"] < USDC_PERP_LAUNCH_MS
+                frames.append(df_4h)
 
     full = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
     if not full.empty:
@@ -562,7 +584,7 @@ def main() -> int:
         "BTC_USDC-PERPETUAL", "ETH_USDC-PERPETUAL", "SOL_USDC-PERPETUAL",
         "XRP_USDC-PERPETUAL", "DOGE_USDC-PERPETUAL", "AVAX_USDC-PERPETUAL",
         "LINK_USDC-PERPETUAL", "ADA_USDC-PERPETUAL", "NEAR_USDC-PERPETUAL",
-        "SUI_USDC-PERPETUAL",
+        "SUI_USDC-PERPETUAL", "BTC-PERPETUAL", "ETH-PERPETUAL",
     ]
     df = fetch_paginated_4h_mainnet_cache(usdc_insts, start_ms=start_ms, end_ms=now_ms)
     sigs = generate_symmetric_f09_signals_from_cache(df, donchian_window=40, stop_atr_mult=2.0)
