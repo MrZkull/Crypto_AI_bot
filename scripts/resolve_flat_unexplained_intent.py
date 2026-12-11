@@ -136,6 +136,60 @@ def main() -> int:
         print(json.dumps({"status": "AUDIT_PARENTS", "open_parent_count": len(parents), "open_parents": parents, **audit_res}, indent=2))
         return 0
 
+    if target.upper() == "CLEAN_ALL_X01":
+        resolved_fu = []
+        for row in ledger.get_admission_blockers(exchange="DERIBIT", environment="testnet", account_id=account_id):
+            cid = str(row.get("client_order_id") or "")
+            if str(row.get("protection_state") or "") == "FLAT_UNEXPLAINED" and cid.startswith("x01_"):
+                iid = str(row["intent_id"])
+                exit_px = _fetch_public_deribit_price(str(row.get("instrument_id") or "BTC_USDC-PERPETUAL"))
+                ledger.resolve_flat_unexplained(
+                    iid,
+                    exit_price=exit_px,
+                    resolved_by="operator_backfill_cli",
+                    fee="0",
+                    fee_currency="USDC",
+                    excluded_from_stats=True,
+                    evidence={"source": "operator_clean_all_x01", "price_source": "deribit_public_mark_reference"},
+                )
+                resolved_fu.append({"intent_id": iid, "client_order_id": cid})
+        parents = _list_open_parent_rows(dsn, account_id)
+        cleaned_parents = []
+        for row in parents:
+            iid = str(row["intent_id"])
+            pstate = str(row.get("protection_state") or "")
+            with psycopg.connect(dsn) as conn, conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE order_intents
+                    SET protected_quantity = '0',
+                        required_protection_quantity = '0',
+                        protection_state = 'FLAT_VERIFIED',
+                        updated_at = EXTRACT(EPOCH FROM NOW())
+                    WHERE intent_id = %s
+                    """,
+                    (iid,),
+                )
+                cur.execute(
+                    """
+                    INSERT INTO order_events(intent_id, state, event_type, payload_json, created_at)
+                    VALUES (%s, %s, 'POSITION_FLAT_VERIFIED', %s, EXTRACT(EPOCH FROM NOW()))
+                    """,
+                    (iid, str(row.get("state") or "FILLED"), json.dumps({"source": "operator_clean_all_x01", "prior_protection_state": pstate})),
+                )
+                conn.commit()
+            cleaned_parents.append({"intent_id": iid, "client_order_id": row.get("client_order_id"), "prior_protection_state": pstate})
+        remaining = _list_open_parent_rows(dsn, account_id)
+        audit_res = _run_audit_breakdown(dsn, ledger, account_id)
+        print(json.dumps({
+            "status": "CLEAN_ALL_X01_OK",
+            "resolved_flat_unexplained_count": len(resolved_fu),
+            "cleaned_parents_count": len(cleaned_parents),
+            "remaining_open_parents": remaining,
+            **audit_res,
+        }, indent=2))
+        return 0
+
     if target.upper() == "CLEAN_FLAT_PARENTS":
         parents = _list_open_parent_rows(dsn, account_id)
         cleaned = []

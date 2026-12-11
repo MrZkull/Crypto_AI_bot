@@ -103,13 +103,21 @@ def build_x01_gateway(client: Any, *, account_id: str, owner_id: str, backend_ov
             require_writer_fence=True,
             initialize_schema=True,
         )
-        gw = create_deribit_execution_gateway(
-            ledger,
-            breaker,
-            account_id=account_id,
-            owner_id=owner_id,
-            close_ledger=False,
-        )
+        gw = None
+        for _lease_attempt in range(8):
+            try:
+                gw = create_deribit_execution_gateway(
+                    ledger,
+                    breaker,
+                    account_id=account_id,
+                    owner_id=owner_id,
+                    close_ledger=False,
+                )
+                break
+            except ExecutionGatewayBlocked as _lease_exc:
+                if "writer lease" not in str(_lease_exc).lower() or _lease_attempt == 7:
+                    raise
+                time.sleep(min(10.0, 2.0 * (_lease_attempt + 1)))
         return gw, ledger, None, "postgres"
 
     ledger_dir = Path(tempfile.gettempdir()) / "cryptobot_x01_gateway"
@@ -682,6 +690,126 @@ def _make_raw_x01_client(client: Any):
     return _DirectTestnetHelper(client)
 
 
+def _live_instrument_position_size(client: Any, inst: str) -> float | None:
+    """Return signed live position size for inst, or None if position snapshot unavailable."""
+    if not hasattr(client, "get_positions"):
+        return None
+    try:
+        positions = client.get_positions() or []
+    except Exception:
+        return None
+    for pos in positions:
+        if str(pos.get("instrument_name") or "") == str(inst):
+            if hasattr(client, "position_size_from_record"):
+                return float(client.position_size_from_record(pos))
+            return float(pos.get("size") or 0.0)
+    return 0.0
+
+
+def _safe_reduce_only_exit(
+    client: Any,
+    sym: str,
+    inst: str,
+    exit_side: str,
+    qty: float,
+    *,
+    client_label: str,
+    cycle_index: int,
+) -> dict[str, Any]:
+    """Close an open X01 position safely without crashing on already-flat 11030 or parent races."""
+    live_sz = _live_instrument_position_size(client, inst)
+    if live_sz is not None and abs(live_sz) <= 1e-12:
+        return {"already_flat": True, "order": {}}
+    send_qty = min(abs(live_sz), float(qty)) if (live_sz is not None and abs(live_sz) > 0.0) else float(qty)
+
+    def _submit(c: Any, lbl: str) -> Any:
+        if hasattr(c, "place_reduce_only_market_order"):
+            return c.place_reduce_only_market_order(sym, exit_side, send_qty, client_label=lbl)
+        return c.place_market_order(sym, exit_side, send_qty, reduce_only=True, client_label=lbl)
+
+    try:
+        res = _submit(client, client_label)
+        return res if isinstance(res, dict) else {"order": {}}
+    except Exception as exc:
+        msg = str(exc).lower()
+        already_closed_err = any(
+            tok in msg
+            for tok in ("11030", "invalid_reduce_only_order", "already_closed", "already_filled")
+        )
+        post_sz = _live_instrument_position_size(client, inst)
+        if post_sz is not None and abs(post_sz) <= 1e-12:
+            return {"already_flat": True, "already_closed_err": str(exc), "order": {}}
+        if isinstance(exc, ExecutionGatewayBlocked) or already_closed_err:
+            raw_c = _make_raw_x01_client(client)
+            flat_lbl = f"x01_flatten_{cycle_index}_{uuid.uuid4().hex[:6]}"[:64]
+            try:
+                raw_res = raw_c.place_market_order(
+                    sym,
+                    exit_side,
+                    abs(post_sz) if (post_sz is not None and abs(post_sz) > 0.0) else send_qty,
+                    reduce_only=True,
+                    client_label=flat_lbl,
+                )
+                return raw_res if isinstance(raw_res, dict) else {"order": {}, "raw_fallback": True}
+            except Exception as raw_exc:
+                raw_msg = str(raw_exc).lower()
+                if any(tok in raw_msg for tok in ("11030", "invalid_reduce_only_order", "already_closed")):
+                    return {"already_flat": True, "already_closed_err": str(raw_exc), "order": {}}
+                raise
+        raise
+
+
+def _heal_stale_protected_parents_if_flat(client: Any, gateway: Any, ledger: Any, account_id: str) -> list[dict[str, Any]]:
+    """Fail-closed self-heal: mark orphaned x01_ PROTECTED parents FLAT_VERIFIED only when exchange is verifiably flat."""
+    healed: list[dict[str, Any]] = []
+    if ledger is None or not hasattr(ledger, "find_parent_intents_for_instrument") or not hasattr(ledger, "mark_flat_verified"):
+        return healed
+    try:
+        positions = client.get_positions() or []
+        open_orders = client.get_all_open_orders() or []
+    except Exception:
+        return healed
+
+    open_pos_insts: set[str] = set()
+    for p in positions:
+        sz = float(client.position_size_from_record(p)) if hasattr(client, "position_size_from_record") else float(p.get("size") or 0.0)
+        if abs(sz) > 1e-12:
+            open_pos_insts.add(str(p.get("instrument_name") or ""))
+    open_ord_insts: set[str] = {str(o.get("instrument_name") or "") for o in open_orders}
+
+    lease_kw = gateway._lease_kwargs() if (gateway is not None and hasattr(gateway, "_lease_kwargs")) else {}
+    for inst in ("BTC_USDC-PERPETUAL", "ETH_USDC-PERPETUAL", "SOL_USDC-PERPETUAL", "XRP_USDC-PERPETUAL"):
+        if inst in open_pos_insts or inst in open_ord_insts:
+            continue
+        try:
+            parents = ledger.find_parent_intents_for_instrument(
+                exchange="DERIBIT", environment="testnet", account_id=account_id, instrument_id=inst
+            )
+        except Exception:
+            continue
+        for parent in parents or []:
+            cid = str(parent.get("client_order_id") or "")
+            pstate = str(parent.get("protection_state") or "")
+            iid = str(parent.get("intent_id") or "")
+            if cid.startswith("x01_") and pstate == "PROTECTED" and iid:
+                try:
+                    ledger.mark_flat_verified(
+                        iid,
+                        evidence={"source": "x01_flat_exchange_self_heal", "prior_protection_state": pstate, "instrument_id": inst},
+                        **lease_kw,
+                    )
+                    if hasattr(ledger, "deactivate_protection_links"):
+                        try:
+                            ledger.deactivate_protection_links(iid, **lease_kw)
+                        except TypeError:
+                            ledger.deactivate_protection_links(**lease_kw)
+                    healed.append({"intent_id": iid, "client_order_id": cid, "instrument_id": inst})
+                    print(f"[X01 SELF-HEAL] marked stale PROTECTED parent {iid} ({inst}) FLAT_VERIFIED", flush=True)
+                except Exception:
+                    pass
+    return healed
+
+
 def reconcile_and_flatten_x01_account(client: Any, *, cycle_index: int = 0) -> dict[str, Any]:
     """Reconcile leftover x01_ orders/positions via bound gateway (x01_flatten_), logging any latched breaker anomaly."""
     reconciled_orders: list[str] = []
@@ -1074,7 +1202,7 @@ def execute_x01_live_cycle(
         if chaos_mode == "CRASH_AFTER_FILL_BEFORE_STOP":
             simulated_hits.append("crash_after_fill_before_stop")
             stop_breaches.append("entry_without_verified_stop")
-            flat_res = client.place_reduce_only_market_order(sym, exit_side, filled_qty, client_label=exit_label)
+            flat_res = _safe_reduce_only_exit(client, sym, inst, exit_side, filled_qty, client_label=exit_label, cycle_index=cycle_index)
             flat_order = (flat_res or {}).get("order", flat_res) if isinstance(flat_res, dict) else {}
             executed_events.append({
                 "stage": "CHAOS_CLEANUP_FLATTEN",
@@ -1134,10 +1262,7 @@ def execute_x01_live_cycle(
                 native_hits.append("opposite_dir_flip_blocked")
             native_attempts.append("opposite_dir_flip_blocked")
             executed_events.append({"stage": "OPPOSITE_DIR_FLIP_GUARD", "flip_blocked": flip_blocked})
-            if hasattr(client, "place_reduce_only_market_order"):
-                client.place_reduce_only_market_order(sym, exit_side, filled_qty, client_label=exit_label)
-            else:
-                client.place_market_order(sym, exit_side, filled_qty, reduce_only=True, client_label=exit_label)
+            _safe_reduce_only_exit(client, sym, inst, exit_side, filled_qty, client_label=exit_label, cycle_index=cycle_index)
             if sl_id:
                 client.cancel_order(sl_id)
             return _finish()
@@ -1166,7 +1291,7 @@ def execute_x01_live_cycle(
             else:
                 if tp_id:
                     client.cancel_order(tp_id)
-                client.place_reduce_only_market_order(sym, exit_side, filled_qty, client_label=exit_label)
+                _safe_reduce_only_exit(client, sym, inst, exit_side, filled_qty, client_label=exit_label, cycle_index=cycle_index)
                 simulated_hits.append("programmatic_tp_exit")
             if sl_id:
                 client.cancel_order(sl_id)
@@ -1265,11 +1390,7 @@ def execute_x01_live_cycle(
                     except Exception:
                         pass
                 if not triggered:
-                    try:
-                        client.place_reduce_only_market_order(sym, exit_side, filled_qty, client_label=exit_label)
-                    except ExecutionGatewayBlocked:
-                        raw_c = _make_raw_x01_client(client)
-                        raw_c.place_market_order(sym, exit_side, filled_qty, reduce_only=True, client_label=f"x01_flatten_{cycle_index}_swtp"[:64])
+                    _safe_reduce_only_exit(client, sym, inst, exit_side, filled_qty, client_label=exit_label, cycle_index=cycle_index)
                     if sl_id:
                         try:
                             client.cancel_order(sl_id)
@@ -1333,7 +1454,7 @@ def execute_x01_live_cycle(
 
         if sl_id:
             client.cancel_order(sl_id)
-        exit_res = client.place_reduce_only_market_order(sym, exit_side, filled_qty, client_label=exit_label)
+        exit_res = _safe_reduce_only_exit(client, sym, inst, exit_side, filled_qty, client_label=exit_label, cycle_index=cycle_index)
         exit_order = (exit_res or {}).get("order", exit_res) if isinstance(exit_res, dict) else {}
         exit_id = str((exit_order or {}).get("order_id") or "")
         if path_choice == "STOP_FILL":
@@ -1547,6 +1668,7 @@ def main(argv: list[str] | None = None) -> int:
                     if gateway is not None and hasattr(gateway, "reconcile_unresolved_intents"):
                         try:
                             gateway.reconcile_unresolved_intents(client, lane="X01")
+                            _heal_stale_protected_parents_if_flat(client, gateway, ledger, account_id)
                             if not result.get("startup_reconcile_error"):
                                 result["startup_breaker_release"] = _release_x01_startup_breaker_if_verified(
                                     client, gateway, ledger, account_id
@@ -1614,6 +1736,7 @@ def main(argv: list[str] | None = None) -> int:
                         if gateway is not None and hasattr(gateway, "reconcile_unresolved_intents"):
                             try:
                                 gateway.reconcile_unresolved_intents(client, lane="X01")
+                                _heal_stale_protected_parents_if_flat(client, gateway, ledger, account_id)
                                 if not result.get("startup_reconcile_error"):
                                     result["startup_breaker_release"] = _release_x01_startup_breaker_if_verified(
                                         client, gateway, ledger, account_id
@@ -1733,7 +1856,7 @@ def main(argv: list[str] | None = None) -> int:
                         gateway.close()
                     except Exception:
                         pass
-                elif ledger is not None and callable(getattr(ledger, "close", None)):
+                if ledger is not None and callable(getattr(ledger, "close", None)):
                     try:
                         ledger.close()
                     except Exception:
