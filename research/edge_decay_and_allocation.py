@@ -111,6 +111,7 @@ def evaluate_edge_decay_cusum_sprt(
     beta_missed_decay: float = 0.10,
     bootstrap_draws: int = 400,
     seed: int = 42,
+    log_only: bool = True,
 ) -> dict[str, Any]:
     """Run downward CUSUM & SPRT with optional empirical bootstrap thresholds for fat-tailed R-multiples.
 
@@ -178,7 +179,9 @@ def evaluate_edge_decay_cusum_sprt(
         auto_action = "KEEP_100PCT"
         size_multiplier = 1.0
 
+    effective_size_multiplier = 1.0 if log_only else size_multiplier
     return {
+        "log_only": bool(log_only),
         "trade_count": len(rets),
         "threshold_mode": threshold_mode,
         "live_mean_return": round(float(np.mean(rets)), 6) if rets else 0.0,
@@ -194,6 +197,7 @@ def evaluate_edge_decay_cusum_sprt(
         "auto_action": auto_action,
         "human_decision_required": human_decision_required,
         "recommended_size_multiplier": size_multiplier,
+        "effective_size_multiplier": effective_size_multiplier,
     }
 
 
