@@ -28,6 +28,29 @@ def _fetch_public_deribit_price(instrument_name: str) -> Decimal:
     return val
 
 
+def _list_open_parent_rows(dsn: str, account_id: str) -> list[dict]:
+    with psycopg.connect(dsn) as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT intent_id, client_order_id, instrument_id, side, state,
+                   protection_state, filled_quantity, required_protection_quantity,
+                   to_timestamp(updated_at) AT TIME ZONE 'UTC' AS updated_utc
+            FROM order_intents
+            WHERE exchange = 'DERIBIT'
+              AND environment = 'testnet'
+              AND account_id = %s
+              AND reduce_only = FALSE
+              AND CAST(filled_quantity AS NUMERIC) > 0
+              AND protection_state != 'FLAT_VERIFIED'
+              AND CAST(required_protection_quantity AS NUMERIC) > 0
+            ORDER BY updated_at DESC
+            """,
+            (account_id,),
+        )
+        cols = [d[0] for d in cur.description]
+        return [{k: (str(v) if v is not None else None) for k, v in zip(cols, r)} for r in cur.fetchall()]
+
+
 def _run_audit_breakdown(dsn: str, ledger: PostgresExecutionLedger, account_id: str) -> dict:
     with psycopg.connect(dsn) as conn, conn.cursor() as cur:
         cur.execute(
@@ -105,6 +128,55 @@ def main() -> int:
 
     if target.upper() == "AUDIT_BREAKDOWN":
         print(json.dumps({"status": "AUDIT_ONLY", **_run_audit_breakdown(dsn, ledger, account_id)}, indent=2))
+        return 0
+
+    if target.upper() == "AUDIT_PARENTS":
+        parents = _list_open_parent_rows(dsn, account_id)
+        audit_res = _run_audit_breakdown(dsn, ledger, account_id)
+        print(json.dumps({"status": "AUDIT_PARENTS", "open_parent_count": len(parents), "open_parents": parents, **audit_res}, indent=2))
+        return 0
+
+    if target.upper() == "CLEAN_FLAT_PARENTS":
+        parents = _list_open_parent_rows(dsn, account_id)
+        cleaned = []
+        for row in parents:
+            iid = str(row["intent_id"])
+            pstate = str(row.get("protection_state") or "")
+            if pstate == "FLAT_UNEXPLAINED":
+                exit_px = _fetch_public_deribit_price(str(row.get("instrument_id") or "BTC_USDC-PERPETUAL"))
+                ledger.resolve_flat_unexplained(
+                    iid,
+                    exit_price=exit_px,
+                    resolved_by="operator_backfill_cli",
+                    fee="0",
+                    fee_currency="USDC",
+                    excluded_from_stats=True,
+                    evidence={"source": "operator_clean_flat_parents", "price_source": "deribit_public_mark_reference"},
+                )
+            else:
+                with psycopg.connect(dsn) as conn, conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        UPDATE order_intents
+                        SET protected_quantity = '0',
+                            required_protection_quantity = '0',
+                            protection_state = 'FLAT_VERIFIED',
+                            updated_at = EXTRACT(EPOCH FROM NOW())
+                        WHERE intent_id = %s
+                        """,
+                        (iid,),
+                    )
+                    cur.execute(
+                        """
+                        INSERT INTO order_events(intent_id, state, event_type, payload_json, created_at)
+                        VALUES (%s, %s, 'POSITION_FLAT_VERIFIED', %s, EXTRACT(EPOCH FROM NOW()))
+                        """,
+                        (iid, str(row.get("state") or "FILLED"), json.dumps({"source": "operator_clean_flat_parents", "prior_protection_state": pstate})),
+                    )
+                    conn.commit()
+            cleaned.append({"intent_id": iid, "client_order_id": row.get("client_order_id"), "instrument_id": row.get("instrument_id"), "prior_protection_state": pstate})
+        remaining = _list_open_parent_rows(dsn, account_id)
+        print(json.dumps({"status": "CLEAN_FLAT_PARENTS_OK", "cleaned_count": len(cleaned), "cleaned": cleaned, "remaining_open_parents": remaining}, indent=2))
         return 0
 
     if target.upper() == "FIX_MARK_STATS":

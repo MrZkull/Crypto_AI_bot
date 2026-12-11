@@ -1621,6 +1621,26 @@ def main(argv: list[str] | None = None) -> int:
                             except Exception as rec_exc:
                                 result["startup_reconcile_error"] = f"{type(rec_exc).__name__}: {rec_exc}"
 
+                        # Log any open parent rows visible to find_parent_intents_for_instrument
+                        if ledger is not None and hasattr(ledger, "find_parent_intents_for_instrument"):
+                            try:
+                                open_parents_pf = []
+                                for _inst_pf in ("BTC_USDC-PERPETUAL", "ETH_USDC-PERPETUAL", "SOL_USDC-PERPETUAL", "XRP_USDC-PERPETUAL"):
+                                    for _p_pf in ledger.find_parent_intents_for_instrument(
+                                        exchange="DERIBIT", environment="testnet", account_id=account_id, instrument_id=_inst_pf
+                                    ):
+                                        open_parents_pf.append({
+                                            "intent_id": _p_pf.get("intent_id"),
+                                            "client_order_id": _p_pf.get("client_order_id"),
+                                            "instrument_id": _p_pf.get("instrument_id"),
+                                            "side": _p_pf.get("side"),
+                                            "protection_state": _p_pf.get("protection_state"),
+                                            "required_protection_quantity": _p_pf.get("required_protection_quantity"),
+                                        })
+                                print(f"[X01 PREFLIGHT PARENTS] count={len(open_parents_pf)} rows={json.dumps(open_parents_pf, default=str)}", flush=True)
+                            except Exception:
+                                pass
+
                         # Preflight one-line summary: unresolved count, breaker state/reason, oldest blocker age
                         try:
                             now_pf = datetime.now(timezone.utc).timestamp()
