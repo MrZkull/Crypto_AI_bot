@@ -21,6 +21,27 @@
       "timestamp_semantics": "point_in_time_snapshot_utc",
       "availability_lag_sec": 30,
       "purpose": "Macro/crypto event-contract repricing volatility signal"
+    },
+    {
+      "feature_id": "deribit_oi_change_delayed",
+      "source": "deribit_public_api",
+      "timestamp_semantics": "bar_close_utc",
+      "availability_lag_sec": 28800,
+      "purpose": "Open interest change (explicitly tagged 8h Deribit reporting lag to prevent lookahead)"
+    },
+    {
+      "feature_id": "deribit_basis_bps",
+      "source": "deribit_public_api",
+      "timestamp_semantics": "point_in_time_snapshot_utc",
+      "availability_lag_sec": 5,
+      "purpose": "Perpetual mark vs index basis in bps for positioning and carry shadow"
+    },
+    {
+      "feature_id": "deribit_tape_delta_and_liq_share",
+      "source": "deribit_public_api",
+      "timestamp_semantics": "bar_close_utc",
+      "availability_lag_sec": 5,
+      "purpose": "Bounded aggressor delta/volume [-1, 1], body/ATR, and forced liquidation share (M/T/MT)"
     }
   ]
 }
