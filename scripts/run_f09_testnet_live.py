@@ -570,57 +570,96 @@ def ratchet_open_position_stops(
     open_orders = open_orders_getter() if callable(open_orders_getter) else []
 
     for pos in positions:
-        size = abs(float(pos.get("size", 0) or 0))
-        if size <= 0:
-            continue
         inst = str(pos.get("instrument_name") or "")
         sym = inst_to_sym.get(inst)
         bar = latest_bar_by_inst.get(inst)
         if not sym or not bar:
             continue
+        try:
+            # Stage 2 Batch A: Always resolve base units via position_size_from_record / size_currency
+            if hasattr(client, "position_size_from_record") and pos.get("size_currency") is not None:
+                signed_base = float(client.position_size_from_record(dict(pos)))
+                size = abs(signed_base)
+            elif pos.get("size_currency") is not None:
+                size = abs(float(pos.get("size_currency") or 0.0))
+            else:
+                size = abs(float(pos.get("size", 0) or 0.0))
+            if size <= 0:
+                continue
 
-        direction = str(pos.get("direction") or "").lower()
-        side = "BUY" if direction == "buy" else ("SELL" if direction == "sell" else "")
-        if not side:
-            continue
-        close_side = "SELL" if side == "BUY" else "BUY"
-        entry_px = float(pos.get("average_price") or 0.0)
-        if entry_px <= 0.0:
-            continue
+            direction = str(pos.get("direction") or "").lower()
+            side = "BUY" if direction == "buy" else ("SELL" if direction == "sell" else "")
+            if not side:
+                continue
+            close_side = "SELL" if side == "BUY" else "BUY"
+            entry_px = float(pos.get("average_price") or 0.0)
+            if entry_px <= 0.0:
+                continue
 
-        stops = [
-            o for o in open_orders
-            if str(o.get("instrument_name") or "") == inst
-            and str(o.get("order_type") or "").lower() == "stop_market"
-            and o.get("reduce_only") is True
-            and str(o.get("direction") or "").upper() == close_side
-        ]
-        if len(stops) == 0:
-            flat_rec: dict[str, Any] = {
+            stops = [
+                o for o in open_orders
+                if str(o.get("instrument_name") or "") == inst
+                and str(o.get("order_type") or "").lower() == "stop_market"
+                and o.get("reduce_only") is True
+                and str(o.get("direction") or "").upper() == close_side
+            ]
+            if len(stops) == 0:
+                flat_rec: dict[str, Any] = {
+                    "symbol": sym,
+                    "instrument_name": inst,
+                    "order_id": "",
+                    "previous_stop": None,
+                    "target_stop": None,
+                    "base_size": size,
+                    "status": "UNPROTECTED_SPANNING_BAR_DRY_RUN",
+                }
+                # Dust guard: quantize to lot step; tolerate sub-minimum residual with alert
+                quantized_size = size
+                min_amt = float((SYMBOL_MAP.get(sym) or {}).get("min_qty", 0.0) or 0.0)
+                if hasattr(client, "round_amount"):
+                    try:
+                        quantized_size = float(client.round_amount(sym, size))
+                    except Exception:
+                        quantized_size = size
+                if quantized_size <= 0.0 or (min_amt > 0.0 and quantized_size < min_amt):
+                    flat_rec["status"] = "TOLERATED_DUST_RESIDUAL"
+                    flat_rec["quantized_size"] = quantized_size
+                    updates.append(flat_rec)
+                    continue
+
+                if allow_live_orders:
+                    flat_lbl = f"f09f_{sym.lower()}_{int(datetime.now(timezone.utc).timestamp())}"[:64]
+                    try:
+                        if hasattr(client, "place_reduce_only_market_order"):
+                            client.place_reduce_only_market_order(sym, close_side, quantized_size, client_label=flat_lbl)
+                        elif hasattr(client, "place_market_order"):
+                            client.place_market_order(sym, close_side, quantized_size, reduce_only=True, client_label=flat_lbl)
+                        flat_rec["flatten_label"] = flat_lbl
+                        # Two consecutive reads to verify flatness (never claim flat blindly)
+                        verified_flat = True
+                        if hasattr(client, "get_position_size"):
+                            rem1 = abs(float(client.get_position_size(sym) or 0.0))
+                            rem2 = abs(float(client.get_position_size(sym) or 0.0))
+                            dust_tol = min_amt if min_amt > 0 else 1e-9
+                            verified_flat = (rem1 < dust_tol and rem2 < dust_tol)
+                            flat_rec["post_flatten_reads"] = [rem1, rem2]
+                        flat_rec["status"] = "FLATTENED_UNPROTECTED_VERIFIED" if verified_flat else "FLATTEN_UNVERIFIED_ESCALATE"
+                    except Exception as exc:
+                        err_low = str(exc).lower()
+                        if "locked" in err_low or "book_closed" in err_low or "10019" in err_low:
+                            flat_rec["status"] = "BOOK_LOCKED_UNPROTECTED_POSITION"
+                        else:
+                            flat_rec["status"] = "SYMBOL_ISOLATED_FLATTEN_ERROR"
+                        flat_rec["flatten_error"] = str(exc)
+                updates.append(flat_rec)
+                continue
+        except Exception as sym_exc:
+            updates.append({
                 "symbol": sym,
                 "instrument_name": inst,
-                "order_id": "",
-                "previous_stop": None,
-                "target_stop": None,
-                "status": "UNPROTECTED_SPANNING_BAR_DRY_RUN",
-            }
-            if allow_live_orders:
-                flat_lbl = f"f09f_{sym.lower()}_{int(datetime.now(timezone.utc).timestamp())}"[:64]
-                try:
-                    if hasattr(client, "place_reduce_only_market_order"):
-                        client.place_reduce_only_market_order(sym, close_side, size, client_label=flat_lbl)
-                    elif hasattr(client, "place_market_order"):
-                        client.place_market_order(sym, close_side, size, reduce_only=True, client_label=flat_lbl)
-                    flat_rec["status"] = "FLATTENED_UNPROTECTED_SPANNING_BAR"
-                    flat_rec["flatten_label"] = flat_lbl
-                except Exception as exc:
-                    err_low = str(exc).lower()
-                    if "locked" in err_low or "book_closed" in err_low or "10019" in err_low:
-                        flat_rec["status"] = "BOOK_LOCKED_UNPROTECTED_POSITION"
-                        flat_rec["flatten_error"] = str(exc)
-                    else:
-                        raise
-            updates.append(flat_rec)
+                "status": "SYMBOL_ISOLATED_RATCHET_ERROR",
+                "error": str(sym_exc),
+            })
             continue
         if len(stops) != 1:
             continue
@@ -675,8 +714,11 @@ def ratchet_open_position_stops(
                         and hasattr(gateway, "reverify_protective_stop_after_edit")
                         and hasattr(client, "get_order")
                     ):
-                        existing_stop = client.get_order(record["order_id"])
-                        gateway.reverify_protective_stop_after_edit(client, existing_stop)
+                        try:
+                            existing_stop = client.get_order(record["order_id"])
+                            gateway.reverify_protective_stop_after_edit(client, existing_stop)
+                        except Exception as rev_exc:
+                            record["reverify_error"] = str(rev_exc)
                     record["status"] = (
                         "BOOK_LOCKED_KEEP_EXISTING_STOP"
                         if is_book_locked

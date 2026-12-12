@@ -827,7 +827,7 @@ def _nonzero_position_rows(
         if inst and inst in q:
             continue
         try:
-            size = Decimal(str(position.get("size", "0")))
+            size = Decimal(str(position.get("size_currency") if position.get("size_currency") is not None else position.get("size", "0")))
         except (InvalidOperation, TypeError, ValueError):
             raise HarnessError("exchange_position_size_malformed") from None
         direction = str(position.get("direction", "")).lower()
@@ -1451,7 +1451,7 @@ def preview_flatten_account(client, store: HarnessStore) -> dict:
             issues.append("untracked_exchange_position")
             continue
         step = _decimal(client.get_min_trade_amount(record["symbol"]), "quantity_step")
-        live_qty = _decimal(position.get("size"), "position_size")
+        live_qty = _decimal(position.get("size_currency") if position.get("size_currency") is not None else position.get("size"), "position_size")
         expected_side = "buy" if record["side"] == "BUY" else "sell"
         if str(position.get("direction") or "").lower() != expected_side:
             issues.append("position_side_conflict")

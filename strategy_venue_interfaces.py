@@ -103,13 +103,26 @@ def check_correlated_beta_exposure(
     same_dir_notional = Decimal(str(proposed_notional_usdc))
     target = str(proposed_side).upper()
     for pos in open_positions:
-        size = Decimal(str(pos.get("size") or "0"))
-        if size == 0:
-            continue
-        pos_side = "BUY" if size > 0 else "SELL"
-        if pos_side == target:
+        inst = str(pos.get("instrument_name") or "")
+        raw_base = pos.get("size_currency")
+        raw_size = pos.get("size")
+        direction_raw = str(pos.get("direction") or "").lower()
+        if raw_base is not None:
+            base_qty = abs(Decimal(str(raw_base)))
+            if base_qty == 0:
+                continue
+            pos_side = "BUY" if (direction_raw == "buy" or (not direction_raw and Decimal(str(raw_base)) > 0)) else "SELL"
             mark = Decimal(str(pos.get("mark_price") or pos.get("average_price") or "0"))
-            same_dir_notional += abs(size) * mark
+            notional_usdc = base_qty * mark
+        else:
+            size = Decimal(str(raw_size or "0"))
+            if size == 0:
+                continue
+            pos_side = "BUY" if (direction_raw == "buy" or (not direction_raw and size > 0)) else "SELL"
+            mark = Decimal(str(pos.get("mark_price") or pos.get("average_price") or "0"))
+            notional_usdc = abs(size) if inst.endswith("_USDC-PERPETUAL") else (abs(size) * mark)
+        if pos_side == target:
+            same_dir_notional += notional_usdc
     cap = equity_usdc * max_same_direction_equity_mult
     if same_dir_notional > cap:
         return False, f"CORRELATED_DIRECTIONAL_CAP_EXCEEDED:{same_dir_notional:.2f}>{cap:.2f}"
