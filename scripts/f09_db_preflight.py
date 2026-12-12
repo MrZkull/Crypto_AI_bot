@@ -1,0 +1,97 @@
+"""Fail-closed Postgres role and privilege preflight for F09 4H Testnet workflow."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import sys
+from urllib.parse import urlparse
+
+REQUIRED_RW_TABLES = (
+    "order_intents",
+    "run_leases",
+    "execution_protection_links",
+    "execution_exit_links",
+    "execution_mutations",
+)
+REQUIRED_APPEND_TABLES = (
+    "order_events",
+    "execution_mutation_events",
+    "f09_decision_audit",
+)
+
+
+def check_f09_db_privileges(dsn: str, *, sslmode: str = "verify-full") -> dict:
+    """Verify F09 DSN points to Postgres and current_user has required DML privileges."""
+    import psycopg
+
+    if not dsn or not dsn.strip():
+        raise RuntimeError("EXECUTION_LEDGER_DSN is empty; refusing silent sqlite fallback.")
+    parsed = urlparse(dsn)
+    host_hash = hashlib.sha256((parsed.hostname or "").encode("utf-8")).hexdigest()[:12]
+    dbname = (parsed.path or "").lstrip("/")
+
+    with psycopg.connect(dsn, sslmode=sslmode, connect_timeout=20) as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT current_user;")
+            role = str(cur.fetchone()[0])
+
+            all_tables = list(REQUIRED_RW_TABLES + REQUIRED_APPEND_TABLES)
+            cur.execute(
+                """
+                SELECT table_name,
+                       has_table_privilege(current_user, 'public.' || table_name, 'SELECT') AS can_select,
+                       has_table_privilege(current_user, 'public.' || table_name, 'INSERT') AS can_insert,
+                       has_table_privilege(current_user, 'public.' || table_name, 'UPDATE') AS can_update
+                FROM information_schema.tables
+                WHERE table_schema = 'public' AND table_name = ANY(%s)
+                ORDER BY table_name;
+                """,
+                (all_tables,),
+            )
+            privs = {
+                str(r[0]): {"select": bool(r[1]), "insert": bool(r[2]), "update": bool(r[3])}
+                for r in cur.fetchall()
+            }
+
+    missing: list[str] = []
+    for tbl in REQUIRED_RW_TABLES:
+        p = privs.get(tbl)
+        if not p:
+            missing.append(f"{tbl}:TABLE_MISSING")
+        elif not (p["select"] and p["insert"] and p["update"]):
+            missing.append(f"{tbl}:MISSING_RW({p})")
+    for tbl in REQUIRED_APPEND_TABLES:
+        p = privs.get(tbl)
+        if not p:
+            missing.append(f"{tbl}:TABLE_MISSING")
+        elif not (p["select"] and p["insert"]):
+            missing.append(f"{tbl}:MISSING_INSERT({p})")
+
+    report = {
+        "backend": "postgres",
+        "host_sha256_12": host_hash,
+        "dbname": dbname,
+        "current_user": role,
+        "privileges": privs,
+        "missing": missing,
+    }
+    if missing:
+        raise PermissionError(f"F09 DB preflight failed for role={role}: {', '.join(missing)}")
+    return report
+
+
+def main() -> int:
+    dsn = os.getenv("EXECUTION_LEDGER_DSN", "").strip()
+    sslmode = os.getenv("EXECUTION_LEDGER_SSLMODE", "verify-full").strip() or "verify-full"
+    try:
+        report = check_f09_db_privileges(dsn, sslmode=sslmode)
+        print(json.dumps(report, indent=2))
+        return 0
+    except Exception as exc:
+        print(f"F09_DB_PREFLIGHT_FAILED: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

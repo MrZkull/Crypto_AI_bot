@@ -63,8 +63,9 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
           MODE="${{ github.event.inputs.mode || 'live-testnet' }}"
-          BACKEND="sqlite"
-          if [ -n "$EXECUTION_LEDGER_DSN" ]; then
-            BACKEND="postgres"
+          if [ -z "$EXECUTION_LEDGER_DSN" ]; then
+            echo "FATAL: EXECUTION_LEDGER_DSN is empty; refusing silent sqlite fallback." >&2
+            exit 1
           fi
-          python scripts/run_f09_testnet_live.py --mode "$MODE" --ledger-backend "$BACKEND" --refresh-live-candles
+          python scripts/f09_db_preflight.py
+          python scripts/run_f09_testnet_live.py --mode "$MODE" --ledger-backend "postgres" --refresh-live-candles
