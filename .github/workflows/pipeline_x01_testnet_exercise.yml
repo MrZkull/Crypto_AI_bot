@@ -111,9 +111,11 @@ jobs:
         run: |
           CYCLE_IDX=$(( ($(date +%s) / 1800) ))
           if [ -n "$INPUT_SCENARIOS" ]; then
-            python scripts/run_x01_testnet_exercise.py --mode "$INPUT_MODE" --cycle-index "$CYCLE_IDX" --scenarios "$INPUT_SCENARIOS"
+            python scripts/x01_db_preflight.py
+          python scripts/run_x01_testnet_exercise.py --mode "$INPUT_MODE" --cycle-index "$CYCLE_IDX" --scenarios "$INPUT_SCENARIOS"
           else
-            python scripts/run_x01_testnet_exercise.py --mode "$INPUT_MODE" --cycle-index "$CYCLE_IDX" --chaos-mode "$INPUT_CHAOS" --exercise-path "$INPUT_EP"
+            python scripts/x01_db_preflight.py
+          python scripts/run_x01_testnet_exercise.py --mode "$INPUT_MODE" --cycle-index "$CYCLE_IDX" --chaos-mode "$INPUT_CHAOS" --exercise-path "$INPUT_EP"
           fi
 
       - name: Always reconcile and flatten residual X01 orders/positions
@@ -132,4 +134,5 @@ jobs:
           DERIBIT_TESTNET_CLIENT_SECRET: ${{ secrets.DERIBIT_TESTNET_X01_CLIENT_SECRET }}
         run: |
           CYCLE_IDX=$(( ($(date +%s) / 1800) ))
+          python scripts/x01_db_preflight.py
           python scripts/run_x01_testnet_exercise.py --mode live-testnet --cycle-index "$CYCLE_IDX" --reconcile-only

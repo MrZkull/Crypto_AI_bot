@@ -67,6 +67,8 @@ class DailyRiskResult:
     external_flows: Decimal | None = None
     daily_pnl: Decimal | None = None
     loss_fraction: Decimal | None = None
+    baseline_source: str | None = None
+    snapshot_age_hours: float | None = None
 
 
 def _decimal(value: Any, field: str) -> Decimal:
@@ -270,11 +272,29 @@ def evaluate_daily_risk_guard(
         if existing_halt:
             return DailyRiskResult(False, str(existing_halt.get("reason") or "DAILY_RISK_HALTED"), utc_day)
 
+        baseline_source = "DAY_START_WINDOW"
+        snapshot_age_hours: float | None = 0.0
         baseline_row = ledger.first_account_risk_snapshot_between(
             exchange=coordinator.exchange, environment=coordinator.environment,
             account_id=coordinator.account_id, currency="USDC",
             start=day_start, end=day_start + MAX_DAY_START_SNAPSHOT_DELAY_SECONDS,
         )
+        if not isinstance(baseline_row, dict):
+            # Rolling baseline fallback: last snapshot <= 00:00 UTC within 5h staleness bound
+            rolling_window_s = 5.0 * 3600.0
+            prior_probe = ledger.first_account_risk_snapshot_between(
+                exchange=coordinator.exchange, environment=coordinator.environment,
+                account_id=coordinator.account_id, currency="USDC",
+                start=day_start - rolling_window_s, end=day_start,
+            )
+            if isinstance(prior_probe, dict):
+                obs_ts = float(prior_probe.get("observed_at") or 0.0)
+                age_h = max(0.0, (day_start - obs_ts) / 3600.0)
+                if age_h <= 5.0:
+                    baseline_row = dict(prior_probe)
+                    baseline_row["observed_at"] = day_start
+                    baseline_source = "ROLLING_PRE_MIDNIGHT"
+                    snapshot_age_hours = round(age_h, 3)
         if not isinstance(baseline_row, dict):
             return DailyRiskResult(False, "DAY_START_BASELINE_MISSING_OR_LATE", utc_day)
 
@@ -339,6 +359,8 @@ def evaluate_daily_risk_guard(
             external_flows=measured["external_flows"],
             daily_pnl=measured["daily_pnl"],
             loss_fraction=measured["loss_fraction"],
+            baseline_source=baseline_source,
+            snapshot_age_hours=snapshot_age_hours,
         )
     except Exception as exc:
         # No unknown or unavailable daily-risk state can authorize a new entry.

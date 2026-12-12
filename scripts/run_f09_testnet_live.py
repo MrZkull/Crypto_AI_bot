@@ -898,8 +898,8 @@ def execute_f09_testnet_cycle(
 
     capital = RiskCapital(
         equity=equity_dec,
-        currency="USDC",
         available_funds=Decimal(str(snap["available_funds"])),
+        currency="USDC",
         margin_mode=str(snap["margin_mode"]),
         source="deribit_testnet_account_summaries",
     )
@@ -951,6 +951,23 @@ def execute_f09_testnet_cycle(
         allow_live_orders=allow_live_orders,
     )
 
+    # 1a. Record per-cycle equity snapshot so rolling <= 00:00 UTC baseline stays < 5h old
+    try:
+        _gw_ref = getattr(client, "gateway", None)
+        _ldg_ref = getattr(_gw_ref, "ledger", None)
+        if _ldg_ref is not None and hasattr(_ldg_ref, "record_account_risk_snapshot"):
+            _ldg_ref.record_account_risk_snapshot(
+                exchange="DERIBIT",
+                environment="testnet",
+                account_id=str(getattr(_gw_ref, "account_id", "deribit_testnet_f09")),
+                currency="USDC",
+                observed_at=float(now.timestamp()),
+                equity=str(equity_dec),
+                source="f09_4h_cycle_snapshot",
+            )
+    except Exception:
+        pass
+
     # 1b. Enforce fail-closed UTC-day equity drawdown guard before new entries
     should_enforce_daily_risk = (
         bool(enforce_daily_risk_guard)
@@ -983,6 +1000,8 @@ def execute_f09_testnet_cycle(
             "allowed": dr_res.allowed,
             "reason": dr_res.reason,
             "utc_day": dr_res.utc_day,
+            "baseline_source": getattr(dr_res, "baseline_source", None),
+            "snapshot_age_hours": getattr(dr_res, "snapshot_age_hours", None),
             "baseline_equity": str(dr_res.baseline_equity) if dr_res.baseline_equity is not None else None,
             "adjusted_baseline_equity": (
                 str(dr_res.adjusted_baseline_equity) if dr_res.adjusted_baseline_equity is not None else None

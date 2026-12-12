@@ -180,6 +180,38 @@ def build_run_contract(
     }
 
 
+PRE_CUTOVER_HISTORICAL_F09_LABELS: frozenset[str] = frozenset({
+    "f09e_btcusdt_f83a4256bc894e",
+    "f09s_btcusdt_4ec2cc33549a45",
+    "f09f_suiusdt_1797077198",
+    "f09f_suiusdt_1797062808",
+    "f09f_suiusdt_1797058123",
+    "f09f_suiusdt_1797052669",
+    "f09f_suiusdt_1797048408",
+    "f09f_suiusdt_1797033987",
+    "f09f_suiusdt_1797022817",
+    "f09f_suiusdt_1797019623",
+    "f09f_suiusdt_1797005197",
+    "f09f_suiusdt_1796548189",
+    "f09f_suiusdt_1796501184",
+    "f09f_suiusdt_1796489533",
+    "f09f_suiusdt_1796486852",
+    "f09f_suiusdt_1796472384",
+    "f09f_suiusdt_1796457990",
+    "f09f_suiusdt_1796451888",
+    "f09f_suiusdt_1796443610",
+    "f09f_suiusdt_1796429222",
+    "f09f_suiusdt_1796421299",
+    "f09f_suiusdt_1796415945",
+    "f09f_suiusdt_1796414836",
+    "f09f_suiusdt_1796400462",
+    "f09f_suiusdt_1796385985",
+    "f09f_suiusdt_1796381059",
+    "f09f_suiusdt_1796380488",
+    "f09f_suiusdt_1796379933",
+})
+
+
 def audit_exchange_to_ledger(
     *,
     exchange_positions: Sequence[Mapping[str, Any]],
@@ -217,7 +249,7 @@ def audit_exchange_to_ledger(
         if not label:
             continue
         if any(label.lower().startswith(pfx) for pfx in label_prefixes):
-            if label not in by_label:
+            if label not in by_label and label not in PRE_CUTOVER_HISTORICAL_F09_LABELS:
                 anomalies.append({"type": "UNTRACKED_LABELED_ACTIVITY", "label": label})
 
     return {

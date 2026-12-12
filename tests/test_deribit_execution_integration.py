@@ -372,6 +372,7 @@ def test_market_order_does_not_fallback_or_retry_after_ioc_failure():
 
 def test_reduce_only_market_method_is_single_shot_and_verified():
     client = DeribitClient.__new__(DeribitClient)
+    client._instrument_cache = {"ETH_USDC-PERPETUAL": {"min_trade_amount": 0.01, "tick_size": 0.05, "contract_size": 1.0}}
     client.get_instrument_name = MagicMock(return_value="ETH_USDC-PERPETUAL")
     client._post = MagicMock(return_value={
         "order": {"order_id": "o1", "order_state": "filled", "filled_amount": 0.01}
@@ -387,6 +388,7 @@ def test_reduce_only_market_method_is_single_shot_and_verified():
 
 def test_reduce_only_market_method_latches_malformed_response():
     client = DeribitClient.__new__(DeribitClient)
+    client._instrument_cache = {"ETH_USDC-PERPETUAL": {"min_trade_amount": 0.01, "tick_size": 0.05, "contract_size": 1.0}}
     client.get_instrument_name = MagicMock(return_value="ETH_USDC-PERPETUAL")
     client._post = MagicMock(return_value={"order": {"order_id": "o1", "order_state": "open"}})
     with pytest.raises(OrderOutcomeUnknown):

@@ -101,7 +101,7 @@ def build_x01_gateway(client: Any, *, account_id: str, owner_id: str, backend_ov
             dsn,
             sslmode=sslmode,
             require_writer_fence=True,
-            initialize_schema=True,
+            initialize_schema=os.getenv("X01_LEDGER_INITIALIZE_SCHEMA", "false").strip().lower() in ("1", "true", "yes"),
         )
         gw = None
         # Total backoff (~135s) intentionally exceeds the 120s lease TTL so REAL_PROCESS_KILL recovers cleanly

@@ -1,0 +1,22 @@
+name: CryptoBot AI - Full Pytest Gate
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+jobs:
+  pytest-full-suite:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - run: pip install -r requirements.txt -r requirements-postgres.txt
+      - name: Run full pytest suite (fail-closed)
+        env:
+          PYTHONPATH: .
+        run: pytest -q

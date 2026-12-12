@@ -3,12 +3,34 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import uuid
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
 
 
 ALLOWED_GATEWAY_PREFIXES = ("f09_", "f09e_", "f09s_", "f09f_")
+APPROVED_CANARY_SPEC_HASHES = frozenset({
+    "9916bc32cd08ccfa90a4f4ddbc2d1be0243dd9992f4505add7be6907590bf2ad",
+})
+
+
+def validate_canary_authorization(
+    *,
+    env: Mapping[str, str] | None = None,
+    spec_hash: str,
+    allowlisted_hashes: Sequence[str] = tuple(APPROVED_CANARY_SPEC_HASHES),
+) -> None:
+    """Enforce that canary execution can only run via manual workflow_dispatch on testnet with an approved spec_hash."""
+    src = env if env is not None else os.environ
+    if str(src.get("DERIBIT_ENVIRONMENT") or "").strip().lower() != "testnet":
+        raise PermissionError("Canary is strictly forbidden outside DERIBIT_ENVIRONMENT=testnet")
+    if str(src.get("GITHUB_EVENT_NAME") or "").strip() != "workflow_dispatch":
+        raise PermissionError("Canary phases require manual GITHUB_EVENT_NAME=workflow_dispatch")
+    if str(src.get("F09_CANARY_WORKFLOW_INPUT") or "").strip().lower() != "true":
+        raise PermissionError("Canary requires explicit F09_CANARY_WORKFLOW_INPUT=true")
+    if not spec_hash or spec_hash not in allowlisted_hashes:
+        raise PermissionError(f"Spec hash {spec_hash!r} is not in allow-listed canary hashes")
 
 
 def make_canary_label(kind: str, side: str, run_tag: str | None = None) -> str:
@@ -23,6 +45,48 @@ def make_canary_label(kind: str, side: str, run_tag: str | None = None) -> str:
     label = f"{prefix_map[kind]}canary_{side_tok}_{tag}"
     assert label.startswith(ALLOWED_GATEWAY_PREFIXES)
     return label
+
+
+def build_canary_candidate(
+    *,
+    instrument: str,
+    side: str,
+    mark_price: float,
+    atr: float,
+    min_lot_size: float,
+    run_tag: str | None = None,
+) -> dict[str, Any]:
+    """Build a synthetic candidate routed through the real F09 entry/sizing path with minimum-lot override."""
+    side_u = side.upper()
+    if side_u not in ("LONG", "SHORT"):
+        raise ValueError("side must be LONG or SHORT")
+    symbol = instrument.split("_")[0] + "USDT"
+    return {
+        "symbol": symbol,
+        "instrument_name": instrument,
+        "direction": side_u,
+        "mainnet_close": float(mark_price),
+        "atr": float(atr),
+        "quantity_override": float(min_lot_size),
+        "is_canary": True,
+        "counts_toward_f09_strategy": False,
+        "entry_label": make_canary_label("entry", side_u.lower(), run_tag),
+        "stop_label": make_canary_label("stop", side_u.lower(), run_tag),
+        "edit_label": make_canary_label("edit", side_u.lower(), run_tag),
+    }
+
+
+def filter_strategy_records(records: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    """Exclude canary-labeled or counts_toward_f09_strategy=False records from strategy/SPRT/CUSUM metrics."""
+    out: list[Mapping[str, Any]] = []
+    for rec in records:
+        if rec.get("counts_toward_f09_strategy") is False or rec.get("is_canary") is True:
+            continue
+        cid = str(rec.get("client_order_id") or rec.get("label") or "").lower()
+        if "_canary_" in cid:
+            continue
+        out.append(rec)
+    return out
 
 
 @dataclass(frozen=True)
@@ -74,8 +138,12 @@ def main() -> int:
         choices=["long-enter", "long-reconcile", "short-enter", "short-reconcile"],
     )
     parser.add_argument("--instrument", default="ETH_USDC-PERPETUAL", choices=["BTC_USDC-PERPETUAL", "ETH_USDC-PERPETUAL"])
+    parser.add_argument("--spec-hash", default=os.getenv("F09_SPEC_HASH", ""))
     parser.add_argument("--dry-plan", action="store_true", help="Print the phase execution plan without placing orders.")
     args = parser.parse_args()
+
+    if not args.dry_plan:
+        validate_canary_authorization(spec_hash=args.spec_hash)
 
     side = "long" if args.phase.startswith("long") else "short"
     plan = {

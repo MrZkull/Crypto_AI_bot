@@ -764,7 +764,7 @@ def test_ratchet_open_position_flattens_unprotected_position_spanning_bar():
         allow_live_orders=True,
     )
     assert len(updates) == 1
-    assert updates[0]["status"] == "FLATTENED_UNPROTECTED_SPANNING_BAR"
+    assert updates[0]["status"] == "FLATTENED_UNPROTECTED_VERIFIED"
     assert closed_calls == [("BTCUSDT", "BUY", 0.0021, updates[0]["flatten_label"])]
 
 

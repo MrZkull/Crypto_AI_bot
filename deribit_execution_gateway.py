@@ -1898,7 +1898,22 @@ class DeribitExecutionGateway:
             if not children or any(child.get("state") not in terminal for child in children):
                 blockers.append(f"exit_children_not_terminal:{parent_id}")
                 continue
-            if self.ledger.active_protection_links(parent_id):
+            active_links = list(self.ledger.active_protection_links(parent_id) or [])
+            if active_links:
+                all_stops_terminal = True
+                for _lnk in active_links:
+                    _p_intent = intent_by_id.get(str(_lnk.get("protective_intent_id") or ""))
+                    if not _p_intent or _p_intent.get("state") not in terminal:
+                        all_stops_terminal = False
+                        break
+                if all_stops_terminal and hasattr(self.ledger, "deactivate_protection_links"):
+                    for _lnk in active_links:
+                        self.ledger.deactivate_protection_links(
+                            protective_intent_id=str(_lnk.get("protective_intent_id")),
+                            **self._lease_kwargs(),
+                        )
+                    active_links = list(self.ledger.active_protection_links(parent_id) or [])
+            if active_links:
                 blockers.append(f"protective_links_still_active:{parent_id}")
                 continue
             evidence = {
