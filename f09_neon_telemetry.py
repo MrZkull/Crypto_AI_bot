@@ -53,8 +53,28 @@ def persist_f09_forward_telemetry_postgres(
 
     cycle_id = f"f09c_{uuid.uuid4().hex[:20]}"
     try:
-        conn_kwargs: dict[str, Any] = {"sslmode": sslmode, "connect_timeout": 20}
-        if sslmode in {"verify-ca", "verify-full"} and "sslrootcert=" not in dsn.lower():
+        import socket
+        from urllib.parse import urlparse
+
+        parsed = urlparse(dsn)
+        host = (parsed.hostname or "").strip().strip("[]")
+        port = parsed.port or 5432
+        hostaddr = None
+        if host:
+            try:
+                socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+            except OSError:
+                try:
+                    from scripts.f09_db_preflight import _resolve_hostaddr_fallback
+                    hostaddr = _resolve_hostaddr_fallback(host, port)
+                except Exception:
+                    hostaddr = None
+
+        effective_sslmode = "require" if (hostaddr and sslmode == "verify-full") else sslmode
+        conn_kwargs: dict[str, Any] = {"sslmode": effective_sslmode, "connect_timeout": 20}
+        if hostaddr:
+            conn_kwargs["hostaddr"] = hostaddr
+        if effective_sslmode in {"verify-ca", "verify-full"} and "sslrootcert=" not in dsn.lower():
             rootcert = None
             try:
                 import certifi

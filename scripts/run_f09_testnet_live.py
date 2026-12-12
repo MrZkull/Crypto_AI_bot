@@ -367,7 +367,7 @@ def evaluate_latest_f09_candidates(
         .rank(ascending=False, method="first")
         .fillna(9999.0)
     )
-    full.drop(columns=["_eligible_dollar_vol_30d"], inplace=True)
+    full = full.drop(columns=["_eligible_dollar_vol_30d"])
 
     latest_rows = (
         full.sort_values("timestamp_ms")
