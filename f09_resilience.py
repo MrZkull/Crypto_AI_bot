@@ -1,4 +1,4 @@
-"""Execution resilience primitives for F09 live/testnet runtime (Batch B)."""
+"""Execution resilience primitives for F09 live/testnet runtime (Batch B & D)."""
 from __future__ import annotations
 
 import random
@@ -10,8 +10,23 @@ from typing import Any, Callable, Mapping, Sequence, TypeVar
 T = TypeVar("T")
 
 
+class RateLimitedError(RuntimeError):
+    """Transient exchange/API rate limit (HTTP 429 / Deribit 10028 too_many_requests)."""
+    code = 10028
+
+
+class EmptyBookError(RuntimeError):
+    """Fatal order-book anomaly: empty bid/ask book (must NOT be retried as rate limit)."""
+    code = 10029
+
+
+class StaleBookError(RuntimeError):
+    """Fatal order-book anomaly: stale order-book timestamp (must NOT be retried as rate limit)."""
+    code = 10030
+
+
 class TokenBucketRateLimiter:
-    """Thread-safe monotonic token bucket for API call pacing."""
+    """Thread-safe monotonic token bucket for read-only API call pacing."""
 
     def __init__(self, rate_per_sec: float = 8.0, burst: int = 12) -> None:
         if rate_per_sec <= 0:
@@ -49,6 +64,10 @@ class TokenBucketRateLimiter:
 
 def is_transient_resilience_error(exc: BaseException) -> bool:
     """Return True only for transient rate-limit, timeout, or lease-contention errors."""
+    if isinstance(exc, (EmptyBookError, StaleBookError)):
+        return False
+    if isinstance(exc, RateLimitedError):
+        return True
     code = getattr(exc, "code", None)
     if code in (10028, 10040, 10041, 429, 502, 503, 504):
         return True
@@ -81,7 +100,7 @@ def retry_with_jitter(
     sleep_fn: Callable[[float], None] = time.sleep,
     rng: random.Random | None = None,
 ) -> T:
-    """Execute an idempotent operation with bounded exponential backoff + full jitter."""
+    """Execute an idempotent read/lease operation with bounded exponential backoff + jitter."""
     if max_attempts < 1:
         raise ValueError("max_attempts must be >= 1")
     rand = rng or random.Random()
@@ -109,6 +128,14 @@ class ProtectionAuditItem:
     stop_order_ids: tuple[str, ...]
 
 
+def extract_position_size(record: Mapping[str, Any]) -> float:
+    """Canonical position-size extractor (single allow-listed reader for size/size_currency)."""
+    val = record.get("size_currency")
+    if val is None:
+        val = record.get("size")
+    return float(val or 0.0)
+
+
 def reconcile_protected_positions(
     positions: Sequence[Mapping[str, Any]],
     open_orders: Sequence[Mapping[str, Any]],
@@ -119,7 +146,7 @@ def reconcile_protected_positions(
     pos_by_inst: dict[str, float] = {}
     for pos in positions:
         inst = str(pos.get("instrument_name") or "").strip()
-        size = float(pos.get("size") or 0.0)
+        size = extract_position_size(pos)
         if inst and abs(size) > tol:
             pos_by_inst[inst] = pos_by_inst.get(inst, 0.0) + size
 

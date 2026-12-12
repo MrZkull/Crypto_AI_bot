@@ -1,12 +1,14 @@
-﻿"""Scoped Neon Postgres query runner (no system network or env changes required)."""
+"""Scoped Neon Postgres read-only query runner (verify-full + certifi + DoH fallback)."""
 from __future__ import annotations
 
 import json
 import os
+import socket
 import sys
 import time
 from urllib.parse import urlparse
 
+import certifi
 import psycopg
 from scripts.f09_db_preflight import _resolve_hostaddr_fallback
 
@@ -19,14 +21,23 @@ LIMIT 15;
 """
 
 
-def run_query(sql: str, retries: int = 3) -> list[dict]:
+def run_query(sql: str, retries: int = 3, *, read_only: bool = True) -> list[dict]:
     dsn = os.environ.get("EXECUTION_LEDGER_DSN", "").strip()
     if not dsn:
         raise RuntimeError("Set EXECUTION_LEDGER_DSN in the current shell before running neon_query.py")
     parsed = urlparse(dsn)
-    hostaddr = _resolve_hostaddr_fallback(parsed.hostname or "", parsed.port or 5432)
+    host = (parsed.hostname or "").strip().strip("[]")
+    port = parsed.port or 5432
+    hostaddr = None
+    if host:
+        try:
+            socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except OSError:
+            hostaddr = _resolve_hostaddr_fallback(host, port)
+
     kwargs: dict = {
-        "sslmode": "require" if hostaddr else "verify-full",
+        "sslmode": "verify-full",
+        "sslrootcert": certifi.where(),
         "connect_timeout": 25,
     }
     if hostaddr:
@@ -36,10 +47,12 @@ def run_query(sql: str, retries: int = 3) -> list[dict]:
     for attempt in range(1, retries + 1):
         try:
             with psycopg.connect(dsn, **kwargs) as conn:
+                conn.read_only = read_only
                 with conn.cursor() as cur:
                     cur.execute(sql)
                     if cur.description is None:
-                        conn.commit()
+                        if not read_only:
+                            conn.commit()
                         return [{"status": cur.statusmessage}]
                     cols = [d.name for d in cur.description]
                     return [dict(zip(cols, row)) for row in cur.fetchall()]
@@ -52,5 +65,5 @@ def run_query(sql: str, retries: int = 3) -> list[dict]:
 
 if __name__ == "__main__":
     query = " ".join(sys.argv[1:]).strip() or DEFAULT_SQL
-    rows = run_query(query)
+    rows = run_query(query, read_only=True)
     print(json.dumps(rows, indent=2, default=str))

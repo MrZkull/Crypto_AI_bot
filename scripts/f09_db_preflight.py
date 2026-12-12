@@ -136,7 +136,8 @@ def check_f09_db_privileges(dsn: str, *, sslmode: str = "verify-full") -> dict:
                 SELECT table_name,
                        has_table_privilege(current_user, 'public.' || table_name, 'SELECT') AS can_select,
                        has_table_privilege(current_user, 'public.' || table_name, 'INSERT') AS can_insert,
-                       has_table_privilege(current_user, 'public.' || table_name, 'UPDATE') AS can_update
+                       has_table_privilege(current_user, 'public.' || table_name, 'UPDATE') AS can_update,
+                       has_table_privilege(current_user, 'public.' || table_name, 'DELETE') AS can_delete
                 FROM information_schema.tables
                 WHERE table_schema = 'public' AND table_name = ANY(%s)
                 ORDER BY table_name;
@@ -144,7 +145,7 @@ def check_f09_db_privileges(dsn: str, *, sslmode: str = "verify-full") -> dict:
                 (all_tables,),
             )
             privs = {
-                str(r[0]): {"select": bool(r[1]), "insert": bool(r[2]), "update": bool(r[3])}
+                str(r[0]): {"select": bool(r[1]), "insert": bool(r[2]), "update": bool(r[3]), "delete": bool(r[4])}
                 for r in cur.fetchall()
             }
 
@@ -161,6 +162,15 @@ def check_f09_db_privileges(dsn: str, *, sslmode: str = "verify-full") -> dict:
             missing.append(f"{tbl}:TABLE_MISSING")
         elif not (p["select"] and p["insert"]):
             missing.append(f"{tbl}:MISSING_INSERT({p})")
+
+    is_owner = role in ("neondb_owner", "postgres")
+    allow_owner = os.getenv("F09_ALLOW_OWNER_ROLE", "false").strip().lower() in ("1", "true", "yes")
+    if is_owner and not allow_owner:
+        missing.append(f"role:{role}:OWNER_ROLE_FORBIDDEN")
+
+    oe_priv = privs.get("order_events")
+    if oe_priv and (oe_priv.get("update") or oe_priv.get("delete")):
+        missing.append(f"order_events:APPEND_ONLY_VIOLATION({oe_priv})")
 
     report = {
         "backend": "postgres",
