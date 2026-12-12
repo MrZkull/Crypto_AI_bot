@@ -96,11 +96,24 @@ def check_f09_db_privileges(dsn: str, *, sslmode: str = "verify-full") -> dict:
     host_hash = hashlib.sha256((parsed.hostname or "").encode("utf-8")).hexdigest()[:12]
     dbname = (parsed.path or "").lstrip("/")
 
-    hostaddr = _resolve_hostaddr_fallback(parsed.hostname or "", parsed.port or 5432)
+    import socket
+
+    native_dns_ok = False
+    host = (parsed.hostname or "").strip().strip("[]")
+    if host:
+        try:
+            socket.getaddrinfo(host, parsed.port or 5432, type=socket.SOCK_STREAM)
+            native_dns_ok = True
+        except OSError:
+            native_dns_ok = False
+
+    hostaddr = None if native_dns_ok else _resolve_hostaddr_fallback(host, parsed.port or 5432)
     effective_sslmode = sslmode
     if hostaddr and os.getenv("EXECUTION_LEDGER_SSLMODE") is None and sslmode == "verify-full":
         effective_sslmode = "require"
     connect_kwargs = {"sslmode": effective_sslmode, "connect_timeout": 30}
+    if effective_sslmode in ("verify-ca", "verify-full") and "sslrootcert=" not in dsn:
+        connect_kwargs["sslrootcert"] = os.getenv("PGSSLROOTCERT", "system")
     if hostaddr:
         connect_kwargs["hostaddr"] = hostaddr
     with psycopg.connect(dsn, **connect_kwargs) as conn:

@@ -55,6 +55,7 @@ jobs:
           EXECUTION_LEDGER_REQUIRE_WRITER_FENCE: "true"
           EXECUTION_LEDGER_INITIALIZE_SCHEMA: "false"
           EXECUTION_LEDGER_SSLMODE: "verify-full"
+          PGSSLROOTCERT: "system"
           DERIBIT_EXECUTION_ACCOUNT_ID: "deribit_testnet_f09"
           F09_IS_PRE_CLOCK: "false"
           EXECUTION_OWNER_ID: "gha-f09-${{ github.run_id }}-${{ github.run_attempt }}"
