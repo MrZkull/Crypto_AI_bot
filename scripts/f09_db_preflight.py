@@ -18,6 +18,8 @@ REQUIRED_APPEND_TABLES = (
     "order_events",
     "execution_mutation_events",
     "f09_decision_audit",
+    "f09_forward_cycles",
+    "f09_forward_symbol_decisions",
 )
 
 
@@ -165,6 +167,7 @@ def check_f09_db_privileges(dsn: str, *, sslmode: str = "verify-full") -> dict:
         "host_sha256_12": host_hash,
         "dbname": dbname,
         "current_user": role,
+        "is_owner_role": role in ("neondb_owner", "postgres"),
         "privileges": privs,
         "missing": missing,
     }

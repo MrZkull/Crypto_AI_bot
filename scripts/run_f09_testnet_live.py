@@ -53,6 +53,7 @@ from f09_neon_telemetry import (
     resolve_commit_sha,
 )
 from deribit_client import DeribitClient, DeribitRPCError, OrderOutcomeUnknown, SYMBOL_MAP
+from f09_resilience import TokenBucketRateLimiter, reconcile_protected_positions, retry_with_jitter
 from deribit_execution_gateway import create_deribit_execution_gateway
 from exchange_environment_guard import validate_deribit_testnet_mutation_environment
 from exchange_reliability import (
@@ -736,6 +737,51 @@ def append_forward_telemetry(path: Path, record: Mapping[str, Any]) -> None:
         fh.write(json.dumps(dict(record), sort_keys=True, default=str) + "\n")
 
 
+def build_protection_audit_summary(client: Any, fallback_positions: Any = None) -> dict[str, Any]:
+    """Run a fail-safe post-cycle position-vs-stop protection audit."""
+    get_open_orders = getattr(client, "get_open_orders", None)
+    if not callable(get_open_orders):
+        return {
+            "status": "SKIPPED_NO_OPEN_ORDERS_METHOD",
+            "total_audited": 0,
+            "protected_count": 0,
+            "anomaly_count": 0,
+            "anomalies": [],
+        }
+    try:
+        limiter = TokenBucketRateLimiter(rate_per_sec=8.0, burst=4)
+        limiter.acquire(1.0)
+        positions = retry_with_jitter(lambda: list(client.get_positions()), max_attempts=3)
+        limiter.acquire(1.0)
+        open_orders = retry_with_jitter(lambda: list(get_open_orders()), max_attempts=3)
+        items = reconcile_protected_positions(positions, open_orders)
+        anomalies = [i for i in items if i.status != "PROTECTED"]
+        return {
+            "status": "OK" if not anomalies else "ANOMALIES_DETECTED",
+            "total_audited": len(items),
+            "protected_count": sum(1 for i in items if i.status == "PROTECTED"),
+            "anomaly_count": len(anomalies),
+            "anomalies": [
+                {
+                    "instrument_name": i.instrument_name,
+                    "position_size": i.position_size,
+                    "protected_size": i.protected_size,
+                    "status": i.status,
+                    "stop_order_ids": list(i.stop_order_ids),
+                }
+                for i in anomalies
+            ],
+        }
+    except Exception as exc:
+        return {
+            "status": f"AUDIT_ERROR:{type(exc).__name__}",
+            "total_audited": len(fallback_positions or []),
+            "protected_count": 0,
+            "anomaly_count": 0,
+            "anomalies": [],
+        }
+
+
 def summarize_f09_forward_telemetry(path: Path) -> dict[str, Any]:
     """Summarize live Testnet forward performance metrics for Stage 8 -> Stage 9 promotion."""
     if not path.is_file():
@@ -858,7 +904,7 @@ def execute_f09_testnet_cycle(
         source="deribit_testnet_account_summaries",
     )
 
-    all_positions = list(client.get_positions())
+    all_positions = retry_with_jitter(lambda: list(client.get_positions()), max_attempts=3)
     active_open_all = [
         p for p in all_positions
         if abs(float(p.get("size", 0) or 0)) > 0
@@ -1251,6 +1297,7 @@ def execute_f09_testnet_cycle(
         "candidates_evaluated": len(candidates),
         "planned_orders": planned,
         "executed_entries": executed,
+        "protection_audit_summary": build_protection_audit_summary(client, all_positions),
         "symbol_decisions": symbol_decisions,
     }
     if telemetry_path is not None:
