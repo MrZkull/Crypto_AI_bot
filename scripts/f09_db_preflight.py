@@ -113,7 +113,14 @@ def check_f09_db_privileges(dsn: str, *, sslmode: str = "verify-full") -> dict:
         effective_sslmode = "require"
     connect_kwargs = {"sslmode": effective_sslmode, "connect_timeout": 30}
     if effective_sslmode in ("verify-ca", "verify-full") and "sslrootcert=" not in dsn:
-        connect_kwargs["sslrootcert"] = os.getenv("PGSSLROOTCERT", "system")
+        ca_bundle = os.getenv("PGSSLROOTCERT", "").strip()
+        if not ca_bundle:
+            try:
+                import certifi
+                ca_bundle = certifi.where()
+            except Exception:
+                ca_bundle = "system"
+        connect_kwargs["sslrootcert"] = ca_bundle
     if hostaddr:
         connect_kwargs["hostaddr"] = hostaddr
     with psycopg.connect(dsn, **connect_kwargs) as conn:
