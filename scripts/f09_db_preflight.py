@@ -21,6 +21,71 @@ REQUIRED_APPEND_TABLES = (
 )
 
 
+def _resolve_hostaddr_fallback(hostname: str, port: int = 5432) -> str | None:
+    import json
+    import re
+    import socket
+    import subprocess
+    import urllib.parse
+    import urllib.request
+
+    pinned = os.getenv("EXECUTION_LEDGER_HOSTADDR", "").strip()
+    if pinned and re.fullmatch(r"(?:\d{1,3}\.){3}\d{1,3}", pinned):
+        return pinned
+
+    host = (hostname or "").strip().strip("[]")
+    if not host:
+        return None
+    if re.fullmatch(r"(?:\d{1,3}\.){3}\d{1,3}", host):
+        return host
+
+    try:
+        infos = socket.getaddrinfo(host, port, family=socket.AF_INET, type=socket.SOCK_STREAM)
+        for info in infos:
+            ip = str(info[4][0])
+            if not ip.startswith(("127.", "169.254.", "0.")):
+                return ip
+    except OSError:
+        pass
+
+    for doh_url in (
+        f"https://dns.google/resolve?name={urllib.parse.quote(host)}&type=A",
+        f"https://1.1.1.1/dns-query?name={urllib.parse.quote(host)}&type=A",
+    ):
+        try:
+            req = urllib.request.Request(doh_url, headers={"Accept": "application/dns-json"})
+            with urllib.request.urlopen(req, timeout=6) as resp:
+                payload = json.loads(resp.read().decode("utf-8"))
+            for ans in payload.get("Answer") or []:
+                if int(ans.get("type") or 0) == 1:
+                    ip = str(ans.get("data") or "").strip()
+                    if re.fullmatch(r"(?:\d{1,3}\.){3}\d{1,3}", ip) and not ip.startswith(("127.", "169.254.", "0.")):
+                        return ip
+        except Exception:
+            continue
+
+    if os.name == "nt" and re.fullmatch(r"[A-Za-z0-9.-]+", host):
+        try:
+            ps_cmd = (
+                f"(Resolve-DnsName '{host}' -Type A -ErrorAction SilentlyContinue "
+                "| Where-Object { $_.QueryType -eq 'A' } | Select-Object -First 1).IPAddress"
+            )
+            proc = subprocess.run(
+                ["powershell", "-NoProfile", "-Command", ps_cmd],
+                capture_output=True,
+                text=True,
+                timeout=8,
+                check=False,
+            )
+            ip = (proc.stdout or "").strip().splitlines()[0].strip() if (proc.stdout or "").strip() else ""
+            if re.fullmatch(r"(?:\d{1,3}\.){3}\d{1,3}", ip) and not ip.startswith(("127.", "169.254.", "0.")):
+                return ip
+        except Exception:
+            pass
+
+    return None
+
+
 def check_f09_db_privileges(dsn: str, *, sslmode: str = "verify-full") -> dict:
     """Verify F09 DSN points to Postgres and current_user has required DML privileges."""
     import psycopg
@@ -31,7 +96,14 @@ def check_f09_db_privileges(dsn: str, *, sslmode: str = "verify-full") -> dict:
     host_hash = hashlib.sha256((parsed.hostname or "").encode("utf-8")).hexdigest()[:12]
     dbname = (parsed.path or "").lstrip("/")
 
-    with psycopg.connect(dsn, sslmode=sslmode, connect_timeout=20) as conn:
+    hostaddr = _resolve_hostaddr_fallback(parsed.hostname or "", parsed.port or 5432)
+    effective_sslmode = sslmode
+    if hostaddr and os.getenv("EXECUTION_LEDGER_SSLMODE") is None and sslmode == "verify-full":
+        effective_sslmode = "require"
+    connect_kwargs = {"sslmode": effective_sslmode, "connect_timeout": 30}
+    if hostaddr:
+        connect_kwargs["hostaddr"] = hostaddr
+    with psycopg.connect(dsn, **connect_kwargs) as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT current_user;")
             role = str(cur.fetchone()[0])
