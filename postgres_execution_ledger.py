@@ -1127,7 +1127,57 @@ class PostgresExecutionLedger:
                 cur.execute('SELECT * FROM execution_exit_links WHERE exit_intent_id=%s FOR UPDATE', (str(exit_intent_id),))
                 link = cur.fetchone()
                 if link is None:
-                    return None
+                    cur.execute(
+                        'SELECT * FROM execution_protection_links WHERE protective_intent_id=%s AND active=TRUE FOR UPDATE',
+                        (str(exit_intent_id),),
+                    )
+                    prot_link = cur.fetchone()
+                    if prot_link is None:
+                        return None
+                    cur.execute('SELECT filled_quantity FROM order_intents WHERE intent_id=%s FOR UPDATE', (str(exit_intent_id),))
+                    child = cur.fetchone()
+                    cur.execute('SELECT * FROM order_intents WHERE intent_id=%s FOR UPDATE', (str(prot_link['parent_intent_id']),))
+                    parent = cur.fetchone()
+                    if child is None or parent is None:
+                        raise ReliabilityError('Protective stop allocation references a missing durable intent')
+                    if cumulative > Decimal(child['filled_quantity']):
+                        raise ProtectionInvariantError('Allocated protective fill exceeds durable stop fill')
+                    raw_pm = prot_link.get('payload_json') or '{}'
+                    p_meta = json.loads(raw_pm) if isinstance(raw_pm, str) else dict(raw_pm)
+                    applied = Decimal(str(p_meta.get('applied_filled_quantity', '0')))
+                    if cumulative < applied:
+                        raise ProtectionInvariantError('Cumulative protective stop fill regressed')
+                    delta = cumulative - applied
+                    if delta == 0:
+                        return dict(parent)
+                    required = Decimal(parent['required_protection_quantity'])
+                    if required <= 0 or delta > required:
+                        raise ProtectionInvariantError('Protective stop fill exceeds remaining parent exposure')
+                    remaining = required - delta
+                    next_state = 'UNVERIFIED_FLAT' if remaining == 0 else 'PROTECTED'
+                    next_active = False if remaining == 0 else True
+                    p_meta['applied_filled_quantity'] = str(cumulative)
+                    cur.execute(
+                        'UPDATE execution_protection_links SET active=%s, payload_json=%s, updated_at=%s WHERE parent_intent_id=%s AND protective_intent_id=%s',
+                        (next_active, json.dumps(p_meta), now, str(prot_link['parent_intent_id']), str(exit_intent_id)),
+                    )
+                    cur.execute(
+                        'UPDATE order_intents SET required_protection_quantity=%s, protection_state=%s, updated_at=%s WHERE intent_id=%s',
+                        (str(remaining), next_state, now, str(prot_link['parent_intent_id'])),
+                    )
+                    ev_payload = dict(payload or {})
+                    ev_payload.update({
+                        'protective_intent_id': str(exit_intent_id),
+                        'fill_delta': str(delta),
+                        'cumulative_protective_fill': str(cumulative),
+                        'remaining_protection_quantity': str(remaining),
+                        'protection_state': next_state,
+                    })
+                    cur.execute('INSERT INTO order_events(intent_id,state,event_type,payload_json,created_at) VALUES(%s,%s,%s,%s,%s)', (str(prot_link['parent_intent_id']), parent['state'], 'PROTECTIVE_STOP_FILL_APPLIED', json.dumps(ev_payload), now))
+                    cur.execute('SELECT * FROM order_intents WHERE intent_id=%s', (str(prot_link['parent_intent_id']),))
+                    updated_parent = cur.fetchone()
+                    self._assert_writer_fence(cur, writer_fence)
+                    return dict(updated_parent)
                 cur.execute('SELECT filled_quantity FROM order_intents WHERE intent_id=%s FOR UPDATE', (str(exit_intent_id),))
                 child = cur.fetchone()
                 cur.execute('SELECT * FROM order_intents WHERE intent_id=%s FOR UPDATE', (str(link['parent_intent_id']),))
@@ -1242,6 +1292,21 @@ class PostgresExecutionLedger:
                 self._assert_writer_fence(cur, writer_fence)
                 return summary
 
+    def protected_entry_intents(
+        self, *, exchange: str, environment: str, account_id: str
+    ) -> list[dict]:
+        """Return active PROTECTED non-reduce-only entry intents with open protection requirements."""
+        query = """SELECT * FROM order_intents
+            WHERE exchange=%s AND environment=%s AND account_id=%s
+              AND reduce_only=FALSE
+              AND protection_state='PROTECTED'
+              AND CAST(required_protection_quantity AS NUMERIC) > 0
+            ORDER BY created_at"""
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(query, (str(exchange).upper(), str(environment).lower(), str(account_id)))
+                return [dict(row) for row in cur.fetchall()]
+
     def active_protection_links(self, parent_intent_id: str, *, writer_fence: Optional[WriterFence]=None) -> list[dict]:
         with self._connect() as conn:
             with conn.cursor() as cur:
@@ -1299,6 +1364,9 @@ class PostgresExecutionLedger:
                             for t in (p.get(k) or []):
                                 if t:
                                     tids.add(str(t))
+                        for nt in (p.get("new_trades") or []):
+                            if isinstance(nt, Mapping) and nt.get("trade_id"):
+                                tids.add(str(nt["trade_id"]))
                         if p.get("order_id"):
                             oids.add(str(p["order_id"]))
         return tids, oids, labels

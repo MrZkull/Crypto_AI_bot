@@ -655,7 +655,7 @@ class DeribitExecutionGateway:
             return
         state = str(order.get("order_state") or "").strip().lower()
         state_map = {
-            "open": "open", "new": "open", "untriggered": "open",
+            "open": "open", "new": "open", "untriggered": "open", "speed_bumped": "open",
             "partially_filled": "partially_filled", "filled": "filled",
             "cancelled": "cancelled", "canceled": "cancelled",
             "expired": "cancelled", "closed": "cancelled",
@@ -727,20 +727,23 @@ class DeribitExecutionGateway:
                     payload={"exchange_order_state": state}, **self._lease_kwargs(),
                 )
                 intent = self.ledger.get_intent(intent["intent_id"])
+        refreshed = self.ledger.get_intent(intent["intent_id"])
+        if Decimal(str(refreshed.get("filled_quantity", "0"))) > 0:
+            self._apply_exit_fill_if_linked(intent["intent_id"])
         if status in {"filled", "cancelled", "rejected"}:
             parents = self.ledger.active_protection_parent_ids(
                 intent["intent_id"]
             )
             for parent_id in parents:
+                p_cur = self.ledger.get_intent(parent_id)
+                if p_cur and Decimal(str(p_cur.get("required_protection_quantity") or "0")) <= 0:
+                    continue
                 self.ledger.mark_unprotected(
                     parent_id,
                     payload={"reason": "protective_order_no_longer_resting", "protective_order_id": order_id, "exchange_order_state": state},
                     **self._lease_kwargs(),
                 )
                 self.ledger.deactivate_protection_links(intent["intent_id"], **self._lease_kwargs())
-        refreshed = self.ledger.get_intent(intent["intent_id"])
-        if Decimal(str(refreshed.get("filled_quantity", "0"))) > 0:
-            self._apply_exit_fill_if_linked(intent["intent_id"])
 
     def reconcile_unresolved_intents(
         self,
@@ -757,11 +760,64 @@ class DeribitExecutionGateway:
         if not hasattr(self, "halted_instruments"):
             self.halted_instruments: set[str] = set()
         snap1_ts = time.time()
-        unresolved = self.ledger.unresolved_intents(
-            exchange=self.exchange,
-            environment=self.environment,
-            account_id=self.account_id,
+        # Stage 2 Batch A: Poll linked protective children of active PROTECTED parents first
+        # so native stop/TP fills ingest verified trades and close the parent to FLAT_VERIFIED.
+        prot_parents: list[dict] = []
+        if hasattr(self.ledger, "protected_entry_intents") and hasattr(self.ledger, "active_protection_links"):
+            try:
+                prot_parents = list(
+                    self.ledger.protected_entry_intents(
+                        exchange=self.exchange,
+                        environment=self.environment,
+                        account_id=self.account_id,
+                    )
+                    or []
+                )
+            except Exception:
+                prot_parents = []
+            for p_ent in prot_parents:
+                pid = str(p_ent.get("intent_id") or "")
+                if not pid:
+                    continue
+                try:
+                    links = list(self.ledger.active_protection_links(pid) or [])
+                except Exception:
+                    links = []
+                for lnk in links:
+                    child_iid = str(lnk.get("protective_intent_id") or lnk.get("child_intent_id") or "")
+                    if not child_iid:
+                        continue
+                    child_intent = self.ledger.get_intent(child_iid)
+                    child_oid = str((child_intent or {}).get("exchange_order_id") or "").strip()
+                    if not child_oid or not hasattr(client, "get_order"):
+                        continue
+                    try:
+                        if not dry_run:
+                            self._renew()
+                        raw_snap = client.get_order(child_oid)
+                        snap = raw_snap.get("order", raw_snap) if isinstance(raw_snap, Mapping) and isinstance(raw_snap.get("order"), Mapping) else raw_snap
+                        if isinstance(snap, Mapping) and str(snap.get("order_state") or "").lower() != "not_found":
+                            self.observe_order_state(snap, client=client)
+                    except Exception as exc:
+                        log.warning("PROTECTED child poll skipped for %s (%s)", child_oid, type(exc).__name__)
+
+        unresolved = list(
+            self.ledger.unresolved_intents(
+                exchange=self.exchange,
+                environment=self.environment,
+                account_id=self.account_id,
+            )
+            or []
         )
+        seen_ids = {str(u.get("intent_id") or "") for u in unresolved}
+        for p_ent in prot_parents:
+            pid = str(p_ent.get("intent_id") or "")
+            if not pid or pid in seen_ids:
+                continue
+            fresh_p = self.ledger.get_intent(pid)
+            if fresh_p and Decimal(str(fresh_p.get("required_protection_quantity") or "0")) <= 0:
+                unresolved.append(fresh_p)
+                seen_ids.add(pid)
         if not unresolved:
             return []
         try:
@@ -770,6 +826,7 @@ class DeribitExecutionGateway:
         except Exception as exc:
             log.warning("Startup reconcile HOLD: initial exchange snapshot failed (%s)", type(exc).__name__)
             return []
+
         consumed_trade_ids: set[str] = set()
         results: list[dict] = []
         for intent in unresolved:
@@ -828,7 +885,7 @@ class DeribitExecutionGateway:
                     if (
                         not bool(res.get("reduce_only"))
                         and str(res.get("state") or "") == OrderState.FILLED.value
-                        and str(res.get("protection_state") or "") not in {"PROTECTED", "FLAT_VERIFIED", "FLAT_UNEXPLAINED"}
+                        and (str(res.get("protection_state") or "") not in {"PROTECTED", "FLAT_VERIFIED", "FLAT_UNEXPLAINED"} or Decimal(str(res.get("required_protection_quantity") or "0")) <= 0)
                         and not inst_open
                         and not inst_pos
                     ):
@@ -892,6 +949,20 @@ class DeribitExecutionGateway:
                             )
 
                         req_qty = Decimal(str(res.get("required_protection_quantity") or "0"))
+                        if req_qty <= 0 and str(res.get("protection_state") or "") == "UNVERIFIED_FLAT":
+                            ev = dict(base_flat_evidence)
+                            ev.update({
+                                "unresolved_order_intents_empty": True,
+                                "unresolved_child_intents_empty": True,
+                                "reason": "linked_protective_or_exit_fill_verified",
+                            })
+                            res = self.ledger.mark_flat_verified(
+                                intent["intent_id"],
+                                evidence=ev,
+                                **self._lease_kwargs(),
+                            )
+                            results.append(res)
+                            continue
                         if req_qty > 0 and callable(getattr(client, "get_user_trades_by_instrument_and_time", None)):
                             created_raw = float(res.get("created_at") or intent.get("created_at") or 0.0)
                             start_ms = max(0, (int(created_raw * 1000) if created_raw < 1e11 else int(created_raw)) - 5000)
@@ -927,17 +998,57 @@ class DeribitExecutionGateway:
                             opp_side = "SELL" if entry_side == "BUY" else "BUY"
                             entry_signed = req_qty if entry_side == "BUY" else -req_qty
 
+                            # Stage 2 Batch A: Count fills from exit/stop orders linked to THIS parent
+                            # as closing evidence instead of dropping them as claimed by the ledger.
+                            linked_exit_oids: set[str] = set()
+                            linked_exit_labels: set[str] = set()
+                            if hasattr(self.ledger, "active_protection_links"):
+                                try:
+                                    for _lnk in (self.ledger.active_protection_links(str(res.get("intent_id") or "")) or []):
+                                        _ciid = str(_lnk.get("protective_intent_id") or _lnk.get("child_intent_id") or "")
+                                        _cint = self.ledger.get_intent(_ciid) if _ciid else None
+                                        if _cint:
+                                            if _cint.get("exchange_order_id"):
+                                                linked_exit_oids.add(str(_cint["exchange_order_id"]))
+                                            if _cint.get("client_order_id"):
+                                                linked_exit_labels.add(str(_cint["client_order_id"]))
+                                except Exception:
+                                    pass
+                            # Also observe linked reduce-only children on the exchange if present
+                            for _loid in list(linked_exit_oids):
+                                if hasattr(client, "get_order"):
+                                    try:
+                                        _rs = client.get_order(_loid)
+                                        _sn = _rs.get("order", _rs) if isinstance(_rs, Mapping) and isinstance(_rs.get("order"), Mapping) else _rs
+                                        if isinstance(_sn, Mapping) and str(_sn.get("order_state") or "").lower() != "not_found":
+                                            self.observe_order_state(_sn, client=client)
+                                    except Exception:
+                                        pass
+                            refreshed_parent = self.ledger.get_intent(str(res.get("intent_id") or ""))
+                            if refreshed_parent and str(refreshed_parent.get("protection_state") or "") == "FLAT_VERIFIED":
+                                results.append(refreshed_parent)
+                                continue
+
+                            entry_oid = str(res.get("exchange_order_id") or "").strip()
+                            entry_lbl = str(res.get("client_order_id") or "").strip()
                             unclaimed_trades = []
                             for tr in raw_trades:
                                 tid = str(tr.get("trade_id") or "").strip()
                                 oid = str(tr.get("order_id") or "").strip()
                                 lbl = str(tr.get("label") or "").strip()
-                                if not tid or tid in all_claimed_tids:
+                                if not tid or tid in consumed_trade_ids:
                                     continue
-                                if oid and oid in claimed_oids:
+                                # Never double-count the parent's own entry order fills
+                                if (entry_oid and oid == entry_oid) or (entry_lbl and lbl == entry_lbl):
                                     continue
-                                if lbl and lbl in claimed_labels:
-                                    continue
+                                is_linked_exit = (oid and oid in linked_exit_oids) or (lbl and lbl in linked_exit_labels)
+                                if not is_linked_exit:
+                                    if tid in all_claimed_tids:
+                                        continue
+                                    if oid and oid in claimed_oids:
+                                        continue
+                                    if lbl and lbl in claimed_labels:
+                                        continue
                                 unclaimed_trades.append(tr)
 
                             # Item 1: Signed net-position check on unclaimed trades since entry
@@ -1192,7 +1303,7 @@ class DeribitExecutionGateway:
         row = candidates[0]
         exchange_state = str(row.get("order_state") or "").strip().lower()
         status_map = {
-            "open": "open", "new": "open", "untriggered": "open",
+            "open": "open", "new": "open", "untriggered": "open", "speed_bumped": "open",
             "partially_filled": "partially_filled", "filled": "filled",
             "cancelled": "cancelled", "canceled": "cancelled",
             "expired": "cancelled", "closed": "cancelled",
@@ -1257,11 +1368,34 @@ class DeribitExecutionGateway:
             response = submit()
         except Exception as exc:
             err_txt = f"{getattr(exc, 'code', '')} {exc}".lower()
+            exc_code = getattr(exc, "code", None)
             is_11044 = (
                 path == "/private/cancel"
-                and type(exc).__name__ == "DeribitRPCError"
-                and ("11044" in err_txt or "not_open_order" in err_txt)
+                and isinstance(exc, Exception)
+                and (str(exc_code) == '11044' or "not_open_order" in err_txt)
             )
+            is_edit_11030 = (
+                path == "/private/edit"
+                and (str(exc_code) == '11030' or "other_reject" in err_txt or "speed_bumped" in err_txt)
+                and bool(body.get("order_id"))
+            )
+            if is_edit_11030:
+                oid_str = str(body["order_id"])
+                client_ref = getattr(self, "_client", None)
+                if client_ref is not None and hasattr(client_ref, "get_order"):
+                    try:
+                        raw_snap = client_ref.get_order(oid_str)
+                        order_snap = raw_snap.get("order", raw_snap) if isinstance(raw_snap, Mapping) and isinstance(raw_snap.get("order"), Mapping) else raw_snap
+                        if (
+                            isinstance(order_snap, Mapping)
+                            and str(order_snap.get("order_state") or "").lower() in {"open", "untriggered"}
+                            and float(order_snap.get("trigger_price") or 0.0) > 0.0
+                            and float(order_snap.get("amount") or 0.0) > 0.0
+                        ):
+                            self.observe_order_state(order_snap, client=client_ref)
+                            self.reverify_protective_stop_after_edit(client_ref, order_snap)
+                    except Exception:
+                        pass
             if is_11044 and body.get("order_id"):
                 oid_str = str(body["order_id"])
                 resolved_payload: dict[str, Any] = {"resolved_via_11044": True, "order_id": oid_str}
@@ -1330,12 +1464,23 @@ class DeribitExecutionGateway:
                 payload={"response_type": type(response).__name__}, **self._lease_kwargs(),
             )
             if path == "/private/cancel" and body.get("order_id"):
-                protective = self.ledger.get_intent_by_exchange_order_id(str(body["order_id"]))
+                oid_str = str(body["order_id"])
+                client_ref = getattr(self, "_client", None)
+                post_cancel_snap = None
+                if client_ref is not None and hasattr(client_ref, "get_order"):
+                    try:
+                        raw_snap = client_ref.get_order(oid_str)
+                        post_cancel_snap = raw_snap.get("order", raw_snap) if isinstance(raw_snap, Mapping) and isinstance(raw_snap.get("order"), Mapping) else raw_snap
+                        if isinstance(post_cancel_snap, Mapping) and str(post_cancel_snap.get("order_state") or "").lower() != "not_found":
+                            self.observe_order_state(post_cancel_snap, client=client_ref)
+                    except Exception:
+                        post_cancel_snap = None
+                protective = self.ledger.get_intent_by_exchange_order_id(oid_str)
                 if protective is not None:
                     self.ledger.deactivate_protection_links(
                         protective["intent_id"], **self._lease_kwargs()
                     )
-                    resp_order = response.get("order", response) if isinstance(response, Mapping) else {}
+                    resp_order = post_cancel_snap if isinstance(post_cancel_snap, Mapping) else (response.get("order", response) if isinstance(response, Mapping) else {})
                     resp_state = str((resp_order or {}).get("order_state") or "").strip().lower()
                     cur_state = str(protective.get("state") or "")
                     if resp_state != "filled" and cur_state not in {
@@ -1347,7 +1492,7 @@ class DeribitExecutionGateway:
                             protective["intent_id"],
                             OrderState.CANCELLED,
                             event_type="CONTROL_CANCEL_ACKNOWLEDGED",
-                            payload={"rpc_method": path, "order_id": str(body["order_id"])},
+                            payload={"rpc_method": path, "order_id": oid_str},
                             writer_fence=self.coordinator.writer_fence,
                         )
             elif path == "/private/cancel_all":
