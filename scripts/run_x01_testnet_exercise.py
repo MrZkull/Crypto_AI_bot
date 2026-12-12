@@ -399,21 +399,6 @@ def _persist_x01_neon(dsn: str, record: Mapping[str, Any]) -> bool:
         payload_str = json.dumps(dict(record), sort_keys=True, default=str)
         with psycopg.connect(dsn, **conn_kwargs) as conn:
             with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS x01_exercise_runs (
-                        id BIGSERIAL PRIMARY KEY,
-                        created_at_utc TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                        account_id TEXT NOT NULL,
-                        cycle_index BIGINT NOT NULL,
-                        mode TEXT NOT NULL,
-                        chaos_mode TEXT NOT NULL,
-                        status TEXT NOT NULL,
-                        halt_required BOOLEAN NOT NULL DEFAULT FALSE,
-                        payload_json JSONB NOT NULL
-                    )
-                    """
-                )
                 try:
                     cur.execute(
                         """
