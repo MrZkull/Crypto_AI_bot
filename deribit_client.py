@@ -39,6 +39,38 @@ class DeribitRPCError(RuntimeError):
         super().__init__(f"Deribit RPC {self.method} failed (code={self.code}): {redact_sensitive_text(message)}")
 
 
+
+class BelowMinimumOrderAmount(ValueError):
+    """Raised when a quantized order amount falls below the venue minimum step."""
+
+
+class DeribitRateLimitError(DeribitRPCError):
+    """Structured Deribit 10028 (too_many_requests) rate-limit exception."""
+
+
+class _MarketDataTokenBucket:
+    """Thread-safe client-side token bucket (1 req/s, burst 5) for shared Deribit market reads."""
+
+    def __init__(self, rate_per_sec: float = 1.0, burst: float = 5.0) -> None:
+        self._rate = float(rate_per_sec)
+        self._burst = float(burst)
+        self._tokens = float(burst)
+        self._last = time.monotonic()
+        self._lock = threading.Lock()
+
+    def acquire(self) -> None:
+        while True:
+            with self._lock:
+                now = time.monotonic()
+                elapsed = max(0.0, now - self._last)
+                self._tokens = min(self._burst, self._tokens + elapsed * self._rate)
+                self._last = now
+                if self._tokens >= 1.0:
+                    self._tokens -= 1.0
+                    return
+                wait_s = (1.0 - self._tokens) / max(self._rate, 1e-6)
+            time.sleep(min(wait_s, 1.0))
+
 class OrderOutcomeUnknown(RuntimeError):
     """A submit/cancel response was lost or malformed; never blind-retry."""
 
@@ -270,6 +302,8 @@ class DeribitClient:
         if error is not None:
             code = error.get("code", "") if isinstance(error, dict) else ""
             message = error.get("message", "request failed") if isinstance(error, dict) else "request failed"
+            if code == 10028:
+                raise DeribitRateLimitError(method, code, message)
             raise DeribitRPCError(method, code, message)
         if status >= 400:
             raise DeribitRPCError(method, status, f"HTTP status {status}")
@@ -505,12 +539,41 @@ class DeribitClient:
         breaker.record_success()
         return result
 
+    _RATE_LIMITED_MARKET_PATHS = frozenset({
+        "/public/ticker",
+        "/public/get_order_book",
+        "/public/get_order_book_by_instrument_id",
+    })
+
     def _get(self, path: str, params: dict = None) -> dict:
         # Prevent a mutating method from being smuggled through a read wrapper,
         # including when the client has Testnet write permission.
         if path in self._mutating_methods():
             raise PermissionError("Mutating Deribit method cannot be called through _get")
+        if path in self._RATE_LIMITED_MARKET_PATHS:
+            bucket = getattr(self, "_market_data_bucket", None)
+            if bucket is None:
+                bucket = _MarketDataTokenBucket(rate_per_sec=1.0, burst=5.0)
+                self._market_data_bucket = bucket
+            bucket.acquire()
         return self._request(path, params=params)
+
+    def get_book_summary_by_currency(self, currency: str = "USDC", kind: str = "future", *, cache_ttl_s: float = 5.0) -> list[dict]:
+        """Fetch batched instrument summaries outside the 1 req/s ticker/order-book bucket."""
+        key = (str(currency).upper(), str(kind).lower())
+        cache = getattr(self, "_book_summary_cache", None)
+        if cache is None:
+            cache = {}
+            self._book_summary_cache = cache
+        now = time.monotonic()
+        if cache_ttl_s > 0 and key in cache:
+            ts, rows = cache[key]
+            if (now - ts) <= cache_ttl_s:
+                return list(rows)
+        res = self._get("/public/get_book_summary_by_currency", {"currency": key[0], "kind": key[1]})
+        rows = [dict(r) for r in (res or []) if isinstance(r, dict)]
+        cache[key] = (now, rows)
+        return list(rows)
 
 
     @property
@@ -982,6 +1045,13 @@ class DeribitClient:
             if is_wide:
                 log.warning(f"  ⚠️ Wide spread on {symbol}: {spread_pct*100:.3f}% (bid={best_bid}, ask={best_ask})")
             return {"best_bid": best_bid, "best_ask": best_ask, "spread_pct": spread_pct, "is_wide": is_wide}
+        except DeribitRateLimitError:
+            raise
+        except DeribitRPCError as e:
+            if getattr(e, "code", None) == 10028:
+                raise DeribitRateLimitError(getattr(e, "method", "/public/get_order_book"), 10028, str(e)) from e
+            log.warning(f"  order book {symbol}: {e}")
+            return {"best_bid": 0.0, "best_ask": 0.0, "spread_pct": 999.0, "is_wide": True}
         except Exception as e:
             log.warning(f"  order book {symbol}: {e}")
             return {"best_bid": 0.0, "best_ask": 0.0, "spread_pct": 999.0, "is_wide": True}
@@ -1322,10 +1392,11 @@ class DeribitClient:
         if hasattr(self, "round_amount"):
             try:
                 rounded = float(self.round_amount(symbol, amount))
-                if math.isfinite(rounded) and rounded > 0:
-                    amount = rounded
-            except Exception:
-                pass
+            except Exception as exc:
+                raise BelowMinimumOrderAmount(f"Failed to quantize reduce-only amount {amount} for {symbol}: {exc}") from exc
+            if not math.isfinite(rounded) or rounded <= 0:
+                raise BelowMinimumOrderAmount(f"Reduce-only amount {amount} for {symbol} rounded to {rounded} (below venue step)")
+            amount = rounded
         label = str(client_label or f"bot_flat_{uuid.uuid4().hex[:20]}").strip()
         if not label or len(label) > 64 or any(ord(ch) < 33 or ord(ch) > 126 for ch in label):
             raise ValueError("Order label must be 1-64 printable non-space ASCII characters")
@@ -1847,10 +1918,10 @@ class DeribitClient:
             # Deribit documents order-not-found codes across API generations.
             # Only explicit order-not-found responses are terminal; network,
             # auth and generic lookup failures remain unknown.
+            err_code = getattr(exc, "code", None)
             is_order_not_found = (
-                "order_not_found" in message
-                or "11000" in message
-                or "10004" in message
+                str(err_code) in {'11000', '10004'}
+                or "order_not_found" in message
             )
             if is_order_not_found:
                 return {"order_state": "not_found", "order_id": str(order_id)}
@@ -1982,7 +2053,7 @@ class DeribitClient:
             if str(snapshot.get('label') or '') != label:
                 raise ProtectiveOrderVerificationError('Existing stop client label changed')
             state_name = str(snapshot.get('order_state') or '').lower()
-            if state_name not in {'open', 'untriggered'}:
+            if state_name not in {'open', 'untriggered', 'speed_bumped'}:
                 raise ProtectiveOrderVerificationError(f"Existing stop is no longer resting (state={state_name or 'missing'})")
             try:
                 trigger = float(snapshot.get('trigger_price'))
@@ -2011,7 +2082,19 @@ class DeribitClient:
         body = {'order_id': oid, 'amount': before_amount, 'trigger_price': target_trigger, 'reduce_only': True}
         try:
             response = self._post('/private/edit', body)
-        except (DeribitRPCError, OrderOutcomeUnknown):
+        except DeribitRPCError as exc:
+            if str(getattr(exc, 'code', getattr(exc, 'error_code', ''))) == '11030':
+                # Dec 8 2026 Deribit speed-bump reject: read order state first (never blind sleep);
+                # retry once only if the stop still rests unchanged at expected_trigger.
+                try:
+                    recheck = self.get_order(oid)
+                    validate_snapshot(recheck, expected_trigger_price=expected_trigger, before=before)
+                except Exception:
+                    raise exc
+                response = self._post('/private/edit', body)
+            else:
+                raise
+        except OrderOutcomeUnknown:
             raise
         except Exception as exc:
             raise OrderOutcomeUnknown(f'Stop edit outcome is unknown ({type(exc).__name__}); reconcile the existing order ID') from None
