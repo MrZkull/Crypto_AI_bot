@@ -739,7 +739,7 @@ def append_forward_telemetry(path: Path, record: Mapping[str, Any]) -> None:
 
 def build_protection_audit_summary(client: Any, fallback_positions: Any = None) -> dict[str, Any]:
     """Run a fail-safe post-cycle position-vs-stop protection audit."""
-    get_open_orders = getattr(client, "get_open_orders", None)
+    get_open_orders = getattr(client, "get_all_open_orders", None) or getattr(client, "get_open_orders", None)
     if not callable(get_open_orders):
         return {
             "status": "SKIPPED_NO_OPEN_ORDERS_METHOD",
@@ -972,7 +972,10 @@ def execute_f09_testnet_cycle(
     should_enforce_daily_risk = (
         bool(enforce_daily_risk_guard)
         if enforce_daily_risk_guard is not None
-        else bool(allow_live_orders and getattr(client, "require_execution_gateway", False))
+        else bool(
+            (allow_live_orders or os.getenv("F09_ENFORCE_DAILY_RISK_DRY_RUN", "").strip().lower() in ("1", "true", "yes"))
+            and getattr(client, "require_execution_gateway", False)
+        )
     )
     daily_risk_summary: dict[str, Any] = {
         "enforced": should_enforce_daily_risk,

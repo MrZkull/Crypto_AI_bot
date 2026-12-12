@@ -90,30 +90,6 @@ def persist_f09_forward_telemetry_postgres(
             with conn.cursor() as cur:
                 cur.execute(
                     """
-                    CREATE TABLE IF NOT EXISTS f09_decision_audit (
-                        id BIGSERIAL PRIMARY KEY,
-                        cycle_id TEXT NOT NULL,
-                        account_id TEXT NOT NULL,
-                        spec_id TEXT NOT NULL,
-                        spec_hash TEXT NOT NULL,
-                        commit_sha TEXT NOT NULL,
-                        data_source_hash TEXT NOT NULL,
-                        bar_timestamp_ms BIGINT,
-                        symbol TEXT NOT NULL,
-                        instrument_name TEXT NOT NULL,
-                        decision TEXT NOT NULL,
-                        reason_code TEXT NOT NULL,
-                        mainnet_close DOUBLE PRECISION,
-                        testnet_fill_price DOUBLE PRECISION,
-                        stop_atr_distance DOUBLE PRECISION,
-                        entry_delay_s DOUBLE PRECISION,
-                        payload_json JSONB NOT NULL,
-                        created_at DOUBLE PRECISION NOT NULL DEFAULT EXTRACT(EPOCH FROM NOW())
-                    )
-                    """
-                )
-                cur.execute(
-                    """
                     INSERT INTO f09_forward_cycles (
                         cycle_id, account_id, spec_id, spec_hash, commit_sha,
                         data_source_hash, bar_timestamp_ms, mode, status,
