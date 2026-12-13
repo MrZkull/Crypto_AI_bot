@@ -52,6 +52,7 @@ from f09_neon_telemetry import (
     persist_f09_forward_telemetry_postgres,
     resolve_commit_sha,
 )
+from f09_run_contract import compute_exec_code_hash, find_canary_quarantined_instruments
 from deribit_client import DeribitClient, DeribitRPCError, OrderOutcomeUnknown, SYMBOL_MAP
 from f09_resilience import TokenBucketRateLimiter, reconcile_protected_positions, retry_with_jitter
 from deribit_execution_gateway import create_deribit_execution_gateway
@@ -631,6 +632,23 @@ def ratchet_open_position_stops(
                 if allow_live_orders:
                     flat_lbl = f"f09f_{sym.lower()}_{int(datetime.now(timezone.utc).timestamp())}"[:64]
                     try:
+                        # Check open orders for this instrument first; cancel any earlier resting reduce-only order
+                        inst_open = client.get_open_orders_by_instrument(inst) if hasattr(client, "get_open_orders_by_instrument") else [
+                            o for o in open_orders if str(o.get("instrument_name") or "") == inst
+                        ]
+                        resting_ro = [
+                            o for o in inst_open
+                            if o.get("reduce_only") is True and str(o.get("order_type") or "").lower() != "stop_market"
+                        ]
+                        for ro_ord in resting_ro:
+                            oid = str(ro_ord.get("order_id") or "")
+                            if oid and hasattr(client, "cancel_order"):
+                                try:
+                                    client.cancel_order(oid)
+                                except Exception:
+                                    pass
+                        if resting_ro:
+                            flat_rec["cancelled_prior_reduce_only_orders"] = [str(o.get("order_id") or "") for o in resting_ro]
                         if hasattr(client, "place_reduce_only_market_order"):
                             client.place_reduce_only_market_order(sym, close_side, quantized_size, client_label=flat_lbl)
                         elif hasattr(client, "place_market_order"):
@@ -1440,6 +1458,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             funding_hourly=fh,
         )
         res["commit_sha"] = commit_sha
+        res["exec_code_hash"] = compute_exec_code_hash()
         res["spec_hash"] = spec_hash
         res["data_source_hash"] = data_source_hash
         if mainnet_stats:
@@ -1508,6 +1527,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                     "lane": "F09",
                     "status": res.get("status"),
                     "commit_sha": commit_sha,
+                    "exec_code_hash": res.get("exec_code_hash"),
                     "bar_timestamp_ms": res.get("bar_timestamp_ms"),
                     "neon_telemetry_status": telemetry_sink,
                 },

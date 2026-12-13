@@ -9,6 +9,20 @@ on:
 jobs:
   pytest-full-suite:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ci_password
+          POSTGRES_DB: cryptobot_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -16,7 +30,9 @@ jobs:
           python-version: "3.11"
           cache: pip
       - run: pip install -r requirements.txt -r requirements-postgres.txt
-      - name: Run full pytest suite (fail-closed)
+      - name: Run full pytest suite including live PostgreSQL parity tests (fail-closed)
         env:
           PYTHONPATH: .
+          EXECUTION_LEDGER_TEST_DSN: postgresql://postgres:ci_password@127.0.0.1:5432/cryptobot_test
+          EXECUTION_LEDGER_TEST_SSLMODE: disable
         run: pytest -q

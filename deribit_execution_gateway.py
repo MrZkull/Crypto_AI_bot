@@ -737,6 +737,7 @@ class DeribitExecutionGateway:
             for parent_id in parents:
                 p_cur = self.ledger.get_intent(parent_id)
                 if p_cur and Decimal(str(p_cur.get("required_protection_quantity") or "0")) <= 0:
+                    self.ledger.deactivate_protection_links(intent["intent_id"], **self._lease_kwargs())
                     continue
                 self.ledger.mark_unprotected(
                     parent_id,

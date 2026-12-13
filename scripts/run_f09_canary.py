@@ -130,6 +130,13 @@ def verify_post_canary_invariants(
     return {"passed": not failures, "failures": failures}
 
 
+
+
+def run_canary_reconcile_via_production_path(gateway: Any, client: Any, *, flat_recheck_delay_s: float = 0.5) -> Any:
+    """Route canary reconcile through the exact production cycle-start reconcile method."""
+    return gateway.reconcile_unresolved_intents(client, lane="F09", flat_recheck_delay_s=flat_recheck_delay_s)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="F09 multi-run micro-size Gate O-1 canary.")
     parser.add_argument(
@@ -137,7 +144,7 @@ def main() -> int:
         required=True,
         choices=["long-enter", "long-reconcile", "short-enter", "short-reconcile"],
     )
-    parser.add_argument("--instrument", default="ETH_USDC-PERPETUAL", choices=["BTC_USDC-PERPETUAL", "ETH_USDC-PERPETUAL"])
+    parser.add_argument("--instrument", default="DOGE_USDC-PERPETUAL", choices=["DOGE_USDC-PERPETUAL", "BTC_USDC-PERPETUAL", "ETH_USDC-PERPETUAL"])
     parser.add_argument("--spec-hash", default=os.getenv("F09_SPEC_HASH", ""))
     parser.add_argument("--dry-plan", action="store_true", help="Print the phase execution plan without placing orders.")
     args = parser.parse_args()

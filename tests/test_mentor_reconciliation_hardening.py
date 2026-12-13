@@ -172,7 +172,7 @@ def test_7_f09_lane_halts_instrument_and_attach_exit_evidence_is_immutable(tmp_p
 @pytest.mark.skipif(not os.getenv("EXECUTION_LEDGER_TEST_DSN"), reason="Postgres CI DSN not configured")
 def test_postgres_parity_preconditions_and_append_only():
     from postgres_execution_ledger import PostgresExecutionLedger
-    ledger = PostgresExecutionLedger(os.environ["EXECUTION_LEDGER_TEST_DSN"], require_writer_fence=False)
+    ledger = PostgresExecutionLedger(os.environ["EXECUTION_LEDGER_TEST_DSN"], sslmode=os.getenv("EXECUTION_LEDGER_TEST_SSLMODE", "require"), require_writer_fence=False)
     intent = ledger.create_intent(
         exchange="DERIBIT", environment="testnet", account_id="pg_parity_acct",
         client_order_id="pg_parity_entry_1", instrument_id="BTC_USDC-PERPETUAL",
@@ -262,3 +262,164 @@ def test_10_cancel_11044_resolves_without_breaker_trip(tmp_path):
     assert sl_row["state"] == OrderState.FILLED.value
     assert gw.coordinator.breaker._failures == 0
     assert str(gw.coordinator.breaker.state.value).upper() == 'CLOSED'
+
+
+def test_11_old_btc_protected_parent_and_untriggered_stop_reconciles_cleanly(tmp_path):
+    """Exact old-ledger BTC fixture: f09e_btcusdt_* FILLED/PROTECTED + untriggered stop 12ceab65... with exchange flat."""
+    ledger = ExecutionLedger(str(tmp_path / "old_btc_ledger.db"))
+    fence = ledger.acquire_fenced_run_lease("deribit:testnet:deribit_testnet_f09", "test_owner", ttl_seconds=60.0)
+    coord = ExecutionCoordinator(
+        ledger,
+        exchange="DERIBIT",
+        environment="testnet",
+        account_id="deribit_testnet_f09",
+        breaker=CircuitBreaker(),
+        writer_fence=fence,
+    )
+    gw = DeribitExecutionGateway(coord)
+
+    parent = ledger.create_intent(
+        exchange="DERIBIT",
+        environment="testnet",
+        account_id="deribit_testnet_f09",
+        client_order_id="f09e_btcusdt_0bc9a514f41a5f",
+        instrument_id="BTC_USDC-PERPETUAL",
+        side="SELL",
+        quantity="0.0021",
+        settlement_currency="USDC",
+        reduce_only=False,
+    )
+    pid = parent["intent_id"]
+    ledger.transition(pid, OrderState.SUBMITTING)
+    ledger.transition(pid, OrderState.ACKNOWLEDGED, exchange_order_id="ex_btc_parent_dec3")
+    ledger.record_fill(pid, cumulative_filled_quantity="0.0021", average_fill_price="57100.0", exchange_order_id="ex_btc_parent_dec3")
+
+    gw.submit_order(
+        "/private/buy",
+        {
+            "instrument_name": "BTC_USDC-PERPETUAL",
+            "amount": 0.0021,
+            "type": "stop_market",
+            "trigger_price": 58306.8,
+            "trigger": "mark_price",
+            "reduce_only": True,
+            "label": "f09s_btcusdt_4ec2cc33549a45",
+        },
+        lambda: {"order": {"order_id": "12ceab65-0d72-5d4c-838a-1ddb71da167d", "order_state": "untriggered", "filled_amount": 0.0}},
+    )
+    gw.confirm_protection(
+        entry_client_order_id="f09e_btcusdt_0bc9a514f41a5f",
+        stop_client_order_id="f09s_btcusdt_4ec2cc33549a45",
+        protective_order_id="12ceab65-0d72-5d4c-838a-1ddb71da167d",
+        protected_quantity="0.0021",
+        live_signed_position="-0.0021",
+    )
+    assert ledger.get_intent(pid)["protection_state"] == "PROTECTED"
+
+    stop_hist = {
+        "label": "f09s_btcusdt_4ec2cc33549a45",
+        "order_id": "12ceab65-0d72-5d4c-838a-1ddb71da167d",
+        "instrument_name": "BTC_USDC-PERPETUAL",
+        "direction": "buy",
+        "amount": 0.0021,
+        "filled_amount": 0.0,
+        "order_state": "cancelled",
+        "reduce_only": True,
+    }
+    client = _StubClient([], positions=[], open_orders=[])
+    client.get_order_history_by_instrument_name = lambda inst, count=50: [stop_hist]
+    client.get_order = lambda oid: dict(stop_hist)
+
+    gw.reconcile_unresolved_intents(client, lane="F09", flat_recheck_delay_s=0.0)
+
+    final_parent = ledger.get_intent(pid)
+    assert final_parent["protection_state"] != "PROTECTED"
+    assert final_parent["protection_state"] in ("FLAT_VERIFIED", "FLAT_UNEXPLAINED")
+    assert coord.breaker.state.value == "CLOSED"
+
+
+def test_12_old_btc_protected_parent_native_stop_fill_reaches_flat_verified(tmp_path):
+    """Same old-ledger BTC fixture when stop 12ceab65... fills on exchange -> observes fill and reaches FLAT_VERIFIED."""
+    ledger = ExecutionLedger(str(tmp_path / "old_btc_filled_stop.db"))
+    fence = ledger.acquire_fenced_run_lease("deribit:testnet:deribit_testnet_f09", "test_owner", ttl_seconds=60.0)
+    coord = ExecutionCoordinator(
+        ledger,
+        exchange="DERIBIT",
+        environment="testnet",
+        account_id="deribit_testnet_f09",
+        breaker=CircuitBreaker(),
+        writer_fence=fence,
+    )
+    gw = DeribitExecutionGateway(coord)
+
+    parent = ledger.create_intent(
+        exchange="DERIBIT",
+        environment="testnet",
+        account_id="deribit_testnet_f09",
+        client_order_id="f09e_btcusdt_0bc9a514f41a5f",
+        instrument_id="BTC_USDC-PERPETUAL",
+        side="SELL",
+        quantity="0.0021",
+        settlement_currency="USDC",
+        reduce_only=False,
+    )
+    pid = parent["intent_id"]
+    ledger.transition(pid, OrderState.SUBMITTING)
+    ledger.transition(pid, OrderState.ACKNOWLEDGED, exchange_order_id="ex_btc_parent_dec3")
+    ledger.record_fill(pid, cumulative_filled_quantity="0.0021", average_fill_price="57100.0", exchange_order_id="ex_btc_parent_dec3")
+
+    gw.submit_order(
+        "/private/buy",
+        {
+            "instrument_name": "BTC_USDC-PERPETUAL",
+            "amount": 0.0021,
+            "type": "stop_market",
+            "trigger_price": 58306.8,
+            "trigger": "mark_price",
+            "reduce_only": True,
+            "label": "f09s_btcusdt_4ec2cc33549a45",
+        },
+        lambda: {"order": {"order_id": "12ceab65-0d72-5d4c-838a-1ddb71da167d", "order_state": "untriggered", "filled_amount": 0.0}},
+    )
+    gw.confirm_protection(
+        entry_client_order_id="f09e_btcusdt_0bc9a514f41a5f",
+        stop_client_order_id="f09s_btcusdt_4ec2cc33549a45",
+        protective_order_id="12ceab65-0d72-5d4c-838a-1ddb71da167d",
+        protected_quantity="0.0021",
+        live_signed_position="-0.0021",
+    )
+    assert ledger.get_intent(pid)["protection_state"] == "PROTECTED"
+
+    filled_stop = {
+        "label": "f09s_btcusdt_4ec2cc33549a45",
+        "order_id": "12ceab65-0d72-5d4c-838a-1ddb71da167d",
+        "instrument_name": "BTC_USDC-PERPETUAL",
+        "direction": "buy",
+        "amount": 0.0021,
+        "filled_amount": 0.0021,
+        "average_price": 58310.0,
+        "order_state": "filled",
+        "reduce_only": True,
+    }
+    stop_trade = {
+        "trade_id": "tr_btc_stop_12ceab65",
+        "order_id": "12ceab65-0d72-5d4c-838a-1ddb71da167d",
+        "label": "f09s_btcusdt_4ec2cc33549a45",
+        "instrument_name": "BTC_USDC-PERPETUAL",
+        "direction": "buy",
+        "amount": 0.0021,
+        "price": 58310.0,
+        "fee": 0.06,
+        "fee_currency": "USDC",
+        "timestamp": 1796329500000,
+    }
+    client = _StubClient([stop_trade], positions=[], open_orders=[])
+    client.get_order = lambda oid: dict(filled_stop)
+    client.get_order_history_by_instrument_name = lambda inst, count=50: [filled_stop]
+    client.get_user_trades_by_order = lambda oid, historical=False, strict=True: [dict(stop_trade)] if not historical else []
+
+    gw.reconcile_unresolved_intents(client, lane="F09", flat_recheck_delay_s=0.0)
+
+    final_parent = ledger.get_intent(pid)
+    assert final_parent["protection_state"] == "FLAT_VERIFIED"
+    assert coord.breaker.state.value == "CLOSED"

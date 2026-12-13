@@ -123,3 +123,29 @@ def test_canary_requires_workflow_dispatch_and_excludes_strategy_stats() -> None
     real_trade = {"client_order_id": "f09e_btcusdt_real", "net_r": 2.4}
     canary_trade = {"client_order_id": cand["entry_label"], "net_r": -1.0, "counts_toward_f09_strategy": False}
     assert filter_strategy_records([real_trade, canary_trade]) == [real_trade]
+
+
+def test_exec_code_hash_and_canary_quarantine_isolation() -> None:
+    from f09_run_contract import compute_exec_code_hash, find_canary_quarantined_instruments
+    from scripts.run_f09_canary import make_canary_label, run_canary_reconcile_via_production_path
+
+    h1 = compute_exec_code_hash(".")
+    h2 = compute_exec_code_hash(".")
+    assert len(h1) == 64 and h1 == h2
+
+    lbl = make_canary_label("entry", "long", "doge01")
+    quarantined = find_canary_quarantined_instruments(
+        open_orders=[{"instrument_name": "DOGE_USDC-PERPETUAL", "label": lbl}],
+        open_positions=[{"instrument_name": "DOGE_USDC-PERPETUAL", "size": 10.0}],
+    )
+    assert quarantined == {"DOGE_USDC-PERPETUAL"}
+
+    called = []
+
+    class _FakeGw:
+        def reconcile_unresolved_intents(self, client, *, lane="F09", flat_recheck_delay_s=0.5):
+            called.append((lane, flat_recheck_delay_s))
+            return {"ok": True}
+
+    assert run_canary_reconcile_via_production_path(_FakeGw(), object(), flat_recheck_delay_s=0.0) == {"ok": True}
+    assert called == [("F09", 0.0)]

@@ -257,3 +257,67 @@ def audit_exchange_to_ledger(
         "anomaly_count": len(anomalies),
         "anomalies": anomalies,
     }
+
+
+EXECUTION_HASH_FILES = (
+    "deribit_client.py",
+    "deribit_execution_gateway.py",
+    "exchange_reliability.py",
+    "postgres_execution_ledger.py",
+    "execution_coordinator.py",
+    "execution_runtime.py",
+    "daily_risk_control.py",
+    "f09_run_contract.py",
+    "scripts/run_f09_testnet_live.py",
+    "scripts/run_f09_canary.py",
+    ".github/workflows/pipeline_f09_4h_testnet.yml",
+)
+
+
+def compute_exec_code_hash(repo_root: str | Path = ".") -> str:
+    """Compute deterministic SHA-256 over execution-path code so research-only commits do not reset Gate O."""
+    import hashlib
+    from pathlib import Path as _Path
+
+    root = _Path(repo_root)
+    h = hashlib.sha256()
+    for rel in EXECUTION_HASH_FILES:
+        p = root / rel
+        h.update(rel.encode("utf-8"))
+        h.update(b"\0")
+        if p.is_file():
+            h.update(p.read_bytes().replace(b"\r\n", b"\n"))
+        else:
+            h.update(b"<MISSING>")
+        h.update(b"\0")
+    return h.hexdigest()
+
+
+def is_canary_label(label: str | None) -> bool:
+    return "_canary_" in str(label or "").strip().lower()
+
+
+def find_canary_quarantined_instruments(
+    *,
+    open_orders: Sequence[Mapping[str, Any]] = (),
+    open_positions: Sequence[Mapping[str, Any]] = (),
+    unresolved_intents: Sequence[Mapping[str, Any]] = (),
+) -> set[str]:
+    """Return instrument_names carrying active canary labels so scheduled F09 cycles never interfere."""
+    quarantined: set[str] = set()
+    for row in open_orders:
+        if is_canary_label(row.get("label")):
+            inst = str(row.get("instrument_name") or "").strip()
+            if inst:
+                quarantined.add(inst)
+    for row in unresolved_intents:
+        if is_canary_label(row.get("client_order_id")) or is_canary_label(row.get("label")):
+            inst = str(row.get("instrument_id") or row.get("instrument_name") or "").strip()
+            if inst:
+                quarantined.add(inst)
+    if quarantined:
+        for pos in open_positions:
+            inst = str(pos.get("instrument_name") or "").strip()
+            if inst in quarantined and abs(float(pos.get("size") or 0.0)) > 0:
+                quarantined.add(inst)
+    return quarantined
