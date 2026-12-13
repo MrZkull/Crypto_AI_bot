@@ -182,7 +182,7 @@ def build_oob_operator_close_plan(*, instrument: str, entry_side: str, quantity:
 
 def _execute_live_canary_phase(*, phase: str, instrument: str, run_tag: str) -> dict[str, Any]:
     """Execute one live Deribit Testnet canary phase using the fenced PostgreSQL gateway."""
-    from deribit_client import DeribitClient, SYMBOL_MAP
+    from deribit_client import DeribitClient, SYMBOL_MAP, validate_deribit_testnet_mutation_environment
     from execution_runtime import bind_durable_testnet_gateway
 
     inst_to_sym = {v["instrument"]: k for k, v in SYMBOL_MAP.items()}
@@ -196,7 +196,14 @@ def _execute_live_canary_phase(*, phase: str, instrument: str, run_tag: str) -> 
     stop_side = "SELL" if side == "long" else "BUY"
     exec_hash = compute_exec_code_hash(".")
 
-    client = DeribitClient(allow_mutations=True)
+    creds = validate_deribit_testnet_mutation_environment()
+    client = DeribitClient(
+        creds.client_id,
+        creds.client_secret,
+        testnet=True,
+        auth_scope="trade:read_write account:read",
+        allow_mutations=True,
+    )
     gateway = bind_durable_testnet_gateway(client)
 
     try:
