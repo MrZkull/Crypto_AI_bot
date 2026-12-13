@@ -4,9 +4,13 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import time
 import uuid
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Any, Mapping, Sequence
+
+from f09_run_contract import compute_exec_code_hash
 
 
 ALLOWED_GATEWAY_PREFIXES = ("f09_", "f09e_", "f09s_", "f09f_")
@@ -130,13 +134,9 @@ def verify_post_canary_invariants(
     return {"passed": not failures, "failures": failures}
 
 
-
-
 def run_canary_reconcile_via_production_path(gateway: Any, client: Any, *, flat_recheck_delay_s: float = 0.5) -> Any:
     """Route canary reconcile through the exact production cycle-start reconcile method."""
     return gateway.reconcile_unresolved_intents(client, lane="F09", flat_recheck_delay_s=flat_recheck_delay_s)
-
-
 
 
 def evaluate_canary_stop_outcome(
@@ -180,15 +180,216 @@ def build_oob_operator_close_plan(*, instrument: str, entry_side: str, quantity:
     }
 
 
+def _execute_live_canary_phase(*, phase: str, instrument: str, run_tag: str) -> dict[str, Any]:
+    """Execute one live Deribit Testnet canary phase using the fenced PostgreSQL gateway."""
+    from deribit_client import DeribitClient, SYMBOL_MAP
+    from execution_runtime import bind_durable_testnet_gateway
+
+    inst_to_sym = {v["instrument"]: k for k, v in SYMBOL_MAP.items()}
+    sym = inst_to_sym.get(instrument)
+    if not sym:
+        raise ValueError(f"Unsupported canary instrument: {instrument}")
+    min_qty = float((SYMBOL_MAP.get(sym) or {}).get("min_qty", 10.0) or 10.0)
+
+    side = "long" if phase.startswith("long") else "short"
+    entry_side = "BUY" if side == "long" else "SELL"
+    stop_side = "SELL" if side == "long" else "BUY"
+    exec_hash = compute_exec_code_hash(".")
+
+    client = DeribitClient(allow_mutations=True)
+    gateway = bind_durable_testnet_gateway(client)
+
+    try:
+        # Step 0: Run normal cycle-start reconcile first so any prior cycle residue is observed
+        prior_rec = run_canary_reconcile_via_production_path(gateway, client, flat_recheck_delay_s=0.5)
+
+        if phase == "verify-post":
+            pos1 = [p for p in client.get_positions() if str(p.get("instrument_name") or "") == instrument]
+            ord1 = [o for o in client.get_all_open_orders() if str(o.get("instrument_name") or "") == instrument]
+            time.sleep(0.5)
+            pos2 = [p for p in client.get_positions() if str(p.get("instrument_name") or "") == instrument]
+            ord2 = [o for o in client.get_all_open_orders() if str(o.get("instrument_name") or "") == instrument]
+            unresolved = gateway.ledger.unresolved_intents(
+                exchange="DERIBIT", environment="testnet", account_id=gateway.account_id
+            )
+            return {
+                "phase": phase,
+                "instrument": instrument,
+                "exec_code_hash": exec_hash,
+                "counts_toward_f09_strategy": False,
+                "breaker_state": client._get_order_breaker().state.value,
+                "unresolved_count": len(unresolved),
+                "exchange_positions_read_1": pos1,
+                "exchange_positions_read_2": pos2,
+                "exchange_orders_read_1": ord1,
+                "exchange_orders_read_2": ord2,
+                "reconcile_summary": prior_rec,
+            }
+
+        if phase in ("long-reconcile", "short-reconcile"):
+            pos1 = [p for p in client.get_positions() if str(p.get("instrument_name") or "") == instrument]
+            ord1 = [o for o in client.get_all_open_orders() if str(o.get("instrument_name") or "") == instrument]
+            time.sleep(0.5)
+            pos2 = [p for p in client.get_positions() if str(p.get("instrument_name") or "") == instrument]
+            ord2 = [o for o in client.get_all_open_orders() if str(o.get("instrument_name") or "") == instrument]
+            unresolved = gateway.ledger.unresolved_intents(
+                exchange="DERIBIT", environment="testnet", account_id=gateway.account_id
+            )
+            return {
+                "phase": phase,
+                "instrument": instrument,
+                "exec_code_hash": exec_hash,
+                "counts_toward_f09_strategy": False,
+                "reconcile_results": prior_rec,
+                "breaker_state": client._get_order_breaker().state.value,
+                "unresolved_count": len(unresolved),
+                "exchange_positions_read_1": pos1,
+                "exchange_positions_read_2": pos2,
+                "exchange_orders_read_1": ord1,
+                "exchange_orders_read_2": ord2,
+            }
+
+        if phase == "oob-close":
+            # Deterministic out-of-band operator close NOT recorded in the execution ledger
+            pos_list = [p for p in client.get_positions() if str(p.get("instrument_name") or "") == instrument]
+            active_pos = next((p for p in pos_list if abs(float(p.get("size") or 0.0)) > 0), None)
+            if not active_pos:
+                raise RuntimeError(f"No open exchange position on {instrument} to close out-of-band")
+            cur_dir = str(active_pos.get("direction") or "").lower()
+            close_side = "SELL" if cur_dir == "buy" else "BUY"
+            if hasattr(client, "position_size_from_record") and active_pos.get("size_currency") is not None:
+                close_qty = abs(float(client.position_size_from_record(dict(active_pos))))
+            elif active_pos.get("size_currency") is not None:
+                close_qty = abs(float(active_pos.get("size_currency") or 0.0))
+            else:
+                close_qty = abs(float(active_pos.get("size") or 0.0))
+            close_qty = float(client.round_amount(sym, close_qty))
+            # Unbind gateway temporarily so this simulates an out-of-band operator close on the exchange
+            client.bind_execution_gateway(None)
+            oob_label = f"f09f_oob_{sym.lower()}_{run_tag}"[:64]
+            close_res = client.place_reduce_only_market_order(
+                sym, close_side, close_qty, client_label=oob_label
+            )
+            time.sleep(1.0)
+            pos_after = [p for p in client.get_positions() if str(p.get("instrument_name") or "") == instrument]
+            ord_after = [o for o in client.get_all_open_orders() if str(o.get("instrument_name") or "") == instrument]
+            return {
+                "phase": phase,
+                "instrument": instrument,
+                "exec_code_hash": exec_hash,
+                "counts_toward_f09_strategy": False,
+                "oob_close_label": oob_label,
+                "oob_close_side": close_side,
+                "oob_close_qty": close_qty,
+                "oob_close_response": close_res,
+                "exchange_positions_after": pos_after,
+                "exchange_orders_after": ord_after,
+            }
+
+        # Entry / Kill-test phases: long-enter, short-enter, kill-before-stop, kill-after-stop
+        entry_label = make_canary_label("entry", side, run_tag)
+        stop_label = make_canary_label("stop", side, run_tag)
+        qty = float(client.round_amount(sym, min_qty))
+
+        entry_res = client.place_market_order(
+            sym, entry_side, qty, reduce_only=False, client_label=entry_label
+        )
+        time.sleep(1.0)
+
+        if phase == "kill-before-stop":
+            print(json.dumps({
+                "phase": phase,
+                "instrument": instrument,
+                "side": side,
+                "entry_label": entry_label,
+                "exec_code_hash": exec_hash,
+                "counts_toward_f09_strategy": False,
+                "simulated_crash": "BEFORE_STOP_PLACEMENT",
+            }, indent=2), flush=True)
+            os._exit(0)
+
+        # Compute protective stop ~3% away from mark/fill price
+        pos_now = next(
+            (p for p in client.get_positions() if str(p.get("instrument_name") or "") == instrument),
+            {},
+        )
+        ref_px = float(pos_now.get("average_price") or pos_now.get("mark_price") or 0.05)
+        raw_stop_px = ref_px * (0.97 if entry_side == "BUY" else 1.03)
+        stop_px = float(client.round_price(sym, raw_stop_px)) if hasattr(client, "round_price") else round(raw_stop_px, 5)
+
+        stop_res = client.place_stop_loss(
+            sym, stop_side, qty, stop_px, client_label=stop_label
+        )
+        stop_order = stop_res.get("order", stop_res) if isinstance(stop_res, Mapping) else {}
+        stop_oid = str(stop_order.get("order_id") or "")
+
+        live_signed = Decimal(str(qty)) if entry_side == "BUY" else -Decimal(str(qty))
+        gateway.confirm_protection(
+            entry_client_order_id=entry_label,
+            stop_client_order_id=stop_label,
+            protective_order_id=stop_oid,
+            protected_quantity=Decimal(str(qty)),
+            live_signed_position=live_signed,
+        )
+
+        if phase == "kill-after-stop":
+            print(json.dumps({
+                "phase": phase,
+                "instrument": instrument,
+                "side": side,
+                "entry_label": entry_label,
+                "stop_label": stop_label,
+                "stop_order_id": stop_oid,
+                "exec_code_hash": exec_hash,
+                "counts_toward_f09_strategy": False,
+                "simulated_crash": "AFTER_STOP_PLACEMENT",
+            }, indent=2), flush=True)
+            os._exit(0)
+
+        return {
+            "phase": phase,
+            "instrument": instrument,
+            "side": side,
+            "quantity": qty,
+            "entry_label": entry_label,
+            "stop_label": stop_label,
+            "stop_order_id": stop_oid,
+            "stop_trigger_price": stop_px,
+            "exec_code_hash": exec_hash,
+            "counts_toward_f09_strategy": False,
+            "entry_response": entry_res,
+        }
+    finally:
+        try:
+            gateway.close()
+        except Exception:
+            pass
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="F09 multi-run micro-size Gate O-1 canary.")
     parser.add_argument(
         "--phase",
         required=True,
-        choices=["long-enter", "long-reconcile", "short-enter", "short-reconcile"],
+        choices=[
+            "long-enter",
+            "long-reconcile",
+            "short-enter",
+            "short-reconcile",
+            "oob-close",
+            "kill-before-stop",
+            "kill-after-stop",
+            "verify-post",
+        ],
     )
-    parser.add_argument("--instrument", default="DOGE_USDC-PERPETUAL", choices=["DOGE_USDC-PERPETUAL", "BTC_USDC-PERPETUAL", "ETH_USDC-PERPETUAL"])
+    parser.add_argument(
+        "--instrument",
+        default="DOGE_USDC-PERPETUAL",
+        choices=["DOGE_USDC-PERPETUAL", "BTC_USDC-PERPETUAL", "ETH_USDC-PERPETUAL"],
+    )
     parser.add_argument("--spec-hash", default=os.getenv("F09_SPEC_HASH", ""))
+    parser.add_argument("--run-tag", default=os.getenv("F09_CANARY_RUN_TAG", ""))
+    parser.add_argument("--execute", action="store_true", help="Execute live Deribit Testnet canary phase.")
     parser.add_argument("--dry-plan", action="store_true", help="Print the phase execution plan without placing orders.")
     args = parser.parse_args()
 
@@ -196,18 +397,26 @@ def main() -> int:
         validate_canary_authorization(spec_hash=args.spec_hash)
 
     side = "long" if args.phase.startswith("long") else "short"
-    plan = {
-        "phase": args.phase,
-        "instrument": args.instrument,
-        "side": side,
-        "counts_toward_f09_strategy": False,
-        "entry_label": make_canary_label("entry", side),
-        "stop_label": make_canary_label("stop", side),
-        "edit_label": make_canary_label("edit", side),
-        "requires_active_daily_baseline": True,
-        "straddles_run_boundary": True,
-    }
-    print(json.dumps(plan, indent=2))
+    tag = (args.run_tag or uuid.uuid4().hex[:8]).lower()
+
+    if not args.execute or args.dry_plan:
+        plan = {
+            "phase": args.phase,
+            "instrument": args.instrument,
+            "side": side,
+            "counts_toward_f09_strategy": False,
+            "exec_code_hash": compute_exec_code_hash("."),
+            "entry_label": make_canary_label("entry", side, tag),
+            "stop_label": make_canary_label("stop", side, tag),
+            "edit_label": make_canary_label("edit", side, tag),
+            "requires_active_daily_baseline": True,
+            "straddles_run_boundary": True,
+        }
+        print(json.dumps(plan, indent=2))
+        return 0
+
+    out = _execute_live_canary_phase(phase=args.phase, instrument=args.instrument, run_tag=tag)
+    print(json.dumps(out, indent=2, default=str))
     return 0
 
 

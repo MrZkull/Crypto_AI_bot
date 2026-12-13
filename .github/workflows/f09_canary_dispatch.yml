@@ -1,0 +1,91 @@
+name: CryptoBot AI - F09 Manual Canary Dispatch (Gate O-1)
+
+on:
+  workflow_dispatch:
+    inputs:
+      phase:
+        description: 'Canary phase'
+        required: true
+        default: 'verify-post'
+        type: choice
+        options:
+          - long-enter
+          - oob-close
+          - long-reconcile
+          - short-enter
+          - short-reconcile
+          - kill-before-stop
+          - kill-after-stop
+          - verify-post
+      instrument:
+        description: 'Canary instrument'
+        required: true
+        default: 'DOGE_USDC-PERPETUAL'
+        type: choice
+        options:
+          - DOGE_USDC-PERPETUAL
+          - ETH_USDC-PERPETUAL
+          - BTC_USDC-PERPETUAL
+      run_tag:
+        description: 'Optional 8-char correlation tag'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: f09-4h-testnet-execution
+  cancel-in-progress: false
+
+jobs:
+  f09-canary-phase:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run F09 Manual Canary Phase
+        env:
+          PYTHONPATH: .
+          DERIBIT_ENVIRONMENT: testnet
+          DERIBIT_BASE_URL: https://test.deribit.com/api/v2
+          DERIBIT_TESTNET_CLIENT_ID: ${{ secrets.DERIBIT_TESTNET_CLIENT_ID }}
+          DERIBIT_TESTNET_CLIENT_SECRET: ${{ secrets.DERIBIT_TESTNET_CLIENT_SECRET }}
+          DERIBIT_TESTNET_READONLY_CLIENT_ID: ${{ secrets.DERIBIT_TESTNET_READONLY_CLIENT_ID }}
+          DERIBIT_TESTNET_READONLY_CLIENT_SECRET: ${{ secrets.DERIBIT_TESTNET_READONLY_CLIENT_SECRET }}
+          DERIBIT_TESTNET_MUTATIONS_ENABLED: "true"
+          DERIBIT_TESTNET_MUTATION_ACK: "I_ACKNOWLEDGE_DERIBIT_TESTNET_ONLY"
+          CRYPTOBOT_OLD_TESTNET_KEY_REVOKED: "true"
+          CRYPTOBOT_OLD_TESTNET_KEY_AUTH_FAILURE_VERIFIED: "true"
+          EXECUTION_LEDGER_BACKEND: "postgresql"
+          EXECUTION_LEDGER_SHARED_REQUIRED: "true"
+          EXECUTION_LEDGER_REQUIRE_WRITER_FENCE: "true"
+          EXECUTION_LEDGER_INITIALIZE_SCHEMA: "false"
+          EXECUTION_LEDGER_SSLMODE: "verify-full"
+          DERIBIT_EXECUTION_ACCOUNT_ID: "deribit_testnet_f09"
+          F09_CANARY_WORKFLOW_INPUT: "true"
+          F09_SPEC_HASH: "9916bc32cd08ccfa90a4f4ddbc2d1be0243dd9992f4505add7be6907590bf2ad"
+          F09_CANARY_RUN_TAG: ${{ github.event.inputs.run_tag }}
+          EXECUTION_OWNER_ID: "gha-f09-canary-${{ github.run_id }}-${{ github.run_attempt }}"
+          EXECUTION_LEDGER_DSN: ${{ secrets.EXECUTION_LEDGER_DSN }}
+        run: |
+          if [ -z "$EXECUTION_LEDGER_DSN" ]; then
+            echo "FATAL: EXECUTION_LEDGER_DSN is empty; refusing silent sqlite fallback." >&2
+            exit 1
+          fi
+          export SSL_CERT_FILE="$(python -c 'import certifi; print(certifi.where())')"
+          export PGSSLROOTCERT="$SSL_CERT_FILE"
+          python scripts/f09_db_preflight.py
+          python scripts/run_f09_canary.py --phase "${{ github.event.inputs.phase }}" --instrument "${{ github.event.inputs.instrument }}" --execute

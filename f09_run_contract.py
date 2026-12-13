@@ -276,6 +276,7 @@ EXECUTION_HASH_FILES = (
     "requirements.txt",
     "requirements-postgres.txt",
     ".github/workflows/pipeline_f09_4h_testnet.yml",
+    ".github/workflows/f09_canary_dispatch.yml",
     ".github/workflows/ci_test_gate.yml",
 )
 
