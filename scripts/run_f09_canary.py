@@ -257,12 +257,7 @@ def _execute_live_canary_phase(*, phase: str, instrument: str, run_tag: str) -> 
                 raise RuntimeError(f"No open exchange position on {instrument} to close out-of-band")
             cur_dir = str(active_pos.get("direction") or "").lower()
             close_side = "SELL" if cur_dir == "buy" else "BUY"
-            if hasattr(client, "position_size_from_record") and active_pos.get("size_currency") is not None:
-                close_qty = abs(float(client.position_size_from_record(dict(active_pos))))
-            elif active_pos.get("size_currency") is not None:
-                close_qty = abs(float(active_pos.get("size_currency") or 0.0))
-            else:
-                close_qty = abs(float(active_pos.get("size") or 0.0))
+            close_qty = abs(float(client.position_size_from_record(dict(active_pos))))
             close_qty = float(client.round_amount(sym, close_qty))
             # Unbind gateway temporarily so this simulates an out-of-band operator close on the exchange
             client.bind_execution_gateway(None)
