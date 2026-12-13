@@ -183,6 +183,7 @@ def build_oob_operator_close_plan(*, instrument: str, entry_side: str, quantity:
 def _execute_live_canary_phase(*, phase: str, instrument: str, run_tag: str) -> dict[str, Any]:
     """Execute one live Deribit Testnet canary phase using the fenced PostgreSQL gateway."""
     from deribit_client import DeribitClient, SYMBOL_MAP, validate_deribit_testnet_mutation_environment
+    from deribit_execution_gateway import create_deribit_execution_gateway
     from execution_runtime import bind_durable_testnet_gateway
 
     inst_to_sym = {v["instrument"]: k for k, v in SYMBOL_MAP.items()}
@@ -266,7 +267,11 @@ def _execute_live_canary_phase(*, phase: str, instrument: str, run_tag: str) -> 
             close_side = "SELL" if cur_dir == "buy" else "BUY"
             close_qty = abs(float(client.position_size_from_record(dict(active_pos))))
             close_qty = float(client.round_amount(sym, close_qty))
-            # Use a separate unbound client so the close is not recorded in the execution ledger (operator-action shape)
+            # Use a separate client bound only to an ephemeral :memory: ledger so the shared Postgres ledger
+            # does not record the close (reproducing an out-of-band operator flatten on the exchange).
+            from execution_coordinator import ExecutionCoordinator
+            from execution_storage import ExecutionLedger
+
             oob_client = DeribitClient(
                 creds.client_id,
                 creds.client_secret,
@@ -274,6 +279,28 @@ def _execute_live_canary_phase(*, phase: str, instrument: str, run_tag: str) -> 
                 auth_scope="trade:read_write account:read",
                 allow_mutations=True,
             )
+            ephemeral_ledger = ExecutionLedger(":memory:")
+            ephemeral_fence = ephemeral_ledger.acquire_fenced_run_lease(
+                "DERIBIT:TESTNET:oob_operator_sim", f"oob_{run_tag}", ttl_seconds=60.0
+            )
+            ephemeral_coord = ExecutionCoordinator(
+                ephemeral_ledger,
+                exchange="DERIBIT",
+                environment="testnet",
+                account_id="deribit_testnet_f09",
+                breaker=oob_client._get_order_breaker(),
+                writer_fence=ephemeral_fence,
+            )
+            ephemeral_gw = create_deribit_execution_gateway(
+                ephemeral_ledger,
+                oob_client._get_order_breaker(),
+                account_id="deribit_testnet_f09",
+                owner_id=f"oob_{run_tag}",
+                lease_key="DERIBIT:TESTNET:oob_operator_sim",
+                ttl_seconds=60.0,
+            )
+            ephemeral_gw.bind_exchange_client(oob_client)
+            oob_client.bind_execution_gateway(ephemeral_gw)
             oob_label = f"f09f_oob_{sym.lower()}_{run_tag}"[:64]
             close_res = oob_client.place_reduce_only_market_order(
                 sym, close_side, close_qty, client_label=oob_label
