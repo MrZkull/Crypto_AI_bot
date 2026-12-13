@@ -266,10 +266,16 @@ def _execute_live_canary_phase(*, phase: str, instrument: str, run_tag: str) -> 
             close_side = "SELL" if cur_dir == "buy" else "BUY"
             close_qty = abs(float(client.position_size_from_record(dict(active_pos))))
             close_qty = float(client.round_amount(sym, close_qty))
-            # Unbind gateway temporarily so this simulates an out-of-band operator close on the exchange
-            client.bind_execution_gateway(None)
+            # Use a separate unbound client so the close is not recorded in the execution ledger (operator-action shape)
+            oob_client = DeribitClient(
+                creds.client_id,
+                creds.client_secret,
+                testnet=True,
+                auth_scope="trade:read_write account:read",
+                allow_mutations=True,
+            )
             oob_label = f"f09f_oob_{sym.lower()}_{run_tag}"[:64]
-            close_res = client.place_reduce_only_market_order(
+            close_res = oob_client.place_reduce_only_market_order(
                 sym, close_side, close_qty, client_label=oob_label
             )
             time.sleep(1.0)
