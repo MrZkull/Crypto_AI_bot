@@ -282,7 +282,7 @@ def test_11_old_btc_protected_parent_and_untriggered_stop_reconciles_cleanly(tmp
         exchange="DERIBIT",
         environment="testnet",
         account_id="deribit_testnet_f09",
-        client_order_id="f09e_btcusdt_0bc9a514f41a5f",
+        client_order_id="f09e_btcusdt_f83a4256bc894e",
         instrument_id="BTC_USDC-PERPETUAL",
         side="SELL",
         quantity="0.0021",
@@ -308,7 +308,7 @@ def test_11_old_btc_protected_parent_and_untriggered_stop_reconciles_cleanly(tmp
         lambda: {"order": {"order_id": "12ceab65-0d72-5d4c-838a-1ddb71da167d", "order_state": "untriggered", "filled_amount": 0.0}},
     )
     gw.confirm_protection(
-        entry_client_order_id="f09e_btcusdt_0bc9a514f41a5f",
+        entry_client_order_id="f09e_btcusdt_f83a4256bc894e",
         stop_client_order_id="f09s_btcusdt_4ec2cc33549a45",
         protective_order_id="12ceab65-0d72-5d4c-838a-1ddb71da167d",
         protected_quantity="0.0021",
@@ -333,8 +333,10 @@ def test_11_old_btc_protected_parent_and_untriggered_stop_reconciles_cleanly(tmp
     gw.reconcile_unresolved_intents(client, lane="F09", flat_recheck_delay_s=0.0)
 
     final_parent = ledger.get_intent(pid)
-    assert final_parent["protection_state"] != "PROTECTED"
-    assert final_parent["protection_state"] in ("FLAT_VERIFIED", "FLAT_UNEXPLAINED")
+    assert final_parent["state"] == OrderState.FILLED.value
+    assert final_parent["protection_state"] == "FLAT_UNEXPLAINED"
+    assert Decimal(str(final_parent["required_protection_quantity"])) == Decimal("0")
+    assert "BTC_USDC-PERPETUAL" in gw.halted_instruments
     assert coord.breaker.state.value == "CLOSED"
 
 
@@ -356,7 +358,7 @@ def test_12_old_btc_protected_parent_native_stop_fill_reaches_flat_verified(tmp_
         exchange="DERIBIT",
         environment="testnet",
         account_id="deribit_testnet_f09",
-        client_order_id="f09e_btcusdt_0bc9a514f41a5f",
+        client_order_id="f09e_btcusdt_f83a4256bc894e",
         instrument_id="BTC_USDC-PERPETUAL",
         side="SELL",
         quantity="0.0021",
@@ -382,7 +384,7 @@ def test_12_old_btc_protected_parent_native_stop_fill_reaches_flat_verified(tmp_
         lambda: {"order": {"order_id": "12ceab65-0d72-5d4c-838a-1ddb71da167d", "order_state": "untriggered", "filled_amount": 0.0}},
     )
     gw.confirm_protection(
-        entry_client_order_id="f09e_btcusdt_0bc9a514f41a5f",
+        entry_client_order_id="f09e_btcusdt_f83a4256bc894e",
         stop_client_order_id="f09s_btcusdt_4ec2cc33549a45",
         protective_order_id="12ceab65-0d72-5d4c-838a-1ddb71da167d",
         protected_quantity="0.0021",
@@ -417,6 +419,93 @@ def test_12_old_btc_protected_parent_native_stop_fill_reaches_flat_verified(tmp_
     client.get_order = lambda oid: dict(filled_stop)
     client.get_order_history_by_instrument_name = lambda inst, count=50: [filled_stop]
     client.get_user_trades_by_order = lambda oid, historical=False, strict=True: [dict(stop_trade)] if not historical else []
+
+    gw.reconcile_unresolved_intents(client, lane="F09", flat_recheck_delay_s=0.0)
+
+    final_parent = ledger.get_intent(pid)
+    assert final_parent["protection_state"] == "FLAT_VERIFIED"
+    assert Decimal(str(final_parent["required_protection_quantity"])) == Decimal("0")
+    assert coord.breaker.state.value == "CLOSED"
+
+
+def test_13_old_btc_protected_parent_out_of_band_close_reconstructs_flat_verified(tmp_path):
+    """Exact old-ledger BTC fixture closed out-of-band by operator reduce-only order -> trade-history netting reaches FLAT_VERIFIED."""
+    import time
+
+    ledger = ExecutionLedger(str(tmp_path / "old_btc_oob_close.db"))
+    fence = ledger.acquire_fenced_run_lease("deribit:testnet:deribit_testnet_f09", "test_owner", ttl_seconds=60.0)
+    coord = ExecutionCoordinator(
+        ledger,
+        exchange="DERIBIT",
+        environment="testnet",
+        account_id="deribit_testnet_f09",
+        breaker=CircuitBreaker(),
+        writer_fence=fence,
+    )
+    gw = DeribitExecutionGateway(coord)
+
+    parent = ledger.create_intent(
+        exchange="DERIBIT",
+        environment="testnet",
+        account_id="deribit_testnet_f09",
+        client_order_id="f09e_btcusdt_f83a4256bc894e",
+        instrument_id="BTC_USDC-PERPETUAL",
+        side="SELL",
+        quantity="0.0021",
+        settlement_currency="USDC",
+        reduce_only=False,
+    )
+    pid = parent["intent_id"]
+    ledger.transition(pid, OrderState.SUBMITTING)
+    ledger.transition(pid, OrderState.ACKNOWLEDGED, exchange_order_id="ex_btc_parent_dec3")
+    ledger.record_fill(pid, cumulative_filled_quantity="0.0021", average_fill_price="57100.0", exchange_order_id="ex_btc_parent_dec3")
+
+    gw.submit_order(
+        "/private/buy",
+        {
+            "instrument_name": "BTC_USDC-PERPETUAL",
+            "amount": 0.0021,
+            "type": "stop_market",
+            "trigger_price": 58306.8,
+            "trigger": "mark_price",
+            "reduce_only": True,
+            "label": "f09s_btcusdt_4ec2cc33549a45",
+        },
+        lambda: {"order": {"order_id": "12ceab65-0d72-5d4c-838a-1ddb71da167d", "order_state": "untriggered", "filled_amount": 0.0}},
+    )
+    gw.confirm_protection(
+        entry_client_order_id="f09e_btcusdt_f83a4256bc894e",
+        stop_client_order_id="f09s_btcusdt_4ec2cc33549a45",
+        protective_order_id="12ceab65-0d72-5d4c-838a-1ddb71da167d",
+        protected_quantity="0.0021",
+        live_signed_position="-0.0021",
+    )
+
+    cancelled_stop = {
+        "label": "f09s_btcusdt_4ec2cc33549a45",
+        "order_id": "12ceab65-0d72-5d4c-838a-1ddb71da167d",
+        "instrument_name": "BTC_USDC-PERPETUAL",
+        "direction": "buy",
+        "amount": 0.0021,
+        "filled_amount": 0.0,
+        "order_state": "cancelled",
+        "reduce_only": True,
+    }
+    oob_trade = {
+        "trade_id": "tr_oob_operator_close_01",
+        "order_id": "ex_oob_manual_close_01",
+        "label": "manual_operator_flatten",
+        "instrument_name": "BTC_USDC-PERPETUAL",
+        "direction": "buy",
+        "amount": 0.0021,
+        "price": 57200.0,
+        "fee": 0.05,
+        "fee_currency": "USDC",
+        "timestamp": int(time.time() * 1000) + 1000,
+    }
+    client = _StubClient([oob_trade], positions=[], open_orders=[])
+    client.get_order = lambda oid: dict(cancelled_stop)
+    client.get_order_history_by_instrument_name = lambda inst, count=50: [cancelled_stop]
 
     gw.reconcile_unresolved_intents(client, lane="F09", flat_recheck_delay_s=0.0)
 

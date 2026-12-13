@@ -52,7 +52,7 @@ from f09_neon_telemetry import (
     persist_f09_forward_telemetry_postgres,
     resolve_commit_sha,
 )
-from f09_run_contract import compute_exec_code_hash, find_canary_quarantined_instruments
+from f09_run_contract import DEFAULT_CANARY_INSTRUMENTS, compute_exec_code_hash, find_canary_quarantined_instruments
 from deribit_client import DeribitClient, DeribitRPCError, OrderOutcomeUnknown, SYMBOL_MAP
 from f09_resilience import TokenBucketRateLimiter, reconcile_protected_positions, retry_with_jitter
 from deribit_execution_gateway import create_deribit_execution_gateway
@@ -570,9 +570,55 @@ def ratchet_open_position_stops(
     updates: list[dict[str, Any]] = []
     open_orders_getter = getattr(client, "get_all_open_orders", None)
     open_orders = open_orders_getter() if callable(open_orders_getter) else []
+    ledger_ref = getattr(gateway, "ledger", None)
+    unresolved_for_q: list[Mapping[str, Any]] = []
+    if ledger_ref is not None and hasattr(ledger_ref, "unresolved_intents"):
+        try:
+            unresolved_for_q = list(
+                ledger_ref.unresolved_intents(
+                    exchange=getattr(gateway, "exchange", "DERIBIT"),
+                    environment=getattr(gateway, "environment", "testnet"),
+                    account_id=getattr(gateway, "account_id", ""),
+                )
+                or []
+            )
+        except Exception:
+            unresolved_for_q = []
+    canary_quarantined = find_canary_quarantined_instruments(
+        open_orders=open_orders,
+        open_positions=positions,
+        unresolved_intents=unresolved_for_q,
+    )
+    linked_f09_insts = {
+        str(u.get("instrument_id") or "")
+        for u in unresolved_for_q
+        if not bool(u.get("reduce_only")) and "_canary_" not in str(u.get("client_order_id") or "").lower()
+    }
+    if ledger_ref is not None and hasattr(ledger_ref, "protected_entry_intents"):
+        try:
+            for p_row in (
+                ledger_ref.protected_entry_intents(
+                    exchange=getattr(gateway, "exchange", "DERIBIT"),
+                    environment=getattr(gateway, "environment", "testnet"),
+                    account_id=getattr(gateway, "account_id", ""),
+                )
+                or []
+            ):
+                if "_canary_" not in str(p_row.get("client_order_id") or "").lower():
+                    linked_f09_insts.add(str(p_row.get("instrument_id") or ""))
+        except Exception:
+            pass
 
     for pos in positions:
         inst = str(pos.get("instrument_name") or "")
+        if inst in canary_quarantined or (inst in DEFAULT_CANARY_INSTRUMENTS and inst not in linked_f09_insts):
+            updates.append({
+                "symbol": inst_to_sym.get(inst, inst),
+                "instrument_name": inst,
+                "status": "HOLD_UNLINKED_CANARY_POSITION_ALERT",
+                "reason": "canary_quarantine_no_ratchet_no_flatten",
+            })
+            continue
         sym = inst_to_sym.get(inst)
         bar = latest_bar_by_inst.get(inst)
         if not sym or not bar:
@@ -647,12 +693,32 @@ def ratchet_open_position_stops(
                                     client.cancel_order(oid)
                                 except Exception:
                                     pass
+                            # Read cancelled order back through observe_order_state before sizing any new flatten
+                            if oid and hasattr(client, "get_order") and gateway is not None and hasattr(gateway, "observe_order_state"):
+                                try:
+                                    raw_ro = client.get_order(oid)
+                                    ro_snap = raw_ro.get("order", raw_ro) if isinstance(raw_ro, Mapping) and isinstance(raw_ro.get("order"), Mapping) else raw_ro
+                                    if isinstance(ro_snap, Mapping):
+                                        gateway.observe_order_state(ro_snap, client=client)
+                                except Exception:
+                                    pass
                         if resting_ro:
                             flat_rec["cancelled_prior_reduce_only_orders"] = [str(o.get("order_id") or "") for o in resting_ro]
+                        # Re-read fresh position AFTER cancel + observe_order_state and compute flatten size from it
+                        fresh_size = quantized_size
+                        if hasattr(client, "get_position_size"):
+                            fresh_raw = abs(float(client.get_position_size(sym) or 0.0))
+                            fresh_size = float(client.round_amount(sym, fresh_raw)) if hasattr(client, "round_amount") else fresh_raw
+                            flat_rec["post_cancel_position_size"] = fresh_raw
+                        dust_tol_pre = min_amt if min_amt > 0 else 1e-9
+                        if fresh_size <= 0.0 or fresh_size < dust_tol_pre:
+                            flat_rec["status"] = "FLATTENED_BY_PRIOR_RESTING_ORDER"
+                            updates.append(flat_rec)
+                            continue
                         if hasattr(client, "place_reduce_only_market_order"):
-                            client.place_reduce_only_market_order(sym, close_side, quantized_size, client_label=flat_lbl)
+                            client.place_reduce_only_market_order(sym, close_side, fresh_size, client_label=flat_lbl)
                         elif hasattr(client, "place_market_order"):
-                            client.place_market_order(sym, close_side, quantized_size, reduce_only=True, client_label=flat_lbl)
+                            client.place_market_order(sym, close_side, fresh_size, reduce_only=True, client_label=flat_lbl)
                         flat_rec["flatten_label"] = flat_lbl
                         # Two consecutive reads to verify flatness (never claim flat blindly)
                         verified_flat = True
@@ -1068,6 +1134,16 @@ def execute_f09_testnet_cycle(
 
         sym = cand["symbol"]
         inst = cand["instrument_name"]
+        _entry_open_orders = client.get_all_open_orders() if hasattr(client, "get_all_open_orders") else []
+        _canary_q_insts = find_canary_quarantined_instruments(
+            open_orders=_entry_open_orders,
+            open_positions=active_open_all,
+        )
+        if inst in _canary_q_insts:
+            if inst in dec_by_inst:
+                dec_by_inst[inst]["decision"] = "SKIP"
+                dec_by_inst[inst]["reason_code"] = "CANARY_QUARANTINED"
+            continue
         if inst in quarantined:
             if inst in dec_by_inst:
                 dec_by_inst[inst]["decision"] = "SKIP"

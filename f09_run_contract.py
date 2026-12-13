@@ -268,10 +268,18 @@ EXECUTION_HASH_FILES = (
     "execution_runtime.py",
     "daily_risk_control.py",
     "f09_run_contract.py",
+    "f09_resilience.py",
+    "f09_graduation_gates.py",
+    "f09_neon_telemetry.py",
     "scripts/run_f09_testnet_live.py",
     "scripts/run_f09_canary.py",
+    "requirements.txt",
+    "requirements-postgres.txt",
     ".github/workflows/pipeline_f09_4h_testnet.yml",
+    ".github/workflows/ci_test_gate.yml",
 )
+
+DEFAULT_CANARY_INSTRUMENTS = frozenset({"DOGE_USDC-PERPETUAL"})
 
 
 def compute_exec_code_hash(repo_root: str | Path = ".") -> str:

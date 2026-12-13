@@ -149,3 +149,72 @@ def test_exec_code_hash_and_canary_quarantine_isolation() -> None:
 
     assert run_canary_reconcile_via_production_path(_FakeGw(), object(), flat_recheck_delay_s=0.0) == {"ok": True}
     assert called == [("F09", 0.0)]
+
+
+def test_exec_code_hash_ignores_research_and_tracks_client_changes(tmp_path) -> None:
+    from f09_run_contract import EXECUTION_HASH_FILES, compute_exec_code_hash
+    from scripts.run_f09_canary import evaluate_canary_stop_outcome
+
+    for rel in EXECUTION_HASH_FILES:
+        p = tmp_path / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(f"# stub {rel}\n", encoding="utf-8")
+
+    h_base = compute_exec_code_hash(tmp_path)
+
+    # Research file change MUST leave exec_code_hash unchanged
+    res_file = tmp_path / "research" / "a01" / "analyst.py"
+    res_file.parent.mkdir(parents=True, exist_ok=True)
+    res_file.write_text("MODEL = 'changed'\n", encoding="utf-8")
+    assert compute_exec_code_hash(tmp_path) == h_base
+
+    # Client file change MUST change exec_code_hash
+    (tmp_path / "deribit_client.py").write_text("# modified client\n", encoding="utf-8")
+    assert compute_exec_code_hash(tmp_path) != h_base
+
+    # Untriggered native stop within window MUST be INCONCLUSIVE, never PASS
+    inc = evaluate_canary_stop_outcome(
+        scenario="native_stop_trigger",
+        stop_triggered=False,
+        reconciled_state="PROTECTED",
+        post_invariants_passed=False,
+    )
+    assert inc["outcome"] == "INCONCLUSIVE"
+
+
+def test_ratchet_holds_unlinked_canary_position_without_flattening() -> None:
+    from scripts.run_f09_testnet_live import ratchet_open_position_stops
+
+    placed = []
+
+    class _FakeClient:
+        def get_all_open_orders(self):
+            return []
+
+        def place_reduce_only_market_order(self, *args, **kwargs):
+            placed.append((args, kwargs))
+
+    class _EmptyLedger:
+        def unresolved_intents(self, **kwargs):
+            return []
+
+        def protected_entry_intents(self, **kwargs):
+            return []
+
+    class _FakeGw:
+        exchange = "DERIBIT"
+        environment = "testnet"
+        account_id = "deribit_testnet_f09"
+        ledger = _EmptyLedger()
+
+    updates = ratchet_open_position_stops(
+        client=_FakeClient(),
+        gateway=_FakeGw(),
+        positions=[{"instrument_name": "DOGE_USDC-PERPETUAL", "size": 100.0, "direction": "buy", "average_price": 0.05}],
+        latest_bar_by_inst={"DOGE_USDC-PERPETUAL": {"close": 0.05, "atr": 0.001}},
+        spec={},
+        allow_live_orders=True,
+    )
+    assert len(updates) == 1
+    assert updates[0]["status"] == "HOLD_UNLINKED_CANARY_POSITION_ALERT"
+    assert placed == []

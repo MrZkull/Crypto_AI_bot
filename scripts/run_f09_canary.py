@@ -137,6 +137,49 @@ def run_canary_reconcile_via_production_path(gateway: Any, client: Any, *, flat_
     return gateway.reconcile_unresolved_intents(client, lane="F09", flat_recheck_delay_s=flat_recheck_delay_s)
 
 
+
+
+def evaluate_canary_stop_outcome(
+    *,
+    scenario: str,
+    stop_triggered: bool,
+    reconciled_state: str,
+    post_invariants_passed: bool,
+) -> dict[str, Any]:
+    """Classify canary result; an untriggered native stop within the window is INCONCLUSIVE, never PASS."""
+    if scenario == "native_stop_trigger" and not stop_triggered:
+        return {
+            "outcome": "INCONCLUSIVE",
+            "scenario_triggered": "none",
+            "reason": "native_stop_did_not_trigger_within_window",
+        }
+    if not post_invariants_passed or reconciled_state not in ("FLAT_VERIFIED", "FLAT_UNEXPLAINED"):
+        return {
+            "outcome": "FAIL",
+            "scenario_triggered": scenario,
+            "reason": f"reconciled_state={reconciled_state},post_invariants_passed={post_invariants_passed}",
+        }
+    return {
+        "outcome": "PASS",
+        "scenario_triggered": scenario,
+        "reconciled_state": reconciled_state,
+    }
+
+
+def build_oob_operator_close_plan(*, instrument: str, entry_side: str, quantity: float) -> dict[str, Any]:
+    """Deterministic out-of-band reduce-only market close not recorded in the ledger (operator-action shape)."""
+    close_side = "SELL" if entry_side.upper() == "LONG" else "BUY"
+    return {
+        "scenario": "out_of_band_close",
+        "instrument_name": instrument,
+        "side": close_side,
+        "quantity": float(quantity),
+        "reduce_only": True,
+        "record_in_ledger": False,
+        "expected_next_run_states": ["FLAT_VERIFIED", "FLAT_UNEXPLAINED"],
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="F09 multi-run micro-size Gate O-1 canary.")
     parser.add_argument(

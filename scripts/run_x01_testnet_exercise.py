@@ -360,6 +360,8 @@ def summarize_x01_scenario_coverage(
         "x01_clean_dates": consec_dates,
         "total_clean_days": len(valid_clean_days),
         "daily_cycle_counts": {d: len(ckeys) for d, ckeys in sorted(day_completed_cycles.items())},
+        "gate_version": "GATE_O_V2_90PCT_43_OF_48_DISTINCT_CYCLES",
+        "distinct_cycle_index_enforced": True,
         "min_cycles_required_per_day": min_cycles_required,
         "gate_o_x01_ready": (
             consec_days >= 14
