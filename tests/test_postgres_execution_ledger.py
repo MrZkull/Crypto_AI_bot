@@ -175,14 +175,22 @@ def test_real_postgres_order_ledger_lifecycle_and_restart():
 
 @pytest.mark.skipif(not POSTGRES_DSN, reason="Set EXECUTION_LEDGER_TEST_DSN to run real PostgreSQL integration tests")
 def test_real_postgres_lease_has_one_winner_across_independent_connections():
+    # Initialize schema once before concurrent workers so DDL lock contention does not break the barrier.
+    bootstrap = _integration_ledger()
+    bootstrap.close()
+
     key = "integration-lease-" + uuid.uuid4().hex
     owners = ["owner-A-" + uuid.uuid4().hex[:8], "owner-B-" + uuid.uuid4().hex[:8]]
     barrier = threading.Barrier(2)
 
     def acquire(owner):
-        ledger = _integration_ledger()
+        ledger = PostgresExecutionLedger(
+            POSTGRES_DSN,
+            sslmode=POSTGRES_SSLMODE,
+            initialize_schema=False,
+        )
         try:
-            barrier.wait(timeout=10)
+            barrier.wait(timeout=15)
             return ledger.acquire_run_lease(key, owner, ttl_seconds=30)
         finally:
             ledger.close()
