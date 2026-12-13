@@ -746,6 +746,31 @@ class DeribitExecutionGateway:
                 )
                 self.ledger.deactivate_protection_links(intent["intent_id"], **self._lease_kwargs())
 
+
+    def _cancel_resting_stops_for_flat_instrument(self, client: Any, instrument_id: str) -> None:
+        """Cancel any resting stop_market order on instrument_id once exchange position is verified flat."""
+        if not instrument_id or client is None or not hasattr(client, "cancel_order"):
+            return
+        try:
+            open_ords = (
+                list(client.get_open_orders_by_instrument(instrument_id) or [])
+                if hasattr(client, "get_open_orders_by_instrument")
+                else [
+                    o for o in (list(client.get_all_open_orders() or []) if hasattr(client, "get_all_open_orders") else [])
+                    if str(o.get("instrument_name") or "") == instrument_id
+                ]
+            )
+        except Exception:
+            return
+        for o in open_ords:
+            if str(o.get("order_type") or "").lower() == "stop_market":
+                oid = str(o.get("order_id") or "").strip()
+                if oid:
+                    try:
+                        client.cancel_order(oid)
+                    except Exception:
+                        pass
+
     def reconcile_unresolved_intents(
         self,
         client: Any,
@@ -957,6 +982,7 @@ class DeribitExecutionGateway:
                                 "unresolved_child_intents_empty": True,
                                 "reason": "linked_protective_or_exit_fill_verified",
                             })
+                            self._cancel_resting_stops_for_flat_instrument(client, inst)
                             res = self.ledger.mark_flat_verified(
                                 intent["intent_id"],
                                 evidence=ev,
