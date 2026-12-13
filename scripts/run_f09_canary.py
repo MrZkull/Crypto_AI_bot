@@ -212,6 +212,12 @@ def _execute_live_canary_phase(*, phase: str, instrument: str, run_tag: str) -> 
         prior_rec = run_canary_reconcile_via_production_path(gateway, client, flat_recheck_delay_s=0.5)
 
         if phase == "verify-post":
+            unresolved_pre = gateway.ledger.unresolved_intents(
+                exchange="DERIBIT", environment="testnet", account_id=gateway.account_id
+            )
+            pos_chk = [p for p in client.get_positions() if str(p.get("instrument_name") or "") == instrument and abs(float(p.get("size") or 0.0)) > 1e-8]
+            if not pos_chk and len(unresolved_pre) == 0:
+                gateway._cancel_resting_stops_for_flat_instrument(client, instrument)
             pos1 = [p for p in client.get_positions() if str(p.get("instrument_name") or "") == instrument]
             ord1 = [o for o in client.get_all_open_orders() if str(o.get("instrument_name") or "") == instrument]
             time.sleep(0.5)
