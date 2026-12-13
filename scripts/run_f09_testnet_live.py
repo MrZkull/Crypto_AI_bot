@@ -702,19 +702,19 @@ def ratchet_open_position_stops(
                                         gateway.observe_order_state(ro_snap, client=client)
                                 except Exception:
                                     pass
+                        fresh_size = quantized_size
                         if resting_ro:
                             flat_rec["cancelled_prior_reduce_only_orders"] = [str(o.get("order_id") or "") for o in resting_ro]
-                        # Re-read fresh position AFTER cancel + observe_order_state and compute flatten size from it
-                        fresh_size = quantized_size
-                        if hasattr(client, "get_position_size"):
-                            fresh_raw = abs(float(client.get_position_size(sym) or 0.0))
-                            fresh_size = float(client.round_amount(sym, fresh_raw)) if hasattr(client, "round_amount") else fresh_raw
-                            flat_rec["post_cancel_position_size"] = fresh_raw
-                        dust_tol_pre = min_amt if min_amt > 0 else 1e-9
-                        if fresh_size <= 0.0 or fresh_size < dust_tol_pre:
-                            flat_rec["status"] = "FLATTENED_BY_PRIOR_RESTING_ORDER"
-                            updates.append(flat_rec)
-                            continue
+                            # Re-read fresh position AFTER cancel + observe_order_state and compute flatten size from it
+                            if hasattr(client, "get_position_size"):
+                                fresh_raw = abs(float(client.get_position_size(sym) or 0.0))
+                                fresh_size = float(client.round_amount(sym, fresh_raw)) if hasattr(client, "round_amount") else fresh_raw
+                                flat_rec["post_cancel_position_size"] = fresh_raw
+                            dust_tol_pre = min_amt if min_amt > 0 else 1e-9
+                            if fresh_size <= 0.0 or fresh_size < dust_tol_pre:
+                                flat_rec["status"] = "FLATTENED_BY_PRIOR_RESTING_ORDER"
+                                updates.append(flat_rec)
+                                continue
                         if hasattr(client, "place_reduce_only_market_order"):
                             client.place_reduce_only_market_order(sym, close_side, fresh_size, client_label=flat_lbl)
                         elif hasattr(client, "place_market_order"):
