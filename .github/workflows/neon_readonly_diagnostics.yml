@@ -1,0 +1,26 @@
+﻿name: Neon Read-Only Ledger Diagnostics
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  readonly-sql-diag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+      - name: Install minimal Postgres driver
+        run: pip install "psycopg[binary]>=3.2,<4" certifi
+      - name: Run Read-Only Neon Diagnostics (Queries A, B, C + Method Diff)
+        env:
+          PYTHONPATH: .
+          EXECUTION_LEDGER_DSN: ${{ secrets.EXECUTION_LEDGER_DSN }}
+          X01_NEON_DSN: ${{ secrets.X01_NEON_DSN }}
+        run: python scripts/neon_readonly_diagnostics.py
