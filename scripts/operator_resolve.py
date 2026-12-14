@@ -255,12 +255,23 @@ def main() -> int:
         if not args.confirm_sha256 or args.confirm_sha256.strip() != plan["plan_sha256"]:
             raise RuntimeError(f"Confirmation hash mismatch: expected {plan['plan_sha256']}, got {args.confirm_sha256!r}")
 
-        fence = ledger.acquire_fenced_run_lease(
-            f"DERIBIT:TESTNET:{args.account_id}", f"op-resolve-{args.run_id}", ttl_seconds=120.0
-        )
-        if fence is None:
-            raise RuntimeError("Could not acquire writer lease for operator resolution")
+        import random
+        from exchange_reliability import StaleWriterFence
 
+        lease_key = f"DERIBIT:TESTNET:{args.account_id}"
+        owner_id = f"op-resolve-{args.run_id}"
+
+        def _acquire_fence_bounded(max_wait_s: float = 150.0):
+            deadline = time.monotonic() + max_wait_s
+            while True:
+                f = ledger.acquire_fenced_run_lease(lease_key, owner_id, ttl_seconds=120.0)
+                if f is not None:
+                    return f
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("Could not acquire writer lease for operator resolution within timeout")
+                time.sleep(min(8.0 + random.uniform(0.2, 2.0), max(0.2, deadline - time.monotonic())))
+
+        fence = _acquire_fence_bounded()
         coordinator = ExecutionCoordinator(
             ledger,
             CircuitBreaker(),
@@ -276,20 +287,28 @@ def main() -> int:
                 ev_json = json.dumps(item["evidence"], sort_keys=True, default=str)
                 ev_hash = _canonical_hash(item["evidence"])
                 res_id = f"opres_{uuid.uuid4().hex[:20]}"
-                if item["action"] == "TRANSITION_CHILD_CANCELLED":
-                    coordinator.reconcile_orphan_stop_order_gone(
-                        item["target_id"],
-                        evidence_ref=res_id,
-                        exchange_order_id=item["evidence"].get("order_id"),
-                        details={**item["evidence"], "operator_resolution_id": res_id, "reason_code": args.reason_code},
-                    )
-                elif item["action"] == "RESOLVE_FLAT_UNEXPLAINED":
-                    ledger.resolve_flat_unexplained(
-                        item["target_id"],
-                        reason=args.reason_code,
-                        evidence={**item["evidence"], "operator_resolution_id": res_id},
-                        writer_fence=fence,
-                    )
+                for attempt in range(4):
+                    try:
+                        if item["action"] == "TRANSITION_CHILD_CANCELLED":
+                            coordinator.reconcile_orphan_stop_order_gone(
+                                item["target_id"],
+                                evidence_ref=res_id,
+                                exchange_order_id=item["evidence"].get("order_id"),
+                                details={**item["evidence"], "operator_resolution_id": res_id, "reason_code": args.reason_code},
+                            )
+                        elif item["action"] == "RESOLVE_FLAT_UNEXPLAINED":
+                            ledger.resolve_flat_unexplained(
+                                item["target_id"],
+                                reason=args.reason_code,
+                                evidence={**item["evidence"], "operator_resolution_id": res_id},
+                                writer_fence=coordinator.writer_fence,
+                            )
+                        break
+                    except StaleWriterFence:
+                        if attempt >= 3:
+                            raise
+                        fence = _acquire_fence_bounded(max_wait_s=60.0)
+                        coordinator.writer_fence = fence
                 try:
                     ledger.record_operator_resolution(
                         resolution_id=res_id, exchange="DERIBIT", environment="testnet",
