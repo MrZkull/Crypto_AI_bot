@@ -18,6 +18,7 @@ import requests
 os.environ.setdefault("SSL_CERT_FILE", certifi.where())
 os.environ.setdefault("PGSSLROOTCERT", certifi.where())
 
+from exchange_reliability import CircuitBreaker
 from execution_coordinator import ExecutionCoordinator
 from postgres_execution_ledger import PostgresExecutionLedger
 
@@ -262,6 +263,7 @@ def main() -> int:
 
         coordinator = ExecutionCoordinator(
             ledger,
+            CircuitBreaker(),
             exchange="DERIBIT",
             environment="testnet",
             account_id=args.account_id,
