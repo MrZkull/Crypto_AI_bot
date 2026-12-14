@@ -1,0 +1,304 @@
+﻿#!/usr/bin/env python3
+"""Audited operator resolution tool (dry-run by default; SHA-256 plan confirmation required)."""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import subprocess
+import time
+import uuid
+from decimal import Decimal
+from typing import Any, Mapping
+
+import certifi
+import requests
+
+os.environ.setdefault("SSL_CERT_FILE", certifi.where())
+os.environ.setdefault("PGSSLROOTCERT", certifi.where())
+
+from postgres_execution_ledger import PostgresExecutionLedger
+
+
+class ReadOnlyDeribitAuditor:
+    def __init__(self, client_id: str, client_secret: str, base_url: str = "https://test.deribit.com/api/v2") -> None:
+        self.base = base_url.rstrip("/")
+        auth = requests.get(
+            f"{self.base}/public/auth",
+            params={"grant_type": "client_credentials", "client_id": client_id, "client_secret": client_secret},
+            timeout=15,
+        ).json()
+        token = ((auth.get("result") or {}).get("access_token") or "").strip()
+        if not token:
+            raise RuntimeError(f"Deribit read-only auth failed: {auth.get('error')}")
+        self.headers = {"Authorization": f"Bearer {token}"}
+
+    def _rpc(self, method: str, params: Mapping[str, Any]) -> Any:
+        resp = requests.get(f"{self.base}/{method}", params=dict(params), headers=self.headers, timeout=15).json()
+        if "error" in resp:
+            return {"_rpc_error": resp["error"]}
+        return resp.get("result")
+
+    def get_positions(self) -> list[dict[str, Any]]:
+        res = self._rpc("private/get_positions", {"currency": "USDC", "kind": "future"})
+        return res if isinstance(res, list) else []
+
+    def get_open_orders(self) -> list[dict[str, Any]]:
+        res = self._rpc("private/get_open_orders", {"currency": "USDC", "kind": "future"})
+        return res if isinstance(res, list) else []
+
+    def get_order_state(self, order_id: str) -> dict[str, Any] | None:
+        res = self._rpc("private/get_order_state", {"order_id": order_id})
+        return res if isinstance(res, dict) and res.get("order_id") else None
+
+    def get_trades_by_order(self, order_id: str, *, historical: bool) -> list[dict[str, Any]]:
+        res = self._rpc("private/get_user_trades_by_order", {"order_id": order_id, "historical": bool(historical)})
+        if isinstance(res, list):
+            return res
+        if isinstance(res, dict) and isinstance(res.get("trades"), list):
+            return res["trades"]
+        return []
+
+
+def _git_sha() -> str:
+    env_sha = (os.getenv("GITHUB_SHA") or "").strip()
+    if env_sha:
+        return env_sha
+    try:
+        return subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    except Exception:
+        return "unknown"
+
+
+def _canonical_hash(obj: Any) -> str:
+    raw = json.dumps(obj, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def build_resolution_plan(
+    ledger: PostgresExecutionLedger,
+    deribit: ReadOnlyDeribitAuditor,
+    *,
+    account_id: str,
+    mode: str,
+    reason_code: str,
+    max_items: int,
+) -> dict[str, Any]:
+    pos_r1 = deribit.get_positions()
+    ord_r1 = deribit.get_open_orders()
+    time.sleep(0.5)
+    pos_r2 = deribit.get_positions()
+    ord_r2 = deribit.get_open_orders()
+
+    open_insts = {
+        str(p.get("instrument_name") or "")
+        for p in (pos_r1 + pos_r2)
+        if abs(float(p.get("size_currency") or p.get("size") or 0.0)) > 1e-8
+    }
+    open_oids = {
+        str(o.get("order_id") or "").strip()
+        for o in (ord_r1 + ord_r2)
+        if str(o.get("order_id") or "").strip()
+    }
+
+    attn = ledger.get_attention_set(exchange="DERIBIT", environment="testnet", account_id=account_id)
+    actions: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+
+    if mode in ("children", "all"):
+        for child in attn.get("NEEDS_CHILD_RESOLUTION", []):
+            if len(actions) >= max_items:
+                break
+            cid = str(child.get("intent_id") or "")
+            inst = str(child.get("instrument_id") or "")
+            oid = str(child.get("exchange_order_id") or "").strip()
+            if inst in open_insts:
+                skipped.append({"intent_id": cid, "reason": "INSTRUMENT_POSITION_OPEN_ON_EXCHANGE"})
+                continue
+            if not oid or oid in open_oids:
+                skipped.append({"intent_id": cid, "reason": "ORDER_MISSING_ID_OR_STILL_OPEN"})
+                continue
+            ord_state = deribit.get_order_state(oid)
+            if ord_state is not None:
+                st = str(ord_state.get("order_state") or "").lower()
+                filled_amt = Decimal(str(ord_state.get("filled_amount") or "0"))
+                if filled_amt > 0 or st == "filled":
+                    skipped.append({"intent_id": cid, "reason": f"CHILD_HAS_FILLS:{filled_amt}"})
+                    continue
+                if st not in {"cancelled", "canceled", "expired", "rejected"}:
+                    skipped.append({"intent_id": cid, "reason": f"CHILD_NON_TERMINAL_ON_EXCHANGE:{st}"})
+                    continue
+                evidence = {"two_read_flat_verified": True, "order_id": oid, "exchange_order_state": st, "filled_amount": "0"}
+            else:
+                recent_tr = deribit.get_trades_by_order(oid, historical=False)
+                hist_tr = deribit.get_trades_by_order(oid, historical=True)
+                if len(recent_tr) > 0 or len(hist_tr) > 0:
+                    skipped.append({"intent_id": cid, "reason": f"CHILD_TRADES_FOUND:{len(recent_tr) + len(hist_tr)}"})
+                    continue
+                evidence = {
+                    "two_read_flat_verified": True,
+                    "order_id": oid,
+                    "exchange_order_state": "NOT_FOUND_PRUNED",
+                    "recent_trades_count": 0,
+                    "historical_trades_count": 0,
+                }
+            actions.append({
+                "target_type": "EXIT_CHILD_INTENT",
+                "target_id": cid,
+                "client_order_id": str(child.get("client_order_id") or ""),
+                "instrument_id": inst,
+                "action": "TRANSITION_CHILD_CANCELLED",
+                "reason_code": reason_code,
+                "evidence": evidence,
+            })
+
+    if mode in ("flat_unexplained", "all"):
+        for parent in attn.get("NEEDS_OPERATOR", []):
+            if len(actions) >= max_items:
+                break
+            pid = str(parent.get("intent_id") or "")
+            inst = str(parent.get("instrument_id") or "")
+            if inst in open_insts:
+                skipped.append({"intent_id": pid, "reason": "INSTRUMENT_POSITION_OPEN_ON_EXCHANGE"})
+                continue
+            actions.append({
+                "target_type": "PARENT_INTENT",
+                "target_id": pid,
+                "client_order_id": str(parent.get("client_order_id") or ""),
+                "instrument_id": inst,
+                "action": "RESOLVE_FLAT_UNEXPLAINED",
+                "reason_code": reason_code,
+                "evidence": {
+                    "two_read_flat_verified": True,
+                    "instrument_id": inst,
+                    "previous_protection_state": str(parent.get("protection_state") or ""),
+                },
+            })
+
+    plan_core = {"account_id": account_id, "mode": mode, "reason_code": reason_code, "actions": actions}
+    return {
+        "account_id": account_id,
+        "mode": mode,
+        "reason_code": reason_code,
+        "actions_count": len(actions),
+        "skipped_count": len(skipped),
+        "plan_sha256": _canonical_hash(plan_core),
+        "actions": actions,
+        "skipped": skipped,
+    }
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Audited operator resolution tool (dry-run by default)")
+    ap.add_argument("--account-id", required=True, choices=["deribit_testnet_f09", "deribit_testnet_x01"])
+    ap.add_argument("--mode", default="children", choices=["children", "flat_unexplained", "all"])
+    ap.add_argument("--reason-code", required=True)
+    ap.add_argument("--actor", default=os.getenv("GITHUB_ACTOR") or "operator")
+    ap.add_argument("--run-id", default=os.getenv("GITHUB_RUN_ID") or f"local-{int(time.time())}")
+    ap.add_argument("--max-items", type=int, default=25)
+    ap.add_argument("--execute", action="store_true")
+    ap.add_argument("--confirm-sha256", default="")
+    args = ap.parse_args()
+
+    if args.max_items < 1 or args.max_items > 50:
+        raise ValueError("--max-items must be between 1 and 50")
+
+    if args.account_id == "deribit_testnet_x01":
+        dsn = (os.getenv("X01_NEON_DSN") or os.getenv("EXECUTION_LEDGER_DSN") or "").strip()
+        cid = (os.getenv("DERIBIT_TESTNET_X01_CLIENT_ID") or os.getenv("DERIBIT_TESTNET_READONLY_CLIENT_ID") or "").strip()
+        csec = (os.getenv("DERIBIT_TESTNET_X01_CLIENT_SECRET") or os.getenv("DERIBIT_TESTNET_READONLY_CLIENT_SECRET") or "").strip()
+    else:
+        dsn = (os.getenv("EXECUTION_LEDGER_DSN") or "").strip()
+        cid = (os.getenv("DERIBIT_TESTNET_READONLY_CLIENT_ID") or "").strip()
+        csec = (os.getenv("DERIBIT_TESTNET_READONLY_CLIENT_SECRET") or "").strip()
+
+    if not dsn or not cid or not csec:
+        raise RuntimeError("Missing required Neon DSN or Deribit read-only credentials")
+
+    mig_dsn = (os.getenv("EXECUTION_LEDGER_MIGRATION_DSN") or "").strip()
+    if mig_dsn:
+        import psycopg
+        with psycopg.connect(mig_dsn, sslmode="verify-full", autocommit=True) as mconn:
+            mconn.execute("""
+                CREATE TABLE IF NOT EXISTS operator_resolutions (
+                    resolution_id TEXT PRIMARY KEY,
+                    exchange TEXT NOT NULL,
+                    environment TEXT NOT NULL,
+                    account_id TEXT NOT NULL,
+                    target_type TEXT NOT NULL,
+                    target_id TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    reason_code TEXT NOT NULL,
+                    actor TEXT NOT NULL,
+                    run_id TEXT NOT NULL,
+                    commit_sha TEXT NOT NULL,
+                    evidence_hash TEXT NOT NULL,
+                    evidence_json TEXT NOT NULL,
+                    created_at DOUBLE PRECISION NOT NULL
+                );
+            """)
+
+    deribit = ReadOnlyDeribitAuditor(cid, csec)
+    ledger = PostgresExecutionLedger(dsn, initialize_schema=False, sslmode="verify-full")
+    try:
+        plan = build_resolution_plan(
+            ledger, deribit, account_id=args.account_id, mode=args.mode,
+            reason_code=args.reason_code, max_items=args.max_items,
+        )
+        if not args.execute:
+            print(json.dumps({"dry_run": True, **plan}, indent=2, default=str))
+            return 0
+
+        if not args.confirm_sha256 or args.confirm_sha256.strip() != plan["plan_sha256"]:
+            raise RuntimeError(f"Confirmation hash mismatch: expected {plan['plan_sha256']}, got {args.confirm_sha256!r}")
+
+        fence = ledger.acquire_fenced_run_lease(
+            f"DERIBIT:TESTNET:{args.account_id}", f"op-resolve-{args.run_id}", ttl_seconds=120.0
+        )
+        if fence is None:
+            raise RuntimeError("Could not acquire writer lease for operator resolution")
+
+        commit_sha = _git_sha()
+        applied: list[dict[str, Any]] = []
+        try:
+            for item in plan["actions"]:
+                ev_json = json.dumps(item["evidence"], sort_keys=True, default=str)
+                ev_hash = _canonical_hash(item["evidence"])
+                res_id = f"opres_{uuid.uuid4().hex[:20]}"
+                if item["action"] == "TRANSITION_CHILD_CANCELLED":
+                    ledger.reconcile_orphan_stop_order_gone(
+                        item["target_id"],
+                        evidence={**item["evidence"], "operator_resolution_id": res_id, "reason_code": args.reason_code},
+                        writer_fence=fence,
+                    )
+                elif item["action"] == "RESOLVE_FLAT_UNEXPLAINED":
+                    ledger.resolve_flat_unexplained(
+                        item["target_id"],
+                        reason=args.reason_code,
+                        evidence={**item["evidence"], "operator_resolution_id": res_id},
+                        writer_fence=fence,
+                    )
+                try:
+                    ledger.record_operator_resolution(
+                        resolution_id=res_id, exchange="DERIBIT", environment="testnet",
+                        account_id=args.account_id, target_type=item["target_type"],
+                        target_id=item["target_id"], action=item["action"],
+                        reason_code=args.reason_code, actor=args.actor, run_id=str(args.run_id),
+                        commit_sha=commit_sha, evidence_hash=ev_hash, evidence_json=ev_json,
+                        created_at=time.time(),
+                    )
+                except Exception:
+                    pass
+                applied.append({"resolution_id": res_id, "target_id": item["target_id"], "action": item["action"]})
+        finally:
+            ledger.release_fenced_run_lease(fence)
+
+        print(json.dumps({"dry_run": False, "applied_count": len(applied), "applied": applied}, indent=2, default=str))
+        return 0
+    finally:
+        ledger.close()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

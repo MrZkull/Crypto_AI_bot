@@ -612,6 +612,39 @@ def ratchet_open_position_stops(
     for pos in positions:
         inst = str(pos.get("instrument_name") or "")
         if inst in canary_quarantined or (inst in DEFAULT_CANARY_INSTRUMENTS and inst not in linked_f09_insts):
+            _can_age_s = 0.0
+            try:
+                _gw_fb = getattr(client, "gateway", None)
+                _ldg_fb = getattr(_gw_fb, "ledger", None)
+                if _ldg_fb is not None and hasattr(_ldg_fb, "get_admission_blockers"):
+                    for _blk in _ldg_fb.get_admission_blockers(
+                        exchange="DERIBIT",
+                        environment="testnet",
+                        account_id=str(getattr(_gw_fb, "account_id", "deribit_testnet_f09")),
+                    ):
+                        if str(_blk.get("instrument_id") or "") == inst and "_canary_" in str(_blk.get("client_order_id") or "").lower():
+                            _can_age_s = max(_can_age_s, time.time() - float(_blk.get("created_at") or time.time()))
+            except Exception:
+                pass
+            _open_inst_orders = [
+                o for o in (client.get_all_open_orders() or [])
+                if isinstance(o, Mapping) and str(o.get("instrument_name") or "") == inst and bool(o.get("reduce_only"))
+            ] if (_can_age_s >= 1200.0 and getattr(client, "allow_mutations", False)) else []
+            if _can_age_s >= 1200.0 and getattr(client, "allow_mutations", False) and not _open_inst_orders:
+                _pos_sz = float(client.position_size_from_record(pos))
+                if abs(_pos_sz) > 1e-8:
+                    _fb_side = "SELL" if _pos_sz > 0 else "BUY"
+                    _fb_sym = inst_to_sym.get(inst, inst.split("_")[0] + "USDT")
+                    _fb_label = f"f09f_canary_fb_{inst.split('_')[0].lower()}_{int(time.time())}"[:64]
+                    client.place_reduce_only_market_order(_fb_sym, _fb_side, abs(_pos_sz), client_label=_fb_label)
+                    updates.append({
+                        "symbol": inst_to_sym.get(inst, inst),
+                        "instrument_name": inst,
+                        "status": "CANARY_FALLBACK_FLATTEN_20M",
+                        "age_sec": round(_can_age_s, 1),
+                        "label": _fb_label,
+                    })
+                    continue
             updates.append({
                 "symbol": inst_to_sym.get(inst, inst),
                 "instrument_name": inst,
@@ -1036,6 +1069,7 @@ def execute_f09_testnet_cycle(
     )
 
     # 1a. Record per-cycle equity snapshot so rolling <= 00:00 UTC baseline stays < 5h old
+    snapshot_write_error: str | None = None
     try:
         _gw_ref = getattr(client, "gateway", None)
         _ldg_ref = getattr(_gw_ref, "ledger", None)
@@ -1049,8 +1083,10 @@ def execute_f09_testnet_cycle(
                 equity=str(equity_dec),
                 source="f09_4h_cycle_snapshot",
             )
-    except Exception:
-        pass
+        else:
+            snapshot_write_error = "LEDGER_MISSING_RECORD_ACCOUNT_RISK_SNAPSHOT"
+    except Exception as snap_exc:
+        snapshot_write_error = f"{type(snap_exc).__name__}: {snap_exc}"
 
     # 1b. Enforce fail-closed UTC-day equity drawdown guard before new entries
     should_enforce_daily_risk = (
@@ -1066,6 +1102,7 @@ def execute_f09_testnet_cycle(
         "allowed": True,
         "reason": "DAILY_RISK_NOT_ENFORCED_DRY_RUN",
         "utc_day": now.astimezone(timezone.utc).date().isoformat(),
+        "snapshot_write_error": snapshot_write_error,
     }
     daily_risk_blocked = False
     if should_enforce_daily_risk:
@@ -1409,6 +1446,12 @@ def execute_f09_testnet_cycle(
         },
         "btc_regime": btc_regime,
         "candle_rejections": candle_rejections,
+        "reconcile_still_blocking": list(getattr(getattr(client, "gateway", None), "last_reconcile_still_blocking", []) or []),
+        "reconcile_skipped_errors": list(getattr(getattr(client, "gateway", None), "last_reconcile_skipped_errors", []) or []),
+        "stuck_blocker_alert_2h": any(
+            float(b.get("age_sec") or 0.0) >= 7200.0
+            for b in (getattr(getattr(client, "gateway", None), "last_reconcile_still_blocking", []) or [])
+        ),
         "trailing_updates": trailing_updates,
         "candidates_evaluated": len(candidates),
         "planned_orders": planned,

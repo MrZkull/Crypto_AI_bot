@@ -10,6 +10,7 @@ from urllib.parse import urlparse
 REQUIRED_RW_TABLES = (
     "order_intents",
     "run_leases",
+    "risk_capture_leases",
     "execution_protection_links",
     "execution_exit_links",
     "execution_mutations",
@@ -20,6 +21,7 @@ REQUIRED_APPEND_TABLES = (
     "f09_decision_audit",
     "f09_forward_cycles",
     "f09_forward_symbol_decisions",
+    "account_risk_snapshots",
 )
 
 

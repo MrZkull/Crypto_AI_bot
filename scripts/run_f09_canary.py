@@ -211,6 +211,30 @@ def _execute_live_canary_phase(*, phase: str, instrument: str, run_tag: str) -> 
         # Step 0: Run normal cycle-start reconcile first so any prior cycle residue is observed
         prior_rec = run_canary_reconcile_via_production_path(gateway, client, flat_recheck_delay_s=0.5)
 
+        if phase == "reconcile":
+            reconciled_now = run_canary_reconcile_via_production_path(gateway, client, flat_recheck_delay_s=0.5)
+            pos_after = [p for p in client.get_positions() if str(p.get("instrument_name") or "") == instrument and abs(float(client.position_size_from_record(p))) > 1e-8]
+            if not pos_after:
+                gateway._cancel_resting_stops_for_flat_instrument(client, instrument)
+            ord_after = [o for o in client.get_all_open_orders() if str(o.get("instrument_name") or "") == instrument]
+            rem_blockers = gateway.ledger.get_admission_blockers(
+                exchange="DERIBIT", environment="testnet", account_id=gateway.account_id
+            ) if hasattr(gateway.ledger, "get_admission_blockers") else gateway.ledger.unresolved_intents(
+                exchange="DERIBIT", environment="testnet", account_id=gateway.account_id
+            )
+            return {
+                "phase": "reconcile",
+                "instrument": instrument,
+                "exec_code_hash": exec_hash,
+                "counts_toward_f09_strategy": False,
+                "reconciled": reconciled_now,
+                "still_blocking": getattr(gateway, "last_reconcile_still_blocking", []),
+                "skipped_errors": getattr(gateway, "last_reconcile_skipped_errors", []),
+                "unresolved_count": len(rem_blockers),
+                "exchange_positions": pos_after,
+                "exchange_orders": ord_after,
+            }
+
         if phase == "verify-post":
             unresolved_pre = gateway.ledger.unresolved_intents(
                 exchange="DERIBIT", environment="testnet", account_id=gateway.account_id
@@ -421,6 +445,7 @@ def main() -> int:
             "kill-before-stop",
             "kill-after-stop",
             "verify-post",
+    "reconcile",
         ],
     )
     parser.add_argument(

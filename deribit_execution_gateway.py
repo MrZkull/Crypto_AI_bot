@@ -364,6 +364,37 @@ class DeribitExecutionGateway:
         if existing is not None:
             raise DuplicateExecutionIntent("Client label already exists in execution ledger; reconcile before another submit")
 
+        if not reduce_only and self._exchange_client is not None and callable(getattr(self._exchange_client, "get_all_open_orders", None)):
+            live_open_orders = None
+            try:
+                live_open_orders = self._exchange_client.get_all_open_orders()
+            except Exception as open_exc:
+                if type(open_exc).__name__ == "OpenOrdersQueryError":
+                    live_open_orders = None
+                else:
+                    raise ExecutionGatewayBlocked(
+                        f"Pre-entry open-order snapshot unavailable ({type(open_exc).__name__}); no exchange request sent"
+                    ) from None
+            if isinstance(live_open_orders, list):
+                for open_ord in live_open_orders:
+                    if not isinstance(open_ord, Mapping):
+                        continue
+                    if str(open_ord.get("instrument_name") or "") != instrument:
+                        continue
+                    if not bool(open_ord.get("reduce_only")):
+                        continue
+                    oid = str(open_ord.get("order_id") or "").strip()
+                    child_row = self.ledger.get_intent_by_exchange_order_id(oid) if oid else None
+                    active_parents = (
+                        self.ledger.active_protection_parent_ids(child_row["intent_id"])
+                        if child_row is not None
+                        else []
+                    )
+                    if not active_parents:
+                        raise ExecutionGatewayBlocked(
+                            f"Unlinked open reduce-only order {oid or 'unknown'} exists on {instrument}; reconcile or cancel before new entry"
+                        )
+
         # Resolve reduce-only parent identity before creating a child intent, so
         # an ambiguous/missing parent cannot leave a permanently unresolved row.
         parent_intent = None
@@ -771,6 +802,79 @@ class DeribitExecutionGateway:
                     except Exception:
                         pass
 
+    def _reconcile_non_terminal_exit_children(self, client: Any, child_rows: list[dict], *, dry_run: bool = False) -> tuple[list[dict], list[dict]]:
+        """Pass 1: Reconcile non-terminal reduce-only children with read-only evidence before parent evaluation."""
+        resolved_children: list[dict] = []
+        child_errors: list[dict] = []
+        if dry_run or not child_rows:
+            return resolved_children, child_errors
+        open_orders = client.get_all_open_orders() if callable(getattr(client, "get_all_open_orders", None)) else []
+        positions_rows = client.get_positions() if callable(getattr(client, "get_positions", None)) else []
+        open_order_ids = {str(o.get("order_id") or "").strip() for o in (open_orders or []) if isinstance(o, Mapping)}
+        open_positions_by_inst: dict[str, float] = {}
+        for p in (positions_rows or []):
+            if isinstance(p, Mapping):
+                iname = str(p.get("instrument_name") or "")
+                sz = abs(float(client.position_size_from_record(p))) if callable(getattr(client, "position_size_from_record", None)) else abs(float(p.get("size_currency") or p.get("size") or 0.0))
+                if iname:
+                    open_positions_by_inst[iname] = sz
+        for child in child_rows:
+            cid = str(child.get("intent_id") or "")
+            oid = str(child.get("exchange_order_id") or "").strip()
+            inst = str(child.get("instrument_id") or "")
+            if not oid or oid in open_order_ids:
+                continue
+            try:
+                ord_snap = None
+                if callable(getattr(client, "get_order_state", None)):
+                    try:
+                        ord_snap = client.get_order_state(oid)
+                    except Exception:
+                        ord_snap = None
+                if isinstance(ord_snap, Mapping) and ord_snap.get("order_id"):
+                    st = str(ord_snap.get("order_state") or "").lower()
+                    filled_amt = _decimal(ord_snap.get("filled_amount", "0"), "child_filled", zero_ok=True)
+                    if filled_amt > 0 or st == "filled":
+                        self.observe_order_state(ord_snap, client=client)
+                        resolved_children.append({"intent_id": cid, "action": "OBSERVED_CHILD_FILL", "order_id": oid})
+                        continue
+                    if st in {"cancelled", "canceled", "expired", "rejected"}:
+                        self.reconcile_orphan_stop_order_gone(
+                            cid,
+                            evidence={"source": "child_first_reconcile", "order_id": oid, "order_state": st, "filled_amount": "0"},
+                        )
+                        resolved_children.append({"intent_id": cid, "action": "CHILD_TERMINAL_CANCELLED", "order_id": oid})
+                        continue
+                if open_positions_by_inst.get(inst, 0.0) > 1e-8:
+                    continue
+                if callable(getattr(client, "get_user_trades_by_order", None)):
+                    try:
+                        recent_trades = client.get_user_trades_by_order(oid, historical=False) or []
+                        hist_trades = client.get_user_trades_by_order(oid, historical=True) or []
+                    except TypeError:
+                        recent_trades = client.get_user_trades_by_order(oid) or []
+                        hist_trades = []
+                    if len(recent_trades) == 0 and len(hist_trades) == 0:
+                        self.reconcile_orphan_stop_order_gone(
+                            cid,
+                            evidence={
+                                "source": "child_first_reconcile_zero_trades",
+                                "order_id": oid,
+                                "recent_trades": 0,
+                                "historical_trades": 0,
+                                "instrument_flat": True,
+                            },
+                        )
+                        resolved_children.append({"intent_id": cid, "action": "CHILD_CANCELLED_ZERO_TRADES", "order_id": oid})
+            except Exception as c_exc:
+                child_errors.append({
+                    "intent_id": cid,
+                    "instrument_id": inst,
+                    "error_type": type(c_exc).__name__,
+                    "detail": str(c_exc)[:240],
+                })
+        return resolved_children, child_errors
+
     def reconcile_unresolved_intents(
         self,
         client: Any,
@@ -827,14 +931,37 @@ class DeribitExecutionGateway:
                     except Exception as exc:
                         log.warning("PROTECTED child poll skipped for %s (%s)", child_oid, type(exc).__name__)
 
-        unresolved = list(
-            self.ledger.unresolved_intents(
+        self.last_reconcile_skipped_errors = []
+        self.last_reconcile_still_blocking = []
+        _child_res: list[dict] = []
+        if hasattr(self.ledger, "get_attention_set"):
+            _attn = self.ledger.get_attention_set(
                 exchange=self.exchange,
                 environment=self.environment,
                 account_id=self.account_id,
             )
-            or []
-        )
+            _child_res, _child_errs = self._reconcile_non_terminal_exit_children(
+                client, _attn.get("NEEDS_CHILD_RESOLUTION", []), dry_run=dry_run
+            )
+            self.last_reconcile_skipped_errors.extend(_child_errs)
+            _attn = self.ledger.get_attention_set(
+                exchange=self.exchange,
+                environment=self.environment,
+                account_id=self.account_id,
+            )
+            unresolved = [
+                r for r in _attn.get("RECONCILER_VISIT_SET", [])
+                if not (bool(r.get("reduce_only")) and str(r.get("state") or "") == "ACKNOWLEDGED")
+            ]
+        else:
+            unresolved = list(
+                self.ledger.unresolved_intents(
+                    exchange=self.exchange,
+                    environment=self.environment,
+                    account_id=self.account_id,
+                )
+                or []
+            )
         seen_ids = {str(u.get("intent_id") or "") for u in unresolved}
         for p_ent in prot_parents:
             pid = str(p_ent.get("intent_id") or "")
@@ -1234,6 +1361,12 @@ class DeribitExecutionGateway:
                         )
                     results.append(res)
             except Exception as rec_item_exc:
+                self.last_reconcile_skipped_errors.append({
+                    "intent_id": str(intent.get("intent_id") or ""),
+                    "instrument_id": str(intent.get("instrument_id") or ""),
+                    "error_type": type(rec_item_exc).__name__,
+                    "detail": str(rec_item_exc)[:240],
+                })
                 log.warning(
                     'Startup reconcile skipped intent=%s (%s): %s',
                     intent.get('intent_id'),
@@ -1241,7 +1374,23 @@ class DeribitExecutionGateway:
                     rec_item_exc,
                 )
                 continue
-        return results
+        now_ep = time.time()
+        if hasattr(self.ledger, "get_admission_blockers"):
+            rem_blockers = self.ledger.get_admission_blockers(
+                exchange=self.exchange, environment=self.environment, account_id=self.account_id
+            )
+            self.last_reconcile_still_blocking = [
+                {
+                    "intent_id": str(b.get("intent_id") or ""),
+                    "client_order_id": str(b.get("client_order_id") or ""),
+                    "instrument_id": str(b.get("instrument_id") or ""),
+                    "state": str(b.get("state") or ""),
+                    "protection_state": str(b.get("protection_state") or ""),
+                    "age_sec": round(max(0.0, now_ep - float(b.get("created_at") or now_ep)), 1),
+                }
+                for b in rem_blockers
+            ]
+        return _child_res + results
 
     def reconcile_order_label(
         self, client_order_id: str, rows: list[Mapping[str, Any]], *, queries_complete: bool,

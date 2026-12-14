@@ -69,6 +69,7 @@ class DailyRiskResult:
     loss_fraction: Decimal | None = None
     baseline_source: str | None = None
     snapshot_age_hours: float | None = None
+    baseline_error: Optional[str] = None
 
 
 def _decimal(value: Any, field: str) -> Decimal:

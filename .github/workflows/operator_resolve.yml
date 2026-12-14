@@ -1,0 +1,84 @@
+﻿name: Audited Operator Ledger Resolution
+
+on:
+  workflow_dispatch:
+    inputs:
+      account_id:
+        description: "Target Testnet account ID"
+        required: true
+        default: "deribit_testnet_x01"
+        type: choice
+        options:
+          - deribit_testnet_x01
+          - deribit_testnet_f09
+      mode:
+        description: "Resolution scope"
+        required: true
+        default: "children"
+        type: choice
+        options:
+          - children
+          - flat_unexplained
+          - all
+      reason_code:
+        description: "Audited reason code"
+        required: true
+        default: "LEGACY_NON_TERMINAL_CHILD_ZERO_FILLS_VERIFIED"
+        type: string
+      confirm_sha256:
+        description: "Leave empty for dry-run; paste dry-run plan_sha256 to execute"
+        required: false
+        default: ""
+        type: string
+      max_items:
+        description: "Max items per run (1-50)"
+        required: false
+        default: "25"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  operator-resolve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+      - name: Install Postgres & HTTP drivers
+        run: pip install "psycopg[binary]>=3.2,<4" certifi requests
+      - name: Run Operator Resolution (Dry-Run unless confirm_sha256 provided)
+        env:
+          PYTHONPATH: .
+          EXECUTION_LEDGER_DSN: ${{ secrets.EXECUTION_LEDGER_DSN }}
+          EXECUTION_LEDGER_MIGRATION_DSN: ${{ secrets.EXECUTION_LEDGER_MIGRATION_DSN }}
+          X01_NEON_DSN: ${{ secrets.X01_NEON_DSN }}
+          DERIBIT_TESTNET_READONLY_CLIENT_ID: ${{ secrets.DERIBIT_TESTNET_READONLY_CLIENT_ID }}
+          DERIBIT_TESTNET_READONLY_CLIENT_SECRET: ${{ secrets.DERIBIT_TESTNET_READONLY_CLIENT_SECRET }}
+          DERIBIT_TESTNET_X01_CLIENT_ID: ${{ secrets.DERIBIT_TESTNET_X01_CLIENT_ID }}
+          DERIBIT_TESTNET_X01_CLIENT_SECRET: ${{ secrets.DERIBIT_TESTNET_X01_CLIENT_SECRET }}
+          INPUT_ACCOUNT: ${{ github.event.inputs.account_id }}
+          INPUT_MODE: ${{ github.event.inputs.mode }}
+          INPUT_REASON: ${{ github.event.inputs.reason_code }}
+          INPUT_CONFIRM: ${{ github.event.inputs.confirm_sha256 }}
+          INPUT_MAX: ${{ github.event.inputs.max_items }}
+        run: |
+          if [ -n "$INPUT_CONFIRM" ]; then
+            python scripts/operator_resolve.py \
+              --account-id "$INPUT_ACCOUNT" \
+              --mode "$INPUT_MODE" \
+              --reason-code "$INPUT_REASON" \
+              --max-items "$INPUT_MAX" \
+              --execute \
+              --confirm-sha256 "$INPUT_CONFIRM"
+          else
+            python scripts/operator_resolve.py \
+              --account-id "$INPUT_ACCOUNT" \
+              --mode "$INPUT_MODE" \
+              --reason-code "$INPUT_REASON" \
+              --max-items "$INPUT_MAX"
+          fi

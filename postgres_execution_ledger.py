@@ -135,6 +135,24 @@ _SCHEMA_STATEMENTS = (
     )""",
     """CREATE INDEX IF NOT EXISTS idx_account_risk_snapshots_lookup
         ON account_risk_snapshots (exchange, environment, account_id, currency, observed_at)""",
+    """CREATE TABLE IF NOT EXISTS operator_resolutions (
+        resolution_id TEXT PRIMARY KEY,
+        exchange TEXT NOT NULL,
+        environment TEXT NOT NULL,
+        account_id TEXT NOT NULL,
+        target_type TEXT NOT NULL,
+        target_id TEXT NOT NULL,
+        action TEXT NOT NULL,
+        reason_code TEXT NOT NULL,
+        actor TEXT NOT NULL,
+        run_id TEXT NOT NULL,
+        commit_sha TEXT NOT NULL,
+        evidence_hash TEXT NOT NULL,
+        evidence_json TEXT NOT NULL,
+        created_at DOUBLE PRECISION NOT NULL
+    )""",
+    """CREATE INDEX IF NOT EXISTS idx_operator_resolutions_account
+        ON operator_resolutions (exchange, environment, account_id, created_at DESC)""",
     """CREATE TABLE IF NOT EXISTS daily_risk_halts (
         exchange TEXT NOT NULL,
         environment TEXT NOT NULL,
@@ -461,6 +479,69 @@ class PostgresExecutionLedger:
                     (str(exchange).upper(), str(environment).lower(), str(account_id)),
                 )
                 return [self._normalise_intent(r) for r in cur.fetchall()]
+
+    def get_attention_set(
+        self, *, exchange: str, environment: str, account_id: str
+    ) -> dict[str, list[dict]]:
+        """Return canonical categorized intent sets shared by admission gate and reconciler."""
+        ex = str(exchange).upper()
+        env = str(environment).lower()
+        acct = str(account_id)
+        blocking = self.get_admission_blockers(exchange=ex, environment=env, account_id=acct)
+        blocking_ids = {str(r["intent_id"]) for r in blocking}
+
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """SELECT DISTINCT c.*
+                    FROM execution_exit_links l
+                    JOIN order_intents p ON p.intent_id = l.parent_intent_id
+                    JOIN order_intents c ON c.intent_id = l.exit_intent_id
+                    WHERE p.exchange = %s AND p.environment = %s AND p.account_id = %s
+                      AND c.state NOT IN ('FILLED', 'CANCELLED', 'REJECTED')
+                    ORDER BY c.created_at""",
+                    (ex, env, acct),
+                )
+                child_rows = [self._normalise_intent(r) for r in cur.fetchall()]
+
+                cur.execute(
+                    """SELECT * FROM order_intents
+                    WHERE exchange = %s AND environment = %s AND account_id = %s
+                      AND reduce_only = FALSE
+                      AND CAST(filled_quantity AS NUMERIC) > 0
+                      AND protection_state = 'UNVERIFIED_FLAT'
+                    ORDER BY created_at""",
+                    (ex, env, acct),
+                )
+                unverified_flat = [self._normalise_intent(r) for r in cur.fetchall()]
+
+                cur.execute(
+                    """SELECT * FROM order_intents
+                    WHERE exchange = %s AND environment = %s AND account_id = %s
+                      AND reduce_only = FALSE
+                      AND CAST(filled_quantity AS NUMERIC) > 0
+                      AND protection_state = 'FLAT_UNEXPLAINED'
+                    ORDER BY created_at""",
+                    (ex, env, acct),
+                )
+                flat_unexplained = [self._normalise_intent(r) for r in cur.fetchall()]
+
+        all_visit: dict[str, dict] = {}
+        for row in child_rows + blocking + unverified_flat:
+            all_visit[str(row["intent_id"])] = row
+        for b_id in blocking_ids:
+            if b_id not in all_visit:
+                for b_row in blocking:
+                    if str(b_row["intent_id"]) == b_id:
+                        all_visit[b_id] = b_row
+
+        return {
+            "BLOCKING": blocking,
+            "NEEDS_CHILD_RESOLUTION": child_rows,
+            "NEEDS_FLAT_VERIFICATION": unverified_flat,
+            "NEEDS_OPERATOR": flat_unexplained,
+            "RECONCILER_VISIT_SET": list(all_visit.values()),
+        }
 
     def create_intent(
         self,
@@ -1496,6 +1577,18 @@ class PostgresExecutionLedger:
         now = time.time()
         with self._connect() as conn:
             with conn.cursor() as cur:
+                cur.execute(
+                    """SELECT COUNT(*) AS cnt
+                    FROM execution_exit_links l
+                    JOIN order_intents c ON c.intent_id = l.exit_intent_id
+                    WHERE l.parent_intent_id = %s
+                      AND c.state NOT IN ('FILLED', 'CANCELLED', 'REJECTED')""",
+                    (str(intent_id),),
+                )
+                row_cnt = cur.fetchone()
+                non_term = int((row_cnt["cnt"] if isinstance(row_cnt, dict) else row_cnt[0]) or 0)
+                if non_term > 0:
+                    raise ProtectionInvariantError("A linked exit order remains non-terminal")
                 self._assert_writer_fence(cur, writer_fence)
                 cur.execute(
                     "SELECT state, reduce_only, protection_state FROM order_intents WHERE intent_id=%s FOR UPDATE",
@@ -1788,6 +1881,98 @@ class PostgresExecutionLedger:
             raise ReliabilityError(
                 f"Failed to record account risk snapshot ({type(exc).__name__})"
             ) from exc
+
+    def record_account_risk_snapshot(
+        self,
+        *,
+        exchange: str,
+        environment: str,
+        account_id: str,
+        currency: str,
+        observed_at: float,
+        equity: str,
+        source: str,
+    ) -> dict:
+        """Persist an immutable equity snapshot using the caller's active fenced run."""
+        ex = str(exchange).upper()
+        env = str(environment).lower()
+        acct = str(account_id)
+        ccy = str(currency).upper()
+        obs = float(observed_at)
+        eq_str = str(_decimal(equity, "equity"))
+        src = str(source or "f09_4h_cycle_snapshot").strip()
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO account_risk_snapshots
+                        (exchange, environment, account_id, currency, observed_at, equity, source)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (exchange, environment, account_id, currency, observed_at)
+                    DO NOTHING
+                    """,
+                    (ex, env, acct, ccy, obs, eq_str, src),
+                )
+                cur.execute(
+                    """
+                    SELECT exchange, environment, account_id, currency, observed_at, equity, source
+                    FROM account_risk_snapshots
+                    WHERE exchange = %s AND environment = %s AND account_id = %s
+                      AND currency = %s AND observed_at = %s
+                    """,
+                    (ex, env, acct, ccy, obs),
+                )
+                row = cur.fetchone()
+                return dict(row) if row is not None else {
+                    "exchange": ex, "environment": env, "account_id": acct,
+                    "currency": ccy, "observed_at": obs, "equity": eq_str, "source": src,
+                }
+
+    def record_operator_resolution(
+        self,
+        *,
+        resolution_id: str,
+        exchange: str,
+        environment: str,
+        account_id: str,
+        target_type: str,
+        target_id: str,
+        action: str,
+        reason_code: str,
+        actor: str,
+        run_id: str,
+        commit_sha: str,
+        evidence_hash: str,
+        evidence_json: str,
+        created_at: float,
+    ) -> dict:
+        """Append an audited operator resolution record."""
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO operator_resolutions (
+                        resolution_id, exchange, environment, account_id,
+                        target_type, target_id, action, reason_code,
+                        actor, run_id, commit_sha, evidence_hash, evidence_json, created_at
+                    ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                    ON CONFLICT (resolution_id) DO NOTHING
+                    """,
+                    (
+                        str(resolution_id), str(exchange).upper(), str(environment).lower(), str(account_id),
+                        str(target_type), str(target_id), str(action), str(reason_code),
+                        str(actor), str(run_id), str(commit_sha), str(evidence_hash),
+                        str(evidence_json), float(created_at),
+                    ),
+                )
+        return {
+            "resolution_id": str(resolution_id),
+            "target_type": str(target_type),
+            "target_id": str(target_id),
+            "action": str(action),
+            "reason_code": str(reason_code),
+            "evidence_hash": str(evidence_hash),
+        }
 
     def close(self) -> None:
         """No-op close for compatibility with callers expecting a closeable ledger."""

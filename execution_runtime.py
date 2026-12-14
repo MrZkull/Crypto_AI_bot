@@ -68,9 +68,26 @@ def bind_durable_testnet_gateway(client, *, environ: Optional[Mapping[str, str]]
     if len(account_id) > 128 or len(owner_id) > 200:
         raise ExecutionRuntimeConfigurationError("Execution account or owner identifier exceeds its allowed length")
 
+    def _safe_blocked_code(err: Exception) -> str:
+        msg = str(err or "")
+        if "Another execution owner currently holds the writer lease" in msg:
+            return "WRITER_LEASE_HELD"
+        if "WriterFence" in msg:
+            return "WRITER_FENCE_MISSING"
+        if "restricted to Deribit Testnet" in msg:
+            return "ENVIRONMENT_NOT_TESTNET"
+        if "write-enabled Testnet client" in msg:
+            return "CLIENT_NOT_WRITE_ENABLED"
+        if "already bound" in msg:
+            return "CLIENT_ALREADY_BOUND"
+        return "EXECUTION_GATEWAY_BLOCKED"
+
     ledger = None
     gateway = None
     try:
+        import random
+        import time as _time
+
         ledger = create_execution_ledger(
             backend="postgresql",
             dsn=dsn,
@@ -79,21 +96,31 @@ def bind_durable_testnet_gateway(client, *, environ: Optional[Mapping[str, str]]
             require_writer_fence=True,
             initialize_postgres_schema=False,
         )
-        gateway = create_deribit_execution_gateway(
-            ledger,
-            client._get_order_breaker(),
-            account_id=account_id,
-            owner_id=owner_id,
-            lease_key=f"DERIBIT:TESTNET:{account_id}",
-            ttl_seconds=120.0,
-            close_ledger=True,
-        )
-        # Bind the explicitly write-enabled Testnet client to the gateway for
-        # read-only exact-order trade/fee lookups before exposing the gateway
-        # through the client's mutation-routing interface.
+        max_wait_s = float(env.get("EXECUTION_LEASE_RETRY_MAX_SECONDS") or 150.0)
+        deadline = _time.monotonic() + max(0.0, max_wait_s)
+        while True:
+            try:
+                gateway = create_deribit_execution_gateway(
+                    ledger,
+                    client._get_order_breaker(),
+                    account_id=account_id,
+                    owner_id=owner_id,
+                    lease_key=f"DERIBIT:TESTNET:{account_id}",
+                    ttl_seconds=120.0,
+                    close_ledger=True,
+                )
+                break
+            except Exception as lease_exc:
+                if (
+                    "Another execution owner currently holds the writer lease" in str(lease_exc)
+                    and _time.monotonic() < deadline
+                ):
+                    sleep_s = min(15.0 + random.uniform(0.5, 4.5), max(0.5, deadline - _time.monotonic()))
+                    _time.sleep(sleep_s)
+                    continue
+                raise
         gateway.bind_exchange_client(client)
         client.bind_execution_gateway(gateway)
-        # One process may own one gateway; release its lease and connection on exit.
         atexit.register(gateway.close)
         return gateway
     except Exception as exc:
@@ -109,8 +136,7 @@ def bind_durable_testnet_gateway(client, *, environ: Optional[Mapping[str, str]]
                 pass
         if isinstance(exc, ExecutionRuntimeConfigurationError):
             raise
-        # Suppress adapter/driver exception text because some drivers include
-        # endpoint or DSN fragments in error messages. Preserve only exception type.
+        code_tag = f":{_safe_blocked_code(exc)}" if type(exc).__name__ == "ExecutionGatewayBlocked" else ""
         raise ExecutionRuntimeConfigurationError(
-            f"Durable PostgreSQL gateway initialization failed ({type(exc).__name__}); no order was submitted"
+            f"Durable PostgreSQL gateway initialization failed ({type(exc).__name__}{code_tag}); no order was submitted"
         ) from None
