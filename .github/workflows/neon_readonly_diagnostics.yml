@@ -16,11 +16,15 @@ jobs:
         with:
           python-version: "3.11"
           cache: "pip"
-      - name: Install minimal Postgres driver
-        run: pip install "psycopg[binary]>=3.2,<4" certifi
-      - name: Run Read-Only Neon Diagnostics (Queries A, B, C + Method Diff)
+      - name: Install minimal Postgres & HTTP drivers
+        run: pip install "psycopg[binary]>=3.2,<4" certifi requests
+      - name: Run Read-Only DOGE Exchange & Neon Baseline Diagnostics
         env:
           PYTHONPATH: .
+          DERIBIT_BASE_URL: https://test.deribit.com/api/v2
+          DERIBIT_TESTNET_READONLY_CLIENT_ID: ${{ secrets.DERIBIT_TESTNET_READONLY_CLIENT_ID }}
+          DERIBIT_TESTNET_READONLY_CLIENT_SECRET: ${{ secrets.DERIBIT_TESTNET_READONLY_CLIENT_SECRET }}
+          EXECUTION_LEDGER_READONLY_DSN: ${{ secrets.EXECUTION_LEDGER_READONLY_DSN }}
+          NEON_READONLY_DSN: ${{ secrets.NEON_READONLY_DSN }}
           EXECUTION_LEDGER_DSN: ${{ secrets.EXECUTION_LEDGER_DSN }}
-          X01_NEON_DSN: ${{ secrets.X01_NEON_DSN }}
         run: python scripts/neon_readonly_diagnostics.py
