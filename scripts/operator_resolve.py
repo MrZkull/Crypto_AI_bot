@@ -279,7 +279,9 @@ def main() -> int:
                 if item["action"] == "TRANSITION_CHILD_CANCELLED":
                     coordinator.reconcile_orphan_stop_order_gone(
                         item["target_id"],
-                        evidence={**item["evidence"], "operator_resolution_id": res_id, "reason_code": args.reason_code},
+                        evidence_ref=res_id,
+                        exchange_order_id=item["evidence"].get("order_id"),
+                        details={**item["evidence"], "operator_resolution_id": res_id, "reason_code": args.reason_code},
                     )
                 elif item["action"] == "RESOLVE_FLAT_UNEXPLAINED":
                     ledger.resolve_flat_unexplained(
