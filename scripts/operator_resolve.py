@@ -18,6 +18,7 @@ import requests
 os.environ.setdefault("SSL_CERT_FILE", certifi.where())
 os.environ.setdefault("PGSSLROOTCERT", certifi.where())
 
+from execution_coordinator import ExecutionCoordinator
 from postgres_execution_ledger import PostgresExecutionLedger
 
 
@@ -259,6 +260,13 @@ def main() -> int:
         if fence is None:
             raise RuntimeError("Could not acquire writer lease for operator resolution")
 
+        coordinator = ExecutionCoordinator(
+            ledger,
+            exchange="DERIBIT",
+            environment="testnet",
+            account_id=args.account_id,
+            writer_fence=fence,
+        )
         commit_sha = _git_sha()
         applied: list[dict[str, Any]] = []
         try:
@@ -267,10 +275,9 @@ def main() -> int:
                 ev_hash = _canonical_hash(item["evidence"])
                 res_id = f"opres_{uuid.uuid4().hex[:20]}"
                 if item["action"] == "TRANSITION_CHILD_CANCELLED":
-                    ledger.reconcile_orphan_stop_order_gone(
+                    coordinator.reconcile_orphan_stop_order_gone(
                         item["target_id"],
                         evidence={**item["evidence"], "operator_resolution_id": res_id, "reason_code": args.reason_code},
-                        writer_fence=fence,
                     )
                 elif item["action"] == "RESOLVE_FLAT_UNEXPLAINED":
                     ledger.resolve_flat_unexplained(
