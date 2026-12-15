@@ -82,7 +82,7 @@ class DeribitRPCError(RuntimeError):
 
 class _PrunedRpcErrorClient(_PrunedStopClient):
     def get_user_trades_by_order(self, order_id: str, historical: bool = False):
-        raise DeribitRPCError("order_not_found", code=10004)
+        raise DeribitRPCError("Deribit RPC private/get_user_trades_by_order failed (code=-32602): Invalid params", code=-32602)
 
 
 def test_reconcile_non_terminal_exit_children_handles_pruned_rpc_not_found(tmp_path):

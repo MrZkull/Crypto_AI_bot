@@ -866,7 +866,12 @@ class DeribitExecutionGateway:
                         except Exception as tr_exc:
                             err_txt = f"{getattr(tr_exc, 'code', '')} {tr_exc}".lower()
                             if type(tr_exc).__name__ == "DeribitRPCError" and (
-                                "not_found" in err_txt or "order_not_found" in err_txt or "10004" in err_txt or "11044" in err_txt
+                                "not_found" in err_txt
+                                or "order_not_found" in err_txt
+                                or "invalid params" in err_txt
+                                or "-32602" in err_txt
+                                or "10004" in err_txt
+                                or "11044" in err_txt
                             ):
                                 return []
                             raise
