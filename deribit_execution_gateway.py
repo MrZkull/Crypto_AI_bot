@@ -831,7 +831,13 @@ class DeribitExecutionGateway:
                         ord_snap = client.get_order_state(oid)
                     except Exception:
                         ord_snap = None
-                if isinstance(ord_snap, Mapping) and ord_snap.get("order_id"):
+                elif callable(getattr(client, "get_order", None)):
+                    try:
+                        raw_snap = client.get_order(oid)
+                        ord_snap = raw_snap.get("order", raw_snap) if isinstance(raw_snap, Mapping) and isinstance(raw_snap.get("order"), Mapping) else raw_snap
+                    except Exception:
+                        ord_snap = None
+                if isinstance(ord_snap, Mapping) and ord_snap.get("order_id") and str(ord_snap.get("order_state") or "").lower() != "not_found":
                     st = str(ord_snap.get("order_state") or "").lower()
                     filled_amt = _decimal(ord_snap.get("filled_amount", "0"), "child_filled", zero_ok=True)
                     if filled_amt > 0 or st == "filled":
@@ -852,12 +858,21 @@ class DeribitExecutionGateway:
                 if open_positions_by_inst.get(inst, 0.0) > 1e-8:
                     continue
                 if callable(getattr(client, "get_user_trades_by_order", None)):
-                    try:
-                        recent_trades = client.get_user_trades_by_order(oid, historical=False) or []
-                        hist_trades = client.get_user_trades_by_order(oid, historical=True) or []
-                    except TypeError:
-                        recent_trades = client.get_user_trades_by_order(oid) or []
-                        hist_trades = []
+                    def _fetch_order_trades(is_hist: bool) -> list:
+                        try:
+                            return list(client.get_user_trades_by_order(oid, historical=is_hist) or [])
+                        except TypeError:
+                            return list(client.get_user_trades_by_order(oid) or []) if not is_hist else []
+                        except Exception as tr_exc:
+                            err_txt = f"{getattr(tr_exc, 'code', '')} {tr_exc}".lower()
+                            if type(tr_exc).__name__ == "DeribitRPCError" and (
+                                "not_found" in err_txt or "order_not_found" in err_txt or "10004" in err_txt or "11044" in err_txt
+                            ):
+                                return []
+                            raise
+
+                    recent_trades = _fetch_order_trades(False)
+                    hist_trades = _fetch_order_trades(True)
                     if len(recent_trades) == 0 and len(hist_trades) == 0:
                         self.coordinator.reconcile_orphan_stop_order_gone(
                             cid,
@@ -875,6 +890,10 @@ class DeribitExecutionGateway:
                             self.ledger.deactivate_protection_links(cid, **self._lease_kwargs())
                         resolved_children.append({"intent_id": cid, "action": "CHILD_CANCELLED_ZERO_TRADES", "order_id": oid})
             except Exception as c_exc:
+                log.warning(
+                    "Child-first reconcile skipped intent=%s order=%s (%s): %s",
+                    cid, oid, type(c_exc).__name__, c_exc,
+                )
                 child_errors.append({
                     "intent_id": cid,
                     "instrument_id": inst,

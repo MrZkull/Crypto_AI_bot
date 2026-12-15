@@ -72,3 +72,66 @@ def test_reconcile_non_terminal_exit_children_calls_coordinator_and_deactivates_
         assert ledger.active_protection_links(pid) == []
     finally:
         gw.close()
+
+
+class DeribitRPCError(RuntimeError):
+    def __init__(self, message: str, code: int = 10004):
+        super().__init__(message)
+        self.code = code
+
+
+class _PrunedRpcErrorClient(_PrunedStopClient):
+    def get_user_trades_by_order(self, order_id: str, historical: bool = False):
+        raise DeribitRPCError("order_not_found", code=10004)
+
+
+def test_reconcile_non_terminal_exit_children_handles_pruned_rpc_not_found(tmp_path):
+    ledger = ExecutionLedger(str(tmp_path / "x01_pruned_rpc.sqlite"), require_writer_fence=True)
+    gw = create_deribit_execution_gateway(
+        ledger,
+        CircuitBreaker(),
+        account_id="deribit_testnet_x01",
+        owner_id="test-x01-rpc-owner",
+        close_ledger=True,
+    )
+    try:
+        fence = gw.coordinator.writer_fence
+        parent = gw.coordinator.create_intent(
+            client_order_id="x01_parent_rpc_1",
+            instrument_id="BTC_USDC-PERPETUAL",
+            side="BUY",
+            quantity=Decimal("0.001"),
+            settlement_currency="USDC",
+            reduce_only=False,
+            payload={"order_type": "market"},
+        )
+        pid = parent["intent_id"]
+        assert gw.coordinator.claim_submission(pid) is True
+        gw.coordinator.record_fill(
+            pid,
+            cumulative_filled_quantity=Decimal("0.001"),
+            average_fill_price=Decimal("60000"),
+            exchange_order_id="ORD-PARENT-RPC-1",
+        )
+        child = gw.coordinator.create_intent(
+            client_order_id="x01_child_sl_rpc_1",
+            instrument_id="BTC_USDC-PERPETUAL",
+            side="SELL",
+            quantity=Decimal("0.001"),
+            settlement_currency="USDC",
+            reduce_only=True,
+            payload={"order_type": "stop_market", "trigger": "mark_price"},
+        )
+        cid = child["intent_id"]
+        ledger.link_exit_order(pid, cid, payload={"protective_stop": True}, writer_fence=fence)
+        assert gw.coordinator.claim_submission(cid) is True
+        gw.coordinator.record_acknowledged(cid, exchange_order_id="USDC-SLMB-277565")
+        ledger.link_protection_order(pid, cid, payload={"protective_order_id": "USDC-SLMB-277565"}, writer_fence=fence)
+
+        resolved, errors = gw._reconcile_non_terminal_exit_children(_PrunedRpcErrorClient(), [ledger.get_intent(cid)])
+        assert errors == []
+        assert len(resolved) == 1
+        assert ledger.get_intent(cid)["state"] == OrderState.CANCELLED.value
+        assert ledger.active_protection_links(pid) == []
+    finally:
+        gw.close()
