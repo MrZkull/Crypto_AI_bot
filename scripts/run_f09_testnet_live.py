@@ -1531,7 +1531,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         ro_id = os.environ["DERIBIT_TESTNET_READONLY_CLIENT_ID"]
         ro_sec = os.environ["DERIBIT_TESTNET_READONLY_CLIENT_SECRET"]
         client = DeribitClient(ro_id, ro_sec, testnet=True, auth_scope="trade:read account:read", allow_mutations=False)
-        ledger = ExecutionLedger(":memory:", require_writer_fence=True)
+        import tempfile
+        dry_db_path = Path(tempfile.gettempdir()) / f"f09_dry_preview_{uuid.uuid4().hex[:12]}.sqlite"
+        ledger = ExecutionLedger(str(dry_db_path), require_writer_fence=True)
         gateway = create_deribit_execution_gateway(
             ledger,
             client._get_order_breaker(),

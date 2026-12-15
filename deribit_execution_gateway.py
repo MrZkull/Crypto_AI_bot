@@ -839,10 +839,14 @@ class DeribitExecutionGateway:
                         resolved_children.append({"intent_id": cid, "action": "OBSERVED_CHILD_FILL", "order_id": oid})
                         continue
                     if st in {"cancelled", "canceled", "expired", "rejected"}:
-                        self.reconcile_orphan_stop_order_gone(
+                        self.coordinator.reconcile_orphan_stop_order_gone(
                             cid,
-                            evidence={"source": "child_first_reconcile", "order_id": oid, "order_state": st, "filled_amount": "0"},
+                            evidence_ref=f"child_first_reconcile:{oid}:{st}",
+                            exchange_order_id=oid,
+                            details={"source": "child_first_reconcile", "order_id": oid, "order_state": st, "filled_amount": "0"},
                         )
+                        if hasattr(self.ledger, "deactivate_protection_links"):
+                            self.ledger.deactivate_protection_links(cid, **self._lease_kwargs())
                         resolved_children.append({"intent_id": cid, "action": "CHILD_TERMINAL_CANCELLED", "order_id": oid})
                         continue
                 if open_positions_by_inst.get(inst, 0.0) > 1e-8:
@@ -855,9 +859,11 @@ class DeribitExecutionGateway:
                         recent_trades = client.get_user_trades_by_order(oid) or []
                         hist_trades = []
                     if len(recent_trades) == 0 and len(hist_trades) == 0:
-                        self.reconcile_orphan_stop_order_gone(
+                        self.coordinator.reconcile_orphan_stop_order_gone(
                             cid,
-                            evidence={
+                            evidence_ref=f"child_first_reconcile_zero_trades:{oid}",
+                            exchange_order_id=oid,
+                            details={
                                 "source": "child_first_reconcile_zero_trades",
                                 "order_id": oid,
                                 "recent_trades": 0,
@@ -865,6 +871,8 @@ class DeribitExecutionGateway:
                                 "instrument_flat": True,
                             },
                         )
+                        if hasattr(self.ledger, "deactivate_protection_links"):
+                            self.ledger.deactivate_protection_links(cid, **self._lease_kwargs())
                         resolved_children.append({"intent_id": cid, "action": "CHILD_CANCELLED_ZERO_TRADES", "order_id": oid})
             except Exception as c_exc:
                 child_errors.append({
