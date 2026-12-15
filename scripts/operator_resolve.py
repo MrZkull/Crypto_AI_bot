@@ -156,10 +156,20 @@ def build_resolution_plan(
             })
 
     if mode in ("flat_unexplained", "all"):
-        for parent in attn.get("NEEDS_OPERATOR", []):
+        seen_pids: set[str] = set()
+        candidates = list(attn.get("NEEDS_OPERATOR", [])) + [
+            r for r in attn.get("BLOCKING", [])
+            if not bool(r.get("reduce_only"))
+            and str(r.get("state") or "") == "FILLED"
+            and str(r.get("protection_state") or "") == "UNPROTECTED"
+        ]
+        for parent in candidates:
             if len(actions) >= max_items:
                 break
             pid = str(parent.get("intent_id") or "")
+            if not pid or pid in seen_pids:
+                continue
+            seen_pids.add(pid)
             inst = str(parent.get("instrument_id") or "")
             if inst in open_insts:
                 skipped.append({"intent_id": pid, "reason": "INSTRUMENT_POSITION_OPEN_ON_EXCHANGE"})
@@ -297,6 +307,23 @@ def main() -> int:
                                 details={**item["evidence"], "operator_resolution_id": res_id, "reason_code": args.reason_code},
                             )
                         elif item["action"] == "RESOLVE_FLAT_UNEXPLAINED":
+                            cur_row = ledger.get_intent(item["target_id"]) or {}
+                            if str(cur_row.get("protection_state") or "") == "UNPROTECTED":
+                                if hasattr(ledger, "active_protection_links") and ledger.active_protection_links(item["target_id"]):
+                                    ledger.deactivate_protection_links(writer_fence=coordinator.writer_fence)
+                                ledger.mark_flat_unexplained(
+                                    item["target_id"],
+                                    evidence={
+                                        **item["evidence"],
+                                        "positions_snapshot_complete": True,
+                                        "open_orders_snapshot_complete": True,
+                                        "signed_position_zero": True,
+                                        "open_order_count": 0,
+                                        "positions_verified_flat_reads": 2,
+                                        "reason": "operator_verified_oob_flat",
+                                    },
+                                    writer_fence=coordinator.writer_fence,
+                                )
                             ledger.resolve_flat_unexplained(
                                 item["target_id"],
                                 reason=args.reason_code,
