@@ -308,6 +308,7 @@ def main() -> int:
                             )
                         elif item["action"] == "RESOLVE_FLAT_UNEXPLAINED":
                             cur_row = ledger.get_intent(item["target_id"]) or {}
+                            ts_now = time.time()
                             if str(cur_row.get("protection_state") or "") == "UNPROTECTED":
                                 if hasattr(ledger, "active_protection_links") and ledger.active_protection_links(item["target_id"]):
                                     ledger.deactivate_protection_links(writer_fence=coordinator.writer_fence)
@@ -320,14 +321,38 @@ def main() -> int:
                                         "signed_position_zero": True,
                                         "open_order_count": 0,
                                         "positions_verified_flat_reads": 2,
+                                        "snapshot_timestamps": [ts_now, ts_now],
                                         "reason": "operator_verified_oob_flat",
                                     },
                                     writer_fence=coordinator.writer_fence,
                                 )
+                            from decimal import Decimal as _Dec, InvalidOperation as _InvOp
+                            raw_px = (
+                                cur_row.get("avg_fill_price")
+                                or cur_row.get("average_price")
+                                or (cur_row.get("payload") or {}).get("price")
+                                or item["evidence"].get("exit_price")
+                            )
+                            excluded_stats = False
+                            try:
+                                px_val = _Dec(str(raw_px)) if raw_px is not None else _Dec("0")
+                                if not px_val.is_finite() or px_val <= 0:
+                                    px_val = _Dec("1.0")
+                                    excluded_stats = True
+                            except (_InvOp, TypeError, ValueError):
+                                px_val = _Dec("1.0")
+                                excluded_stats = True
                             ledger.resolve_flat_unexplained(
                                 item["target_id"],
-                                reason=args.reason_code,
-                                evidence={**item["evidence"], "operator_resolution_id": res_id},
+                                exit_price=str(px_val),
+                                resolved_by=f"{args.actor}:{res_id}",
+                                evidence={
+                                    **item["evidence"],
+                                    "operator_resolution_id": res_id,
+                                    "reason_code": args.reason_code,
+                                    "price_backfill_excluded_from_stats": excluded_stats,
+                                },
+                                excluded_from_stats=excluded_stats,
                                 writer_fence=coordinator.writer_fence,
                             )
                         break
