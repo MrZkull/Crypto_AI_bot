@@ -294,3 +294,70 @@ def test_mutation_search_deduplicates_identical_spec_hash(tmp_path: Path, monkey
     reg = json.loads(reg_path.read_text(encoding="utf-8"))
     assert reg["total_trials"] == 1
     assert len(reg["trials"]) == 1
+
+
+def test_postgres_record_fill_avoids_integer_cast_on_decimal_remaining_qty() -> None:
+    from contextlib import contextmanager
+    from exchange_reliability import OrderState
+    from postgres_execution_ledger import PostgresExecutionLedger
+
+    executed: list[tuple[str, tuple]] = []
+    exited_values = iter(["0", "0.5"])
+
+    class FakeCursor:
+        def __init__(self) -> None:
+            self._last_sql = ""
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def execute(self, sql: str, params=None) -> None:
+            self._last_sql = " ".join(sql.split())
+            executed.append((self._last_sql, tuple(params or ())))
+
+        def fetchone(self):
+            if "FROM order_intents" in self._last_sql:
+                return {
+                    "intent_id": "iid-pg-1",
+                    "quantity": "0.5",
+                    "filled_quantity": "0",
+                    "state": OrderState.ACKNOWLEDGED.value,
+                    "reduce_only": False,
+                }
+            if "FROM execution_exit_links" in self._last_sql:
+                return {"exited": next(exited_values)}
+            return None
+
+    class FakeConn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def cursor(self):
+            return FakeCursor()
+
+    ledger = PostgresExecutionLedger.__new__(PostgresExecutionLedger)
+    ledger.require_writer_fence = False
+    ledger._connect = contextmanager(lambda: (yield FakeConn()))
+    ledger.get_intent = lambda iid: {"intent_id": str(iid)}
+
+    for expected_rem, expected_prot in [("0.5", "REQUIRED"), ("0", "UNVERIFIED_FLAT")]:
+        executed.clear()
+        ledger.record_fill(
+            "iid-pg-1",
+            cumulative_filled_quantity="0.5",
+            average_fill_price="50000",
+            exchange_order_id="pg_ex_1",
+        )
+        updates = [(sql, params) for sql, params in executed if sql.startswith("UPDATE order_intents")]
+        assert len(updates) == 1
+        sql, params = updates[0]
+        assert "CASE WHEN %s = 0" not in sql
+        assert "protection_state=CASE WHEN reduce_only=FALSE THEN %s ELSE protection_state END" in sql
+        assert params[4] == expected_rem
+        assert params[5] == expected_prot

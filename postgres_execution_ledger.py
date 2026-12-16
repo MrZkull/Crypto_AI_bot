@@ -778,14 +778,15 @@ class PostgresExecutionLedger:
                     ex_row = cur.fetchone()
                     exited_qty = Decimal(str((ex_row["exited"] if ex_row else None) or "0"))
                 rem_required = max(Decimal("0"), filled - exited_qty)
+                next_prot_state = "UNVERIFIED_FLAT" if rem_required == 0 else "REQUIRED"
                 cur.execute(
                     """UPDATE order_intents SET state=%s,
                     exchange_order_id=COALESCE(%s,exchange_order_id), filled_quantity=%s,
                     average_fill_price=%s,
                     required_protection_quantity=CASE WHEN reduce_only=FALSE THEN %s ELSE required_protection_quantity END,
-                    protection_state=CASE WHEN reduce_only=FALSE THEN (CASE WHEN %s = 0 THEN 'UNVERIFIED_FLAT' ELSE 'REQUIRED' END) ELSE protection_state END, updated_at=%s
+                    protection_state=CASE WHEN reduce_only=FALSE THEN %s ELSE protection_state END, updated_at=%s
                     WHERE intent_id=%s""",
-                    (new_state.value, exchange_order_id, str(filled), str(price), str(rem_required), str(rem_required), now, str(intent_id)),
+                    (new_state.value, exchange_order_id, str(filled), str(price), str(rem_required), next_prot_state, now, str(intent_id)),
                 )
                 cur.execute(
                     "INSERT INTO order_events(intent_id,state,event_type,payload_json,created_at) VALUES(%s,%s,%s,%s,%s)",
