@@ -193,7 +193,12 @@ def test_stage6e_fault_matrix_stale_writer_fence_rejected_without_leaking_sqlite
                 request_hash="abc", writer_fence=gateway_a.coordinator.writer_fence,
             )
         with pytest.raises(StaleWriterFence):
-            ledger_a.deactivate_protection_links(writer_fence=gateway_a.coordinator.writer_fence)
+            ledger_a.deactivate_protection_links(
+                exchange="DERIBIT",
+                environment="testnet",
+                account_id=ACCOUNT,
+                writer_fence=gateway_a.coordinator.writer_fence,
+            )
         # Active runner-new must still write/release cleanly without database-locked errors
         assert ledger_b.release_fenced_run_lease(fence_b) is True
         ledger_b.close()
