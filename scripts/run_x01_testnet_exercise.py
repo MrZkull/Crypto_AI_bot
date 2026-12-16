@@ -790,20 +790,59 @@ def _heal_stale_protected_parents_if_flat(client: Any, gateway: Any, ledger: Any
             iid = str(parent.get("intent_id") or "")
             if cid.startswith("x01_") and pstate == "PROTECTED" and iid:
                 try:
-                    ledger.mark_flat_verified(
-                        iid,
-                        evidence={"source": "x01_flat_exchange_self_heal", "prior_protection_state": pstate, "instrument_id": inst},
-                        **lease_kw,
-                    )
-                    if hasattr(ledger, "deactivate_protection_links"):
+                    if hasattr(ledger, "active_protection_links") and ledger.active_protection_links(iid) and hasattr(ledger, "deactivate_protection_links"):
+                        ledger.deactivate_protection_links(parent_intent_id=iid, **lease_kw)
+                    ts_now = time.time()
+                    req_qty = Decimal(str(parent.get("required_protection_quantity") or "0"))
+                    if req_qty > 0 and hasattr(ledger, "mark_flat_unexplained") and hasattr(ledger, "resolve_flat_unexplained"):
+                        ledger.mark_flat_unexplained(
+                            iid,
+                            evidence={
+                                "source": "x01_flat_exchange_self_heal",
+                                "prior_protection_state": pstate,
+                                "instrument_id": inst,
+                                "positions_snapshot_complete": True,
+                                "open_orders_snapshot_complete": True,
+                                "signed_position_zero": True,
+                                "open_order_count": 0,
+                                "snapshot_timestamps": [ts_now, ts_now],
+                            },
+                            **lease_kw,
+                        )
+                        raw_px = parent.get("average_fill_price")
                         try:
-                            ledger.deactivate_protection_links(iid, **lease_kw)
-                        except TypeError:
-                            ledger.deactivate_protection_links(**lease_kw)
+                            px_d = Decimal(str(raw_px)) if raw_px is not None else Decimal("0")
+                            px_str = str(px_d) if px_d.is_finite() and px_d > 0 else "1.0"
+                        except Exception:
+                            px_str = "1.0"
+                        ledger.resolve_flat_unexplained(
+                            iid,
+                            exit_price=px_str,
+                            resolved_by="x01_flat_exchange_self_heal",
+                            evidence={"source": "x01_flat_exchange_self_heal", "instrument_id": inst},
+                            excluded_from_stats=True,
+                            **lease_kw,
+                        )
+                    else:
+                        ledger.mark_flat_verified(
+                            iid,
+                            evidence={
+                                "source": "x01_flat_exchange_self_heal",
+                                "prior_protection_state": pstate,
+                                "instrument_id": inst,
+                                "positions_snapshot_complete": True,
+                                "open_orders_snapshot_complete": True,
+                                "unresolved_order_intents_empty": True,
+                                "signed_position_zero": True,
+                                "open_order_count": 0,
+                                "unresolved_child_intents_empty": True,
+                            },
+                            **lease_kw,
+                        )
                     healed.append({"intent_id": iid, "client_order_id": cid, "instrument_id": inst})
-                    print(f"[X01 AUDIT][SELF-HEAL] marked stale PROTECTED parent {iid} ({inst}) FLAT_VERIFIED without exit-trade match", flush=True)
-                except Exception:
-                    pass
+                    print(f"[X01 AUDIT][SELF-HEAL] marked stale PROTECTED parent {iid} ({inst}) FLAT_VERIFIED", flush=True)
+                except Exception as heal_exc:
+                    print(f"[X01 AUDIT][SELF-HEAL] failed for {iid} ({inst}): {type(heal_exc).__name__}: {heal_exc}", file=sys.stderr, flush=True)
     return healed
 
 

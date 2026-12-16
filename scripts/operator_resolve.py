@@ -308,10 +308,39 @@ def main() -> int:
                             )
                         elif item["action"] == "RESOLVE_FLAT_UNEXPLAINED":
                             cur_row = ledger.get_intent(item["target_id"]) or {}
-                            ts_now = time.time()
                             if str(cur_row.get("protection_state") or "") == "UNPROTECTED":
+                                # Re-verify two-read flat state inside the writer fence (avoid TOCTOU with dry-run)
+                                ts_r1 = time.time()
+                                pos_v1 = deribit.get_positions()
+                                ord_v1 = deribit.get_open_orders()
+                                time.sleep(0.5)
+                                ts_r2 = time.time()
+                                pos_v2 = deribit.get_positions()
+                                ord_v2 = deribit.get_open_orders()
+                                inst_v = str(item.get("instrument_id") or "")
+                                live_insts = {
+                                    str(p.get("instrument_name") or "")
+                                    for p in (pos_v1 + pos_v2)
+                                    if abs(float(p.get("size_currency") or p.get("size") or 0.0)) > 1e-8
+                                }
+                                if inst_v and inst_v in live_insts:
+                                    raise RuntimeError(
+                                        f"Instrument {inst_v} has an open position on exchange during execute; aborting resolution"
+                                    )
+                                open_ord_cnt = sum(
+                                    1
+                                    for o in (ord_v1 + ord_v2)
+                                    if str(o.get("instrument_name") or "") == inst_v
+                                )
+                                if open_ord_cnt > 0:
+                                    raise RuntimeError(
+                                        f"Instrument {inst_v} has {open_ord_cnt} open orders on exchange during execute; aborting resolution"
+                                    )
                                 if hasattr(ledger, "active_protection_links") and ledger.active_protection_links(item["target_id"]):
-                                    ledger.deactivate_protection_links(writer_fence=coordinator.writer_fence)
+                                    ledger.deactivate_protection_links(
+                                        parent_intent_id=item["target_id"],
+                                        writer_fence=coordinator.writer_fence,
+                                    )
                                 ledger.mark_flat_unexplained(
                                     item["target_id"],
                                     evidence={
@@ -321,14 +350,15 @@ def main() -> int:
                                         "signed_position_zero": True,
                                         "open_order_count": 0,
                                         "positions_verified_flat_reads": 2,
-                                        "snapshot_timestamps": [ts_now, ts_now],
+                                        "snapshot_timestamps": [ts_r1, ts_r2],
                                         "reason": "operator_verified_oob_flat",
                                     },
                                     writer_fence=coordinator.writer_fence,
                                 )
                             from decimal import Decimal as _Dec, InvalidOperation as _InvOp
                             raw_px = (
-                                cur_row.get("avg_fill_price")
+                                cur_row.get("average_fill_price")
+                                or cur_row.get("avg_fill_price")
                                 or cur_row.get("average_price")
                                 or (cur_row.get("payload") or {}).get("price")
                                 or item["evidence"].get("exit_price")
@@ -370,8 +400,9 @@ def main() -> int:
                         commit_sha=commit_sha, evidence_hash=ev_hash, evidence_json=ev_json,
                         created_at=time.time(),
                     )
-                except Exception:
-                    pass
+                except Exception as rec_exc:
+                    import sys
+                    print(f"[operator_resolve] warning: record_operator_resolution failed for {res_id}: {rec_exc}", file=sys.stderr)
                 applied.append({"resolution_id": res_id, "target_id": item["target_id"], "action": item["action"]})
         finally:
             ledger.release_fenced_run_lease(fence)

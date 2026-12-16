@@ -657,7 +657,14 @@ class DeribitExecutionGateway:
                 protective_intent["intent_id"]
             )
         elif path == "/private/cancel_all":
-            parents = self.ledger.active_protection_parent_ids()
+            try:
+                parents = self.ledger.active_protection_parent_ids(
+                    exchange=self.coordinator.exchange,
+                    environment=self.coordinator.environment,
+                    account_id=self.coordinator.account_id,
+                )
+            except TypeError:
+                parents = self.ledger.active_protection_parent_ids()
         else:
             parents = []
         for parent_id in parents:
@@ -1126,7 +1133,10 @@ class DeribitExecutionGateway:
                             if dry_run:
                                 return {"intent_id": intent["intent_id"], "instrument_id": inst, "proposed_state": "FLAT_UNEXPLAINED", "evidence": ev}
                             if self.ledger.active_protection_links(intent["intent_id"]):
-                                self.ledger.deactivate_protection_links(**self._lease_kwargs())
+                                self.ledger.deactivate_protection_links(
+                                    parent_intent_id=intent["intent_id"],
+                                    **self._lease_kwargs(),
+                                )
                             return self.ledger.mark_flat_unexplained(
                                 intent["intent_id"],
                                 evidence=ev,
@@ -1377,7 +1387,10 @@ class DeribitExecutionGateway:
                                 **self._lease_kwargs(),
                             )
                         if self.ledger.active_protection_links(intent["intent_id"]):
-                            self.ledger.deactivate_protection_links(**self._lease_kwargs())
+                            self.ledger.deactivate_protection_links(
+                                parent_intent_id=intent["intent_id"],
+                                **self._lease_kwargs(),
+                            )
                         res = self.ledger.mark_flat_verified(
                             intent["intent_id"],
                             evidence={
@@ -1704,7 +1717,12 @@ class DeribitExecutionGateway:
                             writer_fence=self.coordinator.writer_fence,
                         )
             elif path == "/private/cancel_all":
-                self.ledger.deactivate_protection_links(**self._lease_kwargs())
+                self.ledger.deactivate_protection_links(
+                    exchange=self.coordinator.exchange,
+                    environment=self.coordinator.environment,
+                    account_id=self.coordinator.account_id,
+                    **self._lease_kwargs(),
+                )
         except Exception:
             self.coordinator.breaker.record_failure(order_path=True)
             raise ExecutionGatewayOutcomeUnknown(

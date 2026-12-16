@@ -1018,23 +1018,70 @@ class PostgresExecutionLedger:
                 cur.execute('INSERT INTO execution_protection_links\n                    (parent_intent_id,protective_intent_id,active,payload_json,created_at,updated_at)\n                    VALUES(%s,%s,TRUE,%s,%s,%s)\n                    ON CONFLICT(parent_intent_id,protective_intent_id) DO UPDATE SET\n                    active=TRUE,payload_json=EXCLUDED.payload_json,updated_at=EXCLUDED.updated_at', (str(parent_intent_id), str(protective_intent_id), self._json(payload), now, now))
                 self._assert_writer_fence(cur, writer_fence)
 
-    def active_protection_parent_ids(self, protective_intent_id: Optional[str]=None, *, writer_fence: Optional[WriterFence]=None) -> list[str]:
+    def active_protection_parent_ids(
+        self,
+        protective_intent_id: Optional[str] = None,
+        *,
+        exchange: Optional[str] = None,
+        environment: Optional[str] = None,
+        account_id: Optional[str] = None,
+        writer_fence: Optional[WriterFence] = None,
+    ) -> list[str]:
         with self._connect() as conn:
             with conn.cursor() as cur:
-                if protective_intent_id is None:
-                    cur.execute('SELECT DISTINCT parent_intent_id FROM execution_protection_links WHERE active=TRUE')
+                if protective_intent_id is not None:
+                    cur.execute(
+                        'SELECT DISTINCT parent_intent_id FROM execution_protection_links WHERE active=TRUE AND protective_intent_id=%s',
+                        (str(protective_intent_id),),
+                    )
+                elif exchange and environment and account_id:
+                    cur.execute(
+                        'SELECT DISTINCT l.parent_intent_id FROM execution_protection_links l '
+                        'JOIN order_intents p ON p.intent_id = l.parent_intent_id '
+                        'WHERE l.active=TRUE AND p.exchange=%s AND p.environment=%s AND p.account_id=%s',
+                        (str(exchange).upper(), str(environment).lower(), str(account_id)),
+                    )
                 else:
-                    cur.execute('SELECT DISTINCT parent_intent_id FROM execution_protection_links WHERE active=TRUE AND protective_intent_id=%s', (str(protective_intent_id),))
+                    cur.execute('SELECT DISTINCT parent_intent_id FROM execution_protection_links WHERE active=TRUE')
                 return [str(row['parent_intent_id']) for row in cur.fetchall()]
 
-    def deactivate_protection_links(self, protective_intent_id: Optional[str]=None, *, writer_fence: Optional[WriterFence]=None) -> int:
+    def deactivate_protection_links(
+        self,
+        protective_intent_id: Optional[str] = None,
+        *,
+        parent_intent_id: Optional[str] = None,
+        exchange: Optional[str] = None,
+        environment: Optional[str] = None,
+        account_id: Optional[str] = None,
+        writer_fence: Optional[WriterFence] = None,
+    ) -> int:
+        if protective_intent_id is None and parent_intent_id is None and not (exchange and environment and account_id):
+            raise ValueError(
+                'deactivate_protection_links requires protective_intent_id, parent_intent_id, '
+                'or (exchange, environment, account_id) scope'
+            )
         with self._connect() as conn:
             with conn.cursor() as cur:
                 self._assert_writer_fence(cur, writer_fence)
-                if protective_intent_id is None:
-                    cur.execute('UPDATE execution_protection_links SET active=FALSE,updated_at=EXTRACT(EPOCH FROM clock_timestamp()) WHERE active=TRUE')
+                if protective_intent_id is not None:
+                    cur.execute(
+                        'UPDATE execution_protection_links SET active=FALSE,updated_at=EXTRACT(EPOCH FROM clock_timestamp()) '
+                        'WHERE active=TRUE AND protective_intent_id=%s',
+                        (str(protective_intent_id),),
+                    )
+                elif parent_intent_id is not None:
+                    cur.execute(
+                        'UPDATE execution_protection_links SET active=FALSE,updated_at=EXTRACT(EPOCH FROM clock_timestamp()) '
+                        'WHERE active=TRUE AND parent_intent_id=%s',
+                        (str(parent_intent_id),),
+                    )
                 else:
-                    cur.execute('UPDATE execution_protection_links SET active=FALSE,updated_at=EXTRACT(EPOCH FROM clock_timestamp()) WHERE active=TRUE AND protective_intent_id=%s', (str(protective_intent_id),))
+                    cur.execute(
+                        'UPDATE execution_protection_links SET active=FALSE,updated_at=EXTRACT(EPOCH FROM clock_timestamp()) '
+                        'WHERE active=TRUE AND parent_intent_id IN ('
+                        'SELECT intent_id FROM order_intents WHERE exchange=%s AND environment=%s AND account_id=%s)',
+                        (str(exchange).upper(), str(environment).lower(), str(account_id)),
+                    )
                 self._assert_writer_fence(cur, writer_fence)
                 return int(cur.rowcount)
 

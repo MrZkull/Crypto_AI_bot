@@ -2031,17 +2031,38 @@ class ExecutionLedger:
                 self._conn.rollback()
                 raise
 
-    def deactivate_protection_links(self, protective_intent_id: Optional[str] = None, *, writer_fence: Optional[WriterFence] = None) -> int:
+    def deactivate_protection_links(
+        self,
+        protective_intent_id: Optional[str] = None,
+        *,
+        parent_intent_id: Optional[str] = None,
+        exchange: Optional[str] = None,
+        environment: Optional[str] = None,
+        account_id: Optional[str] = None,
+        writer_fence: Optional[WriterFence] = None,
+    ) -> int:
+        if protective_intent_id is None and parent_intent_id is None and not (exchange and environment and account_id):
+            raise ValueError(
+                "deactivate_protection_links requires protective_intent_id, parent_intent_id, "
+                "or (exchange, environment, account_id) scope"
+            )
         now = time.time()
         with self._lock:
             cur = self._conn.cursor()
             cur.execute("BEGIN IMMEDIATE")
             try:
                 self._assert_writer_fence(cur, writer_fence, now=time.time())
-                if protective_intent_id is None:
-                    cur.execute("UPDATE execution_protection_links SET active=0,updated_at=? WHERE active=1", (now,))
-                else:
+                if protective_intent_id is not None:
                     cur.execute("UPDATE execution_protection_links SET active=0,updated_at=? WHERE active=1 AND protective_intent_id=?", (now, str(protective_intent_id)))
+                elif parent_intent_id is not None:
+                    cur.execute("UPDATE execution_protection_links SET active=0,updated_at=? WHERE active=1 AND parent_intent_id=?", (now, str(parent_intent_id)))
+                else:
+                    cur.execute(
+                        "UPDATE execution_protection_links SET active=0,updated_at=? "
+                        "WHERE active=1 AND parent_intent_id IN ("
+                        "SELECT intent_id FROM order_intents WHERE exchange=? AND environment=? AND account_id=?)",
+                        (now, str(exchange).upper(), str(environment).lower(), str(account_id)),
+                    )
                 count = int(cur.rowcount)
                 self._assert_writer_fence(cur, writer_fence, now=time.time())
                 self._conn.commit()
