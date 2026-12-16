@@ -37,6 +37,7 @@ def evaluate_gate_e_bayesian_sequential(
     assumed_obs_sd_r: float = 1.20,
     tier_thresholds: tuple[float, float, float] = (0.80, 0.90, 0.95),
     min_prospective_trades: int = 80,
+    effective_sample_size: float | None = None,
 ) -> dict[str, Any]:
     """Evaluate Gate E (Edge) using prospective Mainnet paper-shadow R-multiples only.
 
@@ -49,6 +50,7 @@ def evaluate_gate_e_bayesian_sequential(
         return {
             "gate": "GATE_E_BAYESIAN_SEQUENTIAL",
             "prospective_trades": 0,
+            "effective_sample_size": 0.0,
             "sample_mean_r": None,
             "sample_sd_r": None,
             "posterior_mean_r": round(prior_mean_r, 6),
@@ -62,8 +64,9 @@ def evaluate_gate_e_bayesian_sequential(
     sample_mean = float(np.mean(arr))
     sample_sd = float(np.std(arr, ddof=1)) if n >= 2 else float(assumed_obs_sd_r)
     obs_var = max(float(sample_sd if n >= 10 else assumed_obs_sd_r) ** 2, 1e-6)
+    n_eff = float(n) if effective_sample_size is None else max(1.0, min(float(n), float(effective_sample_size)))
     prior_prec = 1.0 / (float(prior_sd_r) ** 2)
-    data_prec = float(n) / obs_var
+    data_prec = n_eff / obs_var
 
     post_var = 1.0 / (prior_prec + data_prec)
     post_sd = math.sqrt(post_var)
@@ -86,6 +89,7 @@ def evaluate_gate_e_bayesian_sequential(
     return {
         "gate": "GATE_E_BAYESIAN_SEQUENTIAL",
         "prospective_trades": n,
+        "effective_sample_size": round(n_eff, 3),
         "min_prospective_trades_required": int(min_prospective_trades),
         "sample_mean_r": round(sample_mean, 5),
         "sample_sd_r": round(sample_sd, 5),

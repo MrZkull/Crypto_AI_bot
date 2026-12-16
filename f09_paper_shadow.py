@@ -100,6 +100,20 @@ def simulate_mainnet_paper_shadow(
         exit_reason = "MAX_HOLD_BARS"
 
         risk_dist = abs(entry_fill - stop_px)
+        atr_val = float(sig.get("atr") or 0.0)
+        if atr_val <= 0.0 and len(df) >= 15 and entry_idx >= 14:
+            sub_df = df.iloc[max(0, entry_idx - 14):entry_idx + 1]
+            pc = sub_df["close"].shift(1)
+            tr = pd.concat([
+                (sub_df["high"] - sub_df["low"]).abs(),
+                (sub_df["high"] - pc).abs(),
+                (sub_df["low"] - pc).abs(),
+            ], axis=1).max(axis=1)
+            atr_val = float(tr.dropna().tail(14).mean() or 0.0)
+        cur_stop = stop_px
+        be_armed = False
+        peak_high = entry_fill
+        trough_low = entry_fill
         worst_adverse = 0.0
         best_favorable = 0.0
         for j in range(entry_idx, exit_idx + 1):
@@ -108,17 +122,31 @@ def simulate_mainnet_paper_shadow(
             if side == "BUY":
                 worst_adverse = max(worst_adverse, max(0.0, entry_fill - low_j))
                 best_favorable = max(best_favorable, max(0.0, high_j - entry_fill))
-                if low_j <= stop_px:
-                    exit_px = stop_px
-                    exit_reason = "STOP_LOSS"
+                if low_j <= cur_stop:
+                    exit_px = cur_stop
+                    exit_reason = "TRAILING_STOP" if be_armed else "STOP_LOSS"
                     break
+                if atr_val > 0.0:
+                    peak_high = max(peak_high, high_j)
+                    if not be_armed and high_j >= entry_fill + 1.5 * atr_val:
+                        cur_stop = max(cur_stop, entry_fill)
+                        be_armed = True
+                    if be_armed:
+                        cur_stop = max(cur_stop, peak_high - 2.5 * atr_val)
             else:
                 worst_adverse = max(worst_adverse, max(0.0, high_j - entry_fill))
                 best_favorable = max(best_favorable, max(0.0, entry_fill - low_j))
-                if high_j >= stop_px:
-                    exit_px = stop_px
-                    exit_reason = "STOP_LOSS"
+                if high_j >= cur_stop:
+                    exit_px = cur_stop
+                    exit_reason = "TRAILING_STOP" if be_armed else "STOP_LOSS"
                     break
+                if atr_val > 0.0:
+                    trough_low = min(trough_low, low_j)
+                    if not be_armed and low_j <= entry_fill - 1.5 * atr_val:
+                        cur_stop = min(cur_stop, entry_fill)
+                        be_armed = True
+                    if be_armed:
+                        cur_stop = min(cur_stop, trough_low + 2.5 * atr_val)
 
         gross_ret = ((exit_px - entry_fill) / entry_fill) if side == "BUY" else ((entry_fill - exit_px) / entry_fill)
         net_ret = gross_ret - (cost_frac * 0.5)

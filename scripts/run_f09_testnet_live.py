@@ -464,7 +464,14 @@ def evaluate_latest_f09_candidates(
             stop_px = close_px + (stop_atr_mult * atr_val)
 
         if side is not None and stop_px is not None and stop_px > 0.0:
-            symbol_decisions.append({**base_dec, "decision": f"SIGNAL_{side}", "reason_code": "DONCHIAN_BREAKOUT_REGIME_ALIGNED"})
+            brk_lvl = dh_val if side == "BUY" else dl_val
+            symbol_decisions.append({
+                **base_dec,
+                "decision": f"SIGNAL_{side}",
+                "reason_code": "DONCHIAN_BREAKOUT_REGIME_ALIGNED",
+                "stop_price": stop_px,
+                "breakout_level": brk_lvl,
+            })
             candidates.append({
                 "signal_key": f"f09_{sym}_{int(row.timestamp_ms)}_{side}",
                 "symbol": sym,
@@ -473,6 +480,7 @@ def evaluate_latest_f09_candidates(
                 "side": side,
                 "reference_price": close_px,
                 "stop_price": stop_px,
+                "breakout_level": brk_lvl,
                 "atr": atr_val,
                 "coin_age_days": round(float(row.coin_age_days), 1),
                 "liq_rank": int(row.liq_rank),
@@ -1155,9 +1163,68 @@ def execute_f09_testnet_cycle(
                 dec_by_inst[_inst]["counterfactual_side"] = _c.get("side")
                 dec_by_inst[_inst]["counterfactual_ref_price"] = _c.get("reference_price")
 
+    from portfolio_risk import sector as _portfolio_sector
+    max_same_dir = int(spec.get("portfolio_rule", {}).get("max_same_direction", 4))
+    max_sector_pos = int(spec.get("portfolio_rule", {}).get("max_sector", 3))
+    open_side_counts: dict[str, int] = {"BUY": 0, "SELL": 0}
+    open_sector_counts: dict[str, int] = {}
+    for p in active_open_all:
+        p_inst = str(p.get("instrument_name") or "")
+        p_sym = next((k for k, v in SYMBOL_MAP.items() if v == p_inst), "")
+        if p_sym:
+            sec = _portfolio_sector(p_sym)
+            open_sector_counts[sec] = open_sector_counts.get(sec, 0) + 1
+        sz = float(client.position_size_from_record(p)) if hasattr(client, "position_size_from_record") else float(p.get("size") or 0.0)
+        if sz > 0:
+            open_side_counts["BUY"] += 1
+        elif sz < 0:
+            open_side_counts["SELL"] += 1
+
+    # Restore durable Page-Hinkley slippage drift state across 4H cycles
+    drift_state_path = Path(telemetry_path).with_name("f09_slippage_drift_state.json") if telemetry_path else None
+    slippage_detector = PageHinkleyDriftDetector(delta=0.5, threshold=25.0, min_instances=5, direction="up")
+    if drift_state_path and drift_state_path.exists():
+        try:
+            _ds = json.loads(drift_state_path.read_text(encoding="utf-8"))
+            slippage_detector.n = int(_ds.get("n", 0))
+            slippage_detector.mean = float(_ds.get("mean", 0.0))
+            slippage_detector.cum_sum = float(_ds.get("cum_sum", 0.0))
+            slippage_detector.min_cum_sum = float(_ds.get("min_cum_sum", 0.0))
+            slippage_detector.drift_detected = bool(_ds.get("drift_detected", False))
+        except Exception:
+            pass
+
     for cand in (candidates if (not late_run_entries_skipped and not daily_risk_blocked) else []):
         if len(open_instruments) + len(executed) >= max_positions:
             break
+        cand_side = str(cand.get("side") or "").upper()
+        cand_sec = _portfolio_sector(cand["symbol"])
+        if cand_side in open_side_counts and open_side_counts[cand_side] >= max_same_dir:
+            if cand["instrument_name"] in dec_by_inst:
+                dec_by_inst[cand["instrument_name"]]["decision"] = "SKIP"
+                dec_by_inst[cand["instrument_name"]]["reason_code"] = "MAX_SAME_DIRECTION_CAP"
+            planned.append({
+                "symbol": cand["symbol"],
+                "side": cand["side"],
+                "admitted": False,
+                "reasons": ["MAX_SAME_DIRECTION_CAP"],
+                "quantity": "0",
+                "notional_usdc": "0",
+            })
+            continue
+        if open_sector_counts.get(cand_sec, 0) >= max_sector_pos:
+            if cand["instrument_name"] in dec_by_inst:
+                dec_by_inst[cand["instrument_name"]]["decision"] = "SKIP"
+                dec_by_inst[cand["instrument_name"]]["reason_code"] = "MAX_SECTOR_CONCENTRATION_CAP"
+            planned.append({
+                "symbol": cand["symbol"],
+                "side": cand["side"],
+                "admitted": False,
+                "reasons": ["MAX_SECTOR_CONCENTRATION_CAP"],
+                "quantity": "0",
+                "notional_usdc": "0",
+            })
+            continue
         if cand["instrument_name"] in open_instruments:
             planned.append({
                 "symbol": cand["symbol"],
@@ -1333,6 +1400,7 @@ def execute_f09_testnet_cycle(
             "tier_name": decision.tier_name,
             "quantity": str(size_res.quantity) if (size_res and size_res.accepted) else "0",
             "notional_usdc": str(size_res.notional) if (size_res and size_res.accepted) else "0",
+            "breakout_contradiction": contradiction_meta or None,
             "conformal": conformal_meta,
         }
         planned.append(item_summary)
@@ -1367,9 +1435,19 @@ def execute_f09_testnet_cycle(
 
         avg_fill = float(entry_order.get("average_price") or live_px)
         slip_bps = ((avg_fill - live_px) / live_px) * 10000.0 * (1.0 if cand["side"] == "BUY" else -1.0)
-        if "slippage_detector" not in locals() or slippage_detector is None:
-            slippage_detector = PageHinkleyDriftDetector(delta=0.5, threshold=25.0, min_instances=5, direction="up")
         slippage_detector.update(slip_bps)
+        if drift_state_path:
+            try:
+                drift_state_path.parent.mkdir(parents=True, exist_ok=True)
+                drift_state_path.write_text(json.dumps({
+                    "n": int(slippage_detector.n),
+                    "mean": float(slippage_detector.mean),
+                    "cum_sum": float(slippage_detector.cum_sum),
+                    "min_cum_sum": float(slippage_detector.min_cum_sum),
+                    "drift_detected": bool(slippage_detector.drift_detected),
+                }), encoding="utf-8")
+            except Exception:
+                pass
 
         # Anchor stop distance in ATR units from actual testnet fill price (execution-layer translation)
         stop_atr_dist = float(atr_mult) * float(cand.get("atr") or 0.0)
@@ -1400,6 +1478,9 @@ def execute_f09_testnet_cycle(
             evidence={"strategy": spec["spec_id"], "signal_key": cand["signal_key"]},
         )
         open_instruments.add(cand["instrument_name"])
+        if cand_side in open_side_counts:
+            open_side_counts[cand_side] += 1
+        open_sector_counts[cand_sec] = open_sector_counts.get(cand_sec, 0) + 1
         executed.append({
             **item_summary,
             "execution_status": "PROTECTED_LIVE_TESTNET",
@@ -1528,8 +1609,10 @@ def main(argv: Optional[list[str]] = None) -> int:
             gateway.bind_exchange_client(client)
             client.bind_execution_gateway(gateway)
     else:
-        ro_id = os.environ["DERIBIT_TESTNET_READONLY_CLIENT_ID"]
-        ro_sec = os.environ["DERIBIT_TESTNET_READONLY_CLIENT_SECRET"]
+        ro_id = (os.getenv("DERIBIT_TESTNET_READONLY_CLIENT_ID") or "").strip()
+        ro_sec = (os.getenv("DERIBIT_TESTNET_READONLY_CLIENT_SECRET") or "").strip()
+        if not ro_id or not ro_sec:
+            raise RuntimeError("Missing DERIBIT_TESTNET_READONLY_CLIENT_ID or DERIBIT_TESTNET_READONLY_CLIENT_SECRET for dry-run")
         client = DeribitClient(ro_id, ro_sec, testnet=True, auth_scope="trade:read account:read", allow_mutations=False)
         import tempfile
         dry_db_path = Path(tempfile.gettempdir()) / f"f09_dry_preview_{uuid.uuid4().hex[:12]}.sqlite"
@@ -1619,7 +1702,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                     "instrument_name": d.get("instrument_name"),
                     "side": str(d.get("decision", "")).replace("SIGNAL_", ""),
                     "reference_price": d.get("mainnet_close") or 0.0,
-                    "stop_price": d.get("donchian_low") if d.get("decision") == "SIGNAL_BUY" else d.get("donchian_high") or 0.0,
+                    "stop_price": d.get("stop_price") or (d.get("donchian_low") if d.get("decision") == "SIGNAL_BUY" else d.get("donchian_high")) or 0.0,
                 }
                 for d in symbol_decisions
                 if str(d.get("decision", "")).startswith("SIGNAL_")

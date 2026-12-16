@@ -331,15 +331,27 @@ def deterministic_judge(bundle: dict[str, Any]) -> dict[str, Any]:
 
     wf = bundle.get("agent_b_workflows", {}).get("latest_workflow_runs", {})
     for name, info in wf.items():
-        if info.get("conclusion") == "failure":
+        conc = str(info.get("conclusion") or "").lower()
+        if conc in {"failure", "timed_out", "cancelled"}:
             if severity == "OK":
                 severity = "WARN"
             _add_issue(
                 f"workflow:failure:{name}",
                 "PIPELINES",
                 "WARN",
-                f"Workflow '{name}' (#{info.get('run_number')}) failed on {info.get('head_sha')}.",
+                f"Workflow '{name}' (#{info.get('run_number')}) ended with '{conc}' on {info.get('head_sha')}.",
             )
+
+    arch_info = bundle.get("agent_b_workflows", {}).get("alt_data_archive", {})
+    if isinstance(arch_info, dict) and arch_info.get("today_present") is False:
+        if severity == "OK":
+            severity = "WARN"
+        _add_issue(
+            "alt_data:today_missing",
+            "PIPELINES",
+            "WARN",
+            "Today's alt-data archive snapshot is missing.",
+        )
 
     render = bundle.get("agent_c_render", {})
     if render.get("http_status") not in (None, 200) and render.get("status") != "SKIPPED":

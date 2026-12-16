@@ -829,7 +829,26 @@ class DeribitExecutionGateway:
             cid = str(child.get("intent_id") or "")
             oid = str(child.get("exchange_order_id") or "").strip()
             inst = str(child.get("instrument_id") or "")
-            if not oid or oid in open_order_ids:
+            if not oid:
+                lbl = str(child.get("client_order_id") or "").strip()
+                if lbl and callable(getattr(client, "get_open_orders_by_label", None)) and callable(getattr(client, "get_order_state_by_label", None)):
+                    try:
+                        ccy = _currency(inst)
+                        lbl_rows = list(client.get_open_orders_by_label(ccy, lbl) or []) + list(client.get_order_state_by_label(ccy, lbl) or [])
+                        if lbl_rows:
+                            rec = self.reconcile_order_label(lbl, lbl_rows, queries_complete=True)
+                            resolved_children.append({"intent_id": cid, "action": "RECONCILED_IDLESS_CHILD_BY_LABEL", "state": rec.get("state")})
+                        elif open_positions_by_inst.get(inst, 0.0) <= 1e-8:
+                            self.coordinator.reconcile_orphan_stop_order_gone(
+                                cid,
+                                evidence_ref=f"child_first_idless_flat:{lbl}",
+                                details={"source": "child_first_idless_flat", "client_order_id": lbl, "instrument_id": inst},
+                            )
+                            resolved_children.append({"intent_id": cid, "action": "IDLESS_CHILD_FLAT_CANCELLED"})
+                    except Exception as idless_exc:
+                        child_errors.append({"intent_id": cid, "order_id": "", "error": f"{type(idless_exc).__name__}: {idless_exc}"})
+                continue
+            if oid in open_order_ids:
                 continue
             try:
                 ord_snap = None

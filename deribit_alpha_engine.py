@@ -72,7 +72,7 @@ def build_deribit_derivatives_features(
         ema12 = c.ewm(span=12, adjust=False).mean()
         ema26 = c.ewm(span=26, adjust=False).mean()
         ema50 = c.ewm(span=50, adjust=False).mean()
-        ema200 = c.ewm(span=200, adjust=False).mean()
+        ema200 = c.ewm(span=200, min_periods=200, adjust=False).mean()
         df["ema_fast_vs_slow"] = ((ema12 - ema26) / ema26.replace(0.0, np.nan)).fillna(0.0)
         df["price_vs_ema50"] = ((c - ema50) / ema50.replace(0.0, np.nan)).fillna(0.0)
         df["price_vs_ema200"] = ((c - ema200) / ema200.replace(0.0, np.nan)).fillna(0.0)

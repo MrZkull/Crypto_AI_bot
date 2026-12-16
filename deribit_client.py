@@ -480,10 +480,9 @@ class DeribitClient:
 
     @staticmethod
     def _is_read_retryable(exc: BaseException) -> bool:
-        # Only explicit transport/server errors are retryable. Authentication,
-        # malformed payloads, exchange rejections and local validation failures
-        # propagate immediately instead of being disguised as retries.
-        return isinstance(exc, DeribitTransportError)
+        # Transport/server errors and Deribit 10028 rate-limit responses are
+        # retryable on read calls. Auth/rejections propagate immediately.
+        return isinstance(exc, (DeribitTransportError, DeribitRateLimitError))
 
     def acknowledge_order_path_failure(self, *, acknowledged_by: str) -> None:
         """Operator-only reset after an unknown mutation outcome is reconciled."""
@@ -533,6 +532,10 @@ class DeribitClient:
                 retry_if=self._is_read_retryable,
             )
         except Exception as exc:
+            if isinstance(exc, DeribitRPCError) and str(getattr(exc, "code", "")) in {"13004", "13009"}:
+                with self._auth_lock:
+                    self._access_token = None
+                    self._refresh_token = None
             if self._is_read_retryable(exc):
                 breaker.record_failure()
             raise
@@ -1048,7 +1051,7 @@ class DeribitClient:
         except DeribitRateLimitError:
             raise
         except DeribitRPCError as e:
-            if getattr(e, "code", None) == 10028:
+            if str(getattr(e, "code", "")) == "10028":
                 raise DeribitRateLimitError(getattr(e, "method", "/public/get_order_book"), 10028, str(e)) from e
             log.warning(f"  order book {symbol}: {e}")
             return {"best_bid": 0.0, "best_ask": 0.0, "spread_pct": 999.0, "is_wide": True}
@@ -2376,7 +2379,7 @@ class DeribitClient:
             actual = result.get("leverage", leverage) if isinstance(result, dict) else leverage
             log.info(f"  ⚡ Leverage set to {actual}x — {instrument}")
             return True
-        except Exception as e:
+        except (DeribitRPCError, ValueError, KeyError) as e:
             log.warning(f"  set_leverage {symbol}: {e} — proceeding at default margin")
             return False
 

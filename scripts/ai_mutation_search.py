@@ -122,7 +122,8 @@ def evaluate_purged_walk_forward_dsr(
     fold_sharpes: list[float] = []
     for idx, fold in enumerate(oos_fold_returns):
         arr = list(fold)
-        if idx > 0 and embargo_bars > 0:
+        # Purge trailing overlap on prior fold and embargo leading bars on subsequent folds
+        if idx > 0 and embargo_bars > 0 and len(arr) > embargo_bars:
             arr = arr[embargo_bars:]
         if not arr:
             continue
@@ -131,6 +132,21 @@ def evaluate_purged_walk_forward_dsr(
         fold_sharpes.append(f_stats["sharpe_annual"])
 
     agg = compute_deflated_sharpe_ratio(purged_returns, num_trials=num_trials)
+    pbo_est = None
+    try:
+        from stat_validation import probability_of_backtest_overfitting
+        if len(oos_fold_returns) >= 4:
+            mat = [list(f) for f in oos_fold_returns if len(f) > 0]
+            min_len = min((len(f) for f in mat), default=0)
+            if min_len >= 4:
+                import numpy as _np
+                # Build synthetic 2-strategy comparison matrix (candidate vs zero benchmark) for fold-level PBO check
+                cand_series = _np.concatenate([_np.asarray(f[:min_len], dtype=float) for f in mat])
+                pbo_res = probability_of_backtest_overfitting(_np.column_stack([cand_series, _np.zeros_like(cand_series)]), n_splits=min(6, len(mat)))
+                pbo_est = pbo_res.get("pbo")
+    except Exception:
+        pbo_est = None
+
     positive_folds = sum(1 for s in fold_sharpes if s > 0.0)
     promoted = bool(
         agg["n_obs"] >= 30
@@ -138,12 +154,14 @@ def evaluate_purged_walk_forward_dsr(
         and agg["dsr_prob"] >= min_dsr_prob
         and len(fold_sharpes) >= 2
         and positive_folds >= math.ceil(0.6 * len(fold_sharpes))
+        and (pbo_est is None or float(pbo_est) <= 0.50)
     )
     return {
         "promoted": promoted,
         "sharpe_annual": agg["sharpe_annual"],
         "dsr_prob": agg["dsr_prob"],
         "expected_max_sr": agg["expected_max_sr"],
+        "pbo": pbo_est,
         "oos_observations": int(agg["n_obs"]),
         "fold_count": len(fold_sharpes),
         "positive_folds": positive_folds,
@@ -299,6 +317,16 @@ def run_mutation_search(registry_path: Path, feature_registry_path: Path) -> int
         source = "deterministic_trajectory_operator"
     else:
         source = "gemini_trajectory_operator"
+
+    # Deduplicate identical candidate_params proposals (using same 16-char spec_hash as register_trial)
+    spec_sig = hashlib.sha256(
+        json.dumps(proposal["candidate_params"], sort_keys=True).encode("utf-8")
+    ).hexdigest()[:16]
+    existing_trials = reg.get("trials", [])
+    existing_match = next((t for t in existing_trials if t.get("spec_hash") == spec_sig), None)
+    if existing_match is not None:
+        print(json.dumps({"deduplicated": True, "existing_trial": existing_match}, indent=2))
+        return 0
 
     entry = register_trial(
         registry_path,

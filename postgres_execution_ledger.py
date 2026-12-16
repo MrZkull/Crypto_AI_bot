@@ -187,6 +187,7 @@ class PostgresExecutionLedger:
         connect_timeout: int = 10,
         require_writer_fence: bool = False,
         initialize_schema: bool = True,
+        verify_risk_capture_schema_only: bool = False,
     ) -> None:
         if not isinstance(dsn, str) or not dsn.strip():
             raise ValueError("A dedicated PostgreSQL execution-ledger DSN is required")
@@ -199,6 +200,7 @@ class PostgresExecutionLedger:
         self.connect_timeout = int(connect_timeout)
         self.require_writer_fence = bool(require_writer_fence)
         self.initialize_schema_on_connect = bool(initialize_schema)
+        self.verify_risk_capture_schema_only = bool(verify_risk_capture_schema_only)
         try:
             self._psycopg = importlib.import_module("psycopg")
             rows_module = importlib.import_module("psycopg.rows")
@@ -210,6 +212,8 @@ class PostgresExecutionLedger:
             ) from exc
         if self.initialize_schema_on_connect:
             self._initialize_schema()
+        elif self.verify_risk_capture_schema_only:
+            self._verify_risk_capture_schema()
         else:
             self._verify_schema()
 
@@ -418,6 +422,29 @@ class PostgresExecutionLedger:
         except Exception as exc:
             raise ReliabilityError(
                 f"Could not verify PostgreSQL execution-ledger schema ({type(exc).__name__})"
+            ) from exc
+
+    def _verify_risk_capture_schema(self) -> None:
+        """Minimal read-only check for least-privilege risk-baseline roles."""
+        try:
+            with self._connect() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT COUNT(*) AS cnt
+                        FROM information_schema.tables
+                        WHERE table_schema = current_schema()
+                          AND table_name IN ('risk_capture_leases', 'account_risk_snapshots')
+                        """
+                    )
+                    row = cur.fetchone()
+                    if not row or int(row["cnt"] or 0) != 2:
+                        raise ReliabilityError("Daily risk baseline schema tables are missing")
+        except ReliabilityError:
+            raise
+        except Exception as exc:
+            raise ReliabilityError(
+                f"Could not verify PostgreSQL risk-capture schema ({type(exc).__name__})"
             ) from exc
 
     @staticmethod
@@ -741,14 +768,24 @@ class PostgresExecutionLedger:
                         raise ValueError("fee_currency is required when a fee is recorded")
                     merged["fee"] = str(_decimal(fee, "fee"))
                     merged["fee_currency"] = str(fee_currency).upper()
+                exited_qty = Decimal("0")
+                if not bool(row["reduce_only"]):
+                    cur.execute(
+                        "SELECT COALESCE(SUM(CAST(applied_filled_quantity AS NUMERIC)), 0) AS exited "
+                        "FROM execution_exit_links WHERE parent_intent_id=%s",
+                        (str(intent_id),),
+                    )
+                    ex_row = cur.fetchone()
+                    exited_qty = Decimal(str((ex_row["exited"] if ex_row else None) or "0"))
+                rem_required = max(Decimal("0"), filled - exited_qty)
                 cur.execute(
                     """UPDATE order_intents SET state=%s,
                     exchange_order_id=COALESCE(%s,exchange_order_id), filled_quantity=%s,
                     average_fill_price=%s,
                     required_protection_quantity=CASE WHEN reduce_only=FALSE THEN %s ELSE required_protection_quantity END,
-                    protection_state=CASE WHEN reduce_only=FALSE THEN 'REQUIRED' ELSE protection_state END, updated_at=%s
+                    protection_state=CASE WHEN reduce_only=FALSE THEN (CASE WHEN %s = 0 THEN 'UNVERIFIED_FLAT' ELSE 'REQUIRED' END) ELSE protection_state END, updated_at=%s
                     WHERE intent_id=%s""",
-                    (new_state.value, exchange_order_id, str(filled), str(price), str(filled), now, str(intent_id)),
+                    (new_state.value, exchange_order_id, str(filled), str(price), str(rem_required), str(rem_required), now, str(intent_id)),
                 )
                 cur.execute(
                     "INSERT INTO order_events(intent_id,state,event_type,payload_json,created_at) VALUES(%s,%s,%s,%s,%s)",
@@ -1538,6 +1575,7 @@ class PostgresExecutionLedger:
                     "INSERT INTO order_events(intent_id,state,event_type,payload_json,created_at) VALUES(%s,%s,%s,%s,%s)",
                     (str(intent_id), str(row["state"]), "EXIT_EVIDENCE_ATTACHED", self._json(payload), now),
                 )
+                self._assert_writer_fence(cur, writer_fence)
         return self.get_intent(str(intent_id))
 
     def mark_flat_unexplained(
@@ -1589,6 +1627,7 @@ class PostgresExecutionLedger:
                     "INSERT INTO order_events(intent_id,state,event_type,payload_json,created_at) VALUES(%s,%s,%s,%s,%s)",
                     (str(intent_id), str(row["state"]), "POSITION_FLAT_UNEXPLAINED", self._json(payload), now),
                 )
+                self._assert_writer_fence(cur, writer_fence)
         return self.get_intent(str(intent_id))
 
     def resolve_flat_unexplained(

@@ -157,3 +157,140 @@ def test_autopsy_parses_hyphenated_deribit_instrument_for_funding() -> None:
         {"hyperliquid_funding": {"BTC": 0.0005}, "btc_dvol": 50.0},
     )
     assert res["root_cause"] == "CROWDING_OR_FUNDING"
+
+
+def test_deribit_client_rate_limit_retryable_spread_and_set_leverage_propagation() -> None:
+    import pytest
+    from deribit_client import DeribitClient, DeribitRateLimitError, DeribitRPCError
+    from deribit_execution_gateway import ExecutionGatewayBlocked
+
+    assert DeribitClient._is_read_retryable(DeribitRateLimitError("/public/ticker", 10028, "rate")) is True
+
+    c = DeribitClient.__new__(DeribitClient)
+    c._get = MagicMock(side_effect=DeribitRPCError("/public/get_order_book", "10028", "too_many_requests"))
+    with pytest.raises(DeribitRateLimitError):
+        c.get_order_book_spread("BTCUSDT")
+
+    c.get_instrument_name = MagicMock(return_value="BTC_USDC-PERPETUAL")
+    c._post = MagicMock(side_effect=ExecutionGatewayBlocked("blocked"))
+    with pytest.raises(ExecutionGatewayBlocked):
+        c.set_leverage("BTCUSDT", 3)
+
+
+def test_portfolio_risk_admit_sums_open_gross_notional() -> None:
+    import portfolio_risk
+
+    ok, reason = portfolio_risk.admit(
+        open_trades=[{"symbol": "ETHUSDT", "signal": "BUY", "notional_usd": 4000.0}],
+        symbol="SOLUSDT",
+        side="BUY",
+        balance=10000.0,
+        notional=1500.0,
+        risk_usd=100.0,
+    )
+    assert ok is False
+    assert reason == "MAX_GROSS_NOTIONAL"
+
+
+def test_record_fill_second_partial_preserves_applied_exits(tmp_path: Path) -> None:
+    ledger = ExecutionLedger(tmp_path / "partial_exit_fill.sqlite", require_writer_fence=True)
+    try:
+        fence = ledger.acquire_fenced_run_lease("DERIBIT:TESTNET:test", "owner-1", ttl_seconds=60.0)
+        parent = ledger.create_intent(
+            client_order_id="p_partial_1",
+            exchange="DERIBIT",
+            environment="testnet",
+            account_id="deribit_testnet_f09",
+            instrument_id="ETH_USDC-PERPETUAL",
+            side="BUY",
+            quantity="10.0",
+            settlement_currency="USDC",
+            reduce_only=False,
+            writer_fence=fence,
+        )
+        ledger.transition(parent["intent_id"], OrderState.SUBMITTING, event_type="SUBMIT", writer_fence=fence)
+        ledger.transition(parent["intent_id"], OrderState.ACKNOWLEDGED, event_type="ACK", writer_fence=fence)
+        ledger.record_fill(
+            parent["intent_id"], cumulative_filled_quantity="4.0", average_fill_price="2000.0", writer_fence=fence
+        )
+        exit_ord = ledger.create_intent(
+            client_order_id="e_partial_1",
+            exchange="DERIBIT",
+            environment="testnet",
+            account_id="deribit_testnet_f09",
+            instrument_id="ETH_USDC-PERPETUAL",
+            side="SELL",
+            quantity="2.0",
+            settlement_currency="USDC",
+            reduce_only=True,
+            writer_fence=fence,
+        )
+        ledger.transition(exit_ord["intent_id"], OrderState.SUBMITTING, event_type="SUBMIT", writer_fence=fence)
+        ledger.transition(exit_ord["intent_id"], OrderState.ACKNOWLEDGED, event_type="ACK", writer_fence=fence)
+        ledger.record_fill(
+            exit_ord["intent_id"], cumulative_filled_quantity="2.0", average_fill_price="2100.0", writer_fence=fence
+        )
+        ledger.link_exit_order(parent["intent_id"], exit_ord["intent_id"], writer_fence=fence)
+        ledger.apply_exit_fill(exit_ord["intent_id"], "2.0", writer_fence=fence)
+
+        # Second partial fill arrives on parent (gross=8.0, already exited=2.0 -> remaining required=6.0)
+        updated = ledger.record_fill(
+            parent["intent_id"], cumulative_filled_quantity="8.0", average_fill_price="2010.0", writer_fence=fence
+        )
+        assert Decimal(updated["required_protection_quantity"]) == Decimal("6.0")
+    finally:
+        ledger.close()
+
+
+def test_paper_shadow_trailing_stop_and_gate_e_effective_n() -> None:
+    import numpy as np
+    import pandas as pd
+    from f09_paper_shadow import simulate_mainnet_paper_shadow
+    from f09_graduation_gates import evaluate_gate_e_bayesian_sequential
+
+    ts = np.arange(5, dtype=np.int64) * 14_400_000 + 1_790_000_000_000
+    c4 = pd.DataFrame({
+        "instrument_name": ["ETH_USDC-PERPETUAL"] * 5,
+        "timestamp_ms": ts,
+        "open": [100.0, 100.0, 104.0, 102.0, 99.0],
+        "high": [101.0, 105.0, 106.0, 103.0, 100.0],
+        "low": [99.0, 99.5, 102.0, 99.5, 98.0],
+        "close": [100.0, 104.0, 102.5, 100.0, 98.5],
+        "volume": [100.0] * 5,
+    })
+    res = simulate_mainnet_paper_shadow(
+        c4,
+        [{
+            "signal_key": "sig_trail",
+            "instrument_name": "ETH_USDC-PERPETUAL",
+            "timestamp_ms": int(ts[0]),
+            "side": "BUY",
+            "stop_price": 96.0,
+            "atr": 2.0,
+        }],
+        cost_bps=0.0,
+    )
+    assert res["trade_count"] == 1
+    assert res["trades"][0]["exit_reason"] == "TRAILING_STOP"
+    assert res["trades"][0]["exit_price"] >= 100.0
+
+    r_vals = [0.25 + (1.2 if i % 2 == 0 else -1.2) for i in range(80)]
+    raw = evaluate_gate_e_bayesian_sequential(r_vals)
+    adj = evaluate_gate_e_bayesian_sequential(r_vals, effective_sample_size=20.0)
+    assert adj["prob_positive_expectancy"] < raw["prob_positive_expectancy"]
+
+
+def test_mutation_search_deduplicates_identical_spec_hash(tmp_path: Path, monkeypatch) -> None:
+    import json
+    import scripts.ai_mutation_search as ams
+
+    reg_path = tmp_path / "trial_registry.json"
+    feat_path = tmp_path / "feature_registry.json"
+    feat_path.write_text(json.dumps({"features": []}), encoding="utf-8")
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+
+    assert ams.run_mutation_search(reg_path, feat_path) == 0
+    assert ams.run_mutation_search(reg_path, feat_path) == 0
+    reg = json.loads(reg_path.read_text(encoding="utf-8"))
+    assert reg["total_trials"] == 1
+    assert len(reg["trials"]) == 1

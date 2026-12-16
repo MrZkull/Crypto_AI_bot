@@ -1089,13 +1089,21 @@ class ExecutionLedger:
                         raise ValueError("fee_currency is required when a fee is recorded")
                     merged["fee"] = str(_decimal(fee, "fee"))
                     merged["fee_currency"] = str(fee_currency).upper()
+                exited_qty = Decimal("0")
+                if not bool(row["reduce_only"]):
+                    ex_rows = cur.execute(
+                        "SELECT applied_filled_quantity FROM execution_exit_links WHERE parent_intent_id=?",
+                        (intent_id,),
+                    ).fetchall()
+                    exited_qty = sum((Decimal(str(r["applied_filled_quantity"] or "0")) for r in ex_rows), Decimal("0"))
+                rem_required = max(Decimal("0"), filled - exited_qty)
                 cur.execute(
                     """UPDATE order_intents SET state=?, exchange_order_id=COALESCE(?,exchange_order_id),
                     filled_quantity=?, average_fill_price=?,
                     required_protection_quantity=CASE WHEN reduce_only=0 THEN ? ELSE required_protection_quantity END,
-                    protection_state=CASE WHEN reduce_only=0 THEN 'REQUIRED' ELSE protection_state END, updated_at=?
+                    protection_state=CASE WHEN reduce_only=0 THEN (CASE WHEN CAST(? AS NUMERIC)=0 THEN 'UNVERIFIED_FLAT' ELSE 'REQUIRED' END) ELSE protection_state END, updated_at=?
                     WHERE intent_id=?""",
-                    (new_state.value, exchange_order_id, str(filled), str(price), str(filled), now, intent_id),
+                    (new_state.value, exchange_order_id, str(filled), str(price), str(rem_required), str(rem_required), now, intent_id),
                 )
                 cur.execute(
                     "INSERT INTO order_events(intent_id,state,event_type,payload_json,created_at) VALUES(?,?,?,?,?)",

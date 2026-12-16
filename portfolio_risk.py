@@ -32,5 +32,6 @@ def admit(open_trades:list[dict], symbol:str, side:str, balance:float, notional:
     if any(t.get("symbol")==symbol for t in live):return False,"SYMBOL_ALREADY_OPEN"
     if sum(1 for t in live if sector(t.get("symbol",""))==sector(symbol))>=limits.max_sector:return False,"MAX_SECTOR"
     if risk_usd > balance*limits.max_trade_risk_pct*(1+1e-12):return False,"MAX_TRADE_RISK"
-    if notional > balance*limits.max_gross_notional_pct*(1+1e-12):return False,"MAX_GROSS_NOTIONAL"
+    open_notional=sum(float(t.get("notional_usd") or t.get("notional") or 0.0) for t in live)
+    if open_notional + notional > balance*limits.max_gross_notional_pct*(1+1e-12):return False,"MAX_GROSS_NOTIONAL"
     return True,"OK"

@@ -22,7 +22,8 @@ from pathlib import Path
 from typing import Any
 
 
-def _fetch_json(url: str, payload: dict[str, Any] | None = None, timeout: float = 15.0) -> Any:
+def _fetch_json(url: str, payload: dict[str, Any] | None = None, timeout: float = 15.0, *, attempts: int = 3) -> Any:
+    import time as _time
     headers = {"User-Agent": "CryptoAIBot-AltDataArchiver/2.0"}
     data = None
     method = "GET"
@@ -30,9 +31,18 @@ def _fetch_json(url: str, payload: dict[str, Any] | None = None, timeout: float 
         data = json.dumps(payload).encode("utf-8")
         headers["Content-Type"] = "application/json"
         method = "POST"
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8", errors="replace"))
+    last_exc: Exception | None = None
+    for idx in range(max(1, int(attempts))):
+        try:
+            req = urllib.request.Request(url, data=data, headers=headers, method=method)
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode("utf-8", errors="replace"))
+        except Exception as exc:
+            last_exc = exc
+            if idx + 1 < attempts:
+                _time.sleep(0.5 * (2 ** idx))
+    assert last_exc is not None
+    raise last_exc
 
 
 def _norm_cdf(x: float) -> float:
@@ -381,10 +391,12 @@ def main() -> int:
     }
     out_dir = Path("data/archives")
     out_dir.mkdir(parents=True, exist_ok=True)
-    out_path = out_dir / f"{now.strftime('%Y-%m-%d')}.json.gz"
-    with gzip.open(out_path, "wt", encoding="utf-8") as gz:
-        json.dump(snapshot, gz, separators=(",", ":"))
-    print(f"Saved compressed alt-data snapshot to {out_path} ({out_path.stat().st_size} bytes)")
+    hourly_path = out_dir / f"{now.strftime('%Y-%m-%dT%H')}.json.gz"
+    daily_path = out_dir / f"{now.strftime('%Y-%m-%d')}.json.gz"
+    for out_path in (hourly_path, daily_path):
+        with gzip.open(out_path, "wt", encoding="utf-8") as gz:
+            json.dump(snapshot, gz, separators=(",", ":"))
+    print(f"Saved compressed alt-data snapshot to {hourly_path} and {daily_path} ({hourly_path.stat().st_size} bytes)")
     return 0
 
 
