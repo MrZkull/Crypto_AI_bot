@@ -16,7 +16,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Any, Iterable, Optional
 
 
-MAX_DAY_START_SNAPSHOT_DELAY_SECONDS = 24 * 3600
+MAX_DAY_START_SNAPSHOT_DELAY_SECONDS = 3600
 MAX_TRANSACTION_LOG_PAGES = 20
 TRANSACTION_LOG_PAGE_SIZE = 1000
 TRANSACTION_LOG_MIN_INTERVAL_SECONDS = 1.05
@@ -69,6 +69,7 @@ class DailyRiskResult:
     loss_fraction: Decimal | None = None
     baseline_source: str | None = None
     snapshot_age_hours: float | None = None
+    baseline_lateness_seconds: float | None = None
     baseline_error: Optional[str] = None
 
 
@@ -275,7 +276,9 @@ def evaluate_daily_risk_guard(
 
         baseline_source = "DAY_START_WINDOW"
         snapshot_age_hours: float | None = 0.0
+        baseline_lateness_seconds: float | None = 0.0
         tx_log_start: float | None = None
+        window_check_time: float | None = None
         baseline_row = ledger.first_account_risk_snapshot_between(
             exchange=coordinator.exchange, environment=coordinator.environment,
             account_id=coordinator.account_id, currency="USDC",
@@ -296,19 +299,23 @@ def evaluate_daily_risk_guard(
                 if age_h <= 5.0:
                     baseline_row = dict(prior_probe)
                     tx_log_start = obs_ts
-                    baseline_row["observed_at"] = day_start
+                    window_check_time = day_start
                     baseline_source = "ROLLING_PRE_MIDNIGHT"
                     snapshot_age_hours = round(age_h, 3)
         if not isinstance(baseline_row, dict):
             return DailyRiskResult(False, "DAY_START_BASELINE_MISSING_OR_LATE", utc_day)
 
         baseline_time = float(baseline_row.get("observed_at"))
+        effective_window_time = window_check_time if window_check_time is not None else baseline_time
         if (
             not math.isfinite(baseline_time)
-            or baseline_time < day_start
-            or baseline_time > day_start + MAX_DAY_START_SNAPSHOT_DELAY_SECONDS
+            or not math.isfinite(effective_window_time)
+            or effective_window_time < day_start
+            or effective_window_time > day_start + MAX_DAY_START_SNAPSHOT_DELAY_SECONDS
         ):
             return DailyRiskResult(False, "DAY_START_BASELINE_OUTSIDE_WINDOW", utc_day)
+        if baseline_source == "DAY_START_WINDOW":
+            baseline_lateness_seconds = round(max(0.0, baseline_time - day_start), 2)
 
         baseline_equity = _decimal(baseline_row.get("equity"), "baseline_equity")
         current_value = _decimal(current_equity, "current_equity")
@@ -365,6 +372,7 @@ def evaluate_daily_risk_guard(
             loss_fraction=measured["loss_fraction"],
             baseline_source=baseline_source,
             snapshot_age_hours=snapshot_age_hours,
+            baseline_lateness_seconds=baseline_lateness_seconds,
         )
     except Exception as exc:
         # No unknown or unavailable daily-risk state can authorize a new entry.

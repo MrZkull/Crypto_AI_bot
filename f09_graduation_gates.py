@@ -200,3 +200,118 @@ def evaluate_gate_o_split(metrics: Mapping[str, Any]) -> dict[str, Any]:
         "canary_checks": canary_checks,
         "note": "Strategy edge (SPRT / Gate E) is evaluated separately from Gate O plumbing & canary checks.",
     }
+
+
+def cluster_correlated_trades_by_bar(
+    trades: Sequence[Mapping[str, Any]],
+    *,
+    intra_cluster_rho: float = 0.65,
+    bucket_ms: int = 4 * 3600 * 1000,
+) -> dict[str, Any]:
+    """Compute Kish effective sample size across same-bar correlated crypto breakouts."""
+    rho = max(0.0, min(0.99, float(intra_cluster_rho)))
+    clusters: dict[int, list[Mapping[str, Any]]] = {}
+    for idx, t in enumerate(trades):
+        ts_raw = t.get("timestamp_ms") or t.get("entry_ts_ms")
+        bucket = (int(ts_raw) // int(bucket_ms)) if ts_raw is not None else -(idx + 1)
+        clusters.setdefault(bucket, []).append(t)
+
+    n_eff = 0.0
+    for grp in clusters.values():
+        k = len(grp)
+        n_eff += float(k) / (1.0 + max(0, k - 1) * rho)
+    return {
+        "raw_trades": len(trades),
+        "clusters": len(clusters),
+        "intra_cluster_rho": rho,
+        "effective_sample_size": round(n_eff, 3),
+    }
+
+
+def estimate_gate_e_time_to_target(
+    n_trades: int,
+    elapsed_days: float,
+    *,
+    target_trades: int = 80,
+) -> dict[str, Any]:
+    """Estimate calendar days required to hit Gate E sample target from observed signal cadence."""
+    remaining = max(0, int(target_trades) - int(n_trades))
+    rate = float(n_trades) / max(float(elapsed_days), 1e-6) if n_trades > 0 and elapsed_days > 0 else 0.0
+    est_days = (remaining / rate) if rate > 1e-9 else None
+    return {
+        "observed_trades": int(n_trades),
+        "target_trades": int(target_trades),
+        "remaining_trades": remaining,
+        "trades_per_day": round(rate, 4),
+        "estimated_days_remaining": round(est_days, 1) if est_days is not None else None,
+        "status": "TARGET_REACHED" if remaining == 0 else ("ACTIVE_CADENCE" if rate > 0 else "ZERO_CADENCE"),
+    }
+
+
+def compute_implementation_shortfall_bps(
+    shadow_trades: Sequence[Mapping[str, Any]],
+    live_trades: Sequence[Mapping[str, Any]],
+    *,
+    maker_switch_threshold_bps: float = 10.0,
+) -> dict[str, Any]:
+    """Measure execution shortfall (bps) comparing live fills vs paper-shadow reference price."""
+    by_key: dict[str, Mapping[str, Any]] = {}
+    for s in shadow_trades:
+        key = str(s.get("signal_key") or f"{s.get('instrument_name')}:{s.get('timestamp_ms')}")
+        by_key[key] = s
+
+    shortfalls: list[float] = []
+    for lv in live_trades:
+        key = str(lv.get("signal_key") or f"{lv.get('instrument_name')}:{lv.get('timestamp_ms')}")
+        sh = by_key.get(key)
+        if not sh:
+            continue
+        ref_px = float(sh.get("entry_price") or sh.get("reference_price") or 0.0)
+        fill_px = float(lv.get("average_fill_price") or lv.get("entry_price") or 0.0)
+        side = str(lv.get("side") or sh.get("side") or "BUY").upper()
+        if ref_px > 0 and fill_px > 0:
+            sign = 1.0 if side == "BUY" else -1.0
+            shortfalls.append(((fill_px - ref_px) / ref_px) * 10000.0 * sign)
+
+    if not shortfalls:
+        return {"matched_trades": 0, "mean_shortfall_bps": None, "median_shortfall_bps": None, "recommend_maker_first": False}
+    arr = np.asarray(shortfalls, dtype=np.float64)
+    mean_bps = float(np.mean(arr))
+    return {
+        "matched_trades": len(shortfalls),
+        "mean_shortfall_bps": round(mean_bps, 3),
+        "median_shortfall_bps": round(float(np.median(arr)), 3),
+        "p90_shortfall_bps": round(float(np.percentile(arr, 90)), 3),
+        "recommend_maker_first": mean_bps > float(maker_switch_threshold_bps),
+    }
+
+
+def screen_carry_sleeve_opportunities(
+    alt_features: Mapping[str, Any],
+    *,
+    min_annualized_carry_pct: float = 8.0,
+) -> dict[str, Any]:
+    """Screen market-neutral perpetual funding & basis carry opportunities uncorrelated with trend."""
+    opportunities: list[dict[str, Any]] = []
+    hl_funding = alt_features.get("hyperliquid_funding")
+    if isinstance(hl_funding, Mapping):
+        for coin, raw_rate in hl_funding.items():
+            try:
+                rate_1h = float(raw_rate)
+            except (TypeError, ValueError):
+                continue
+            ann_pct = abs(rate_1h) * 24.0 * 365.0 * 100.0
+            if math.isfinite(ann_pct) and ann_pct >= float(min_annualized_carry_pct):
+                opportunities.append({
+                    "coin": str(coin).upper(),
+                    "hourly_funding_rate": rate_1h,
+                    "annualized_carry_pct": round(ann_pct, 2),
+                    "direction": "SHORT_PERP_LONG_SPOT" if rate_1h > 0 else "LONG_PERP_SHORT_SPOT",
+                })
+    opportunities.sort(key=lambda r: r["annualized_carry_pct"], reverse=True)
+    return {
+        "sleeve": "MARKET_NEUTRAL_FUNDING_BASIS_CARRY",
+        "min_annualized_carry_pct": float(min_annualized_carry_pct),
+        "opportunity_count": len(opportunities),
+        "opportunities": opportunities[:10],
+    }

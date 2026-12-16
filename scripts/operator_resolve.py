@@ -336,11 +336,20 @@ def main() -> int:
                                     raise RuntimeError(
                                         f"Instrument {inst_v} has {open_ord_cnt} open orders on exchange during execute; aborting resolution"
                                     )
-                                if hasattr(ledger, "active_protection_links") and ledger.active_protection_links(item["target_id"]):
-                                    ledger.deactivate_protection_links(
-                                        parent_intent_id=item["target_id"],
-                                        writer_fence=coordinator.writer_fence,
-                                    )
+                                if hasattr(ledger, "active_protection_links"):
+                                    active_links = list(ledger.active_protection_links(item["target_id"]) or [])
+                                    for lnk in active_links:
+                                        prot_id = lnk.get("protective_intent_id") if isinstance(lnk, dict) else None
+                                        if prot_id:
+                                            ledger.deactivate_protection_links(
+                                                protective_intent_id=str(prot_id),
+                                                writer_fence=coordinator.writer_fence,
+                                            )
+                                    if active_links and ledger.active_protection_links(item["target_id"]):
+                                        ledger.deactivate_protection_links(
+                                            parent_intent_id=item["target_id"],
+                                            writer_fence=coordinator.writer_fence,
+                                        )
                                 ledger.mark_flat_unexplained(
                                     item["target_id"],
                                     evidence={
@@ -364,23 +373,27 @@ def main() -> int:
                                 or item["evidence"].get("exit_price")
                             )
                             excluded_stats = False
+                            exit_px_arg: str | None = None
                             try:
                                 px_val = _Dec(str(raw_px)) if raw_px is not None else _Dec("0")
                                 if not px_val.is_finite() or px_val <= 0:
-                                    px_val = _Dec("1.0")
+                                    exit_px_arg = None
                                     excluded_stats = True
+                                else:
+                                    exit_px_arg = str(px_val)
                             except (_InvOp, TypeError, ValueError):
-                                px_val = _Dec("1.0")
+                                exit_px_arg = None
                                 excluded_stats = True
                             ledger.resolve_flat_unexplained(
                                 item["target_id"],
-                                exit_price=str(px_val),
+                                exit_price=exit_px_arg,
                                 resolved_by=f"{args.actor}:{res_id}",
                                 evidence={
                                     **item["evidence"],
                                     "operator_resolution_id": res_id,
                                     "reason_code": args.reason_code,
                                     "price_backfill_excluded_from_stats": excluded_stats,
+                                    "price_status": "UNPRICED" if exit_px_arg is None else "PRICED",
                                 },
                                 excluded_from_stats=excluded_stats,
                                 writer_fence=coordinator.writer_fence,

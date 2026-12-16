@@ -622,7 +622,7 @@ def ratchet_open_position_stops(
         if inst in canary_quarantined or (inst in DEFAULT_CANARY_INSTRUMENTS and inst not in linked_f09_insts):
             _can_age_s = 0.0
             try:
-                _gw_fb = getattr(client, "gateway", None)
+                _gw_fb = gateway or getattr(client, "execution_gateway", None) or getattr(client, "gateway", None)
                 _ldg_fb = getattr(_gw_fb, "ledger", None)
                 if _ldg_fb is not None and hasattr(_ldg_fb, "get_admission_blockers"):
                     for _blk in _ldg_fb.get_admission_blockers(
@@ -1079,13 +1079,13 @@ def execute_f09_testnet_cycle(
     # 1a. Record per-cycle equity snapshot so rolling <= 00:00 UTC baseline stays < 5h old
     snapshot_write_error: str | None = None
     try:
-        _gw_ref = getattr(client, "gateway", None)
+        _gw_ref = gateway or getattr(client, "execution_gateway", None) or getattr(client, "gateway", None)
         _ldg_ref = getattr(_gw_ref, "ledger", None)
         if _ldg_ref is not None and hasattr(_ldg_ref, "record_account_risk_snapshot"):
             _ldg_ref.record_account_risk_snapshot(
-                exchange="DERIBIT",
-                environment="testnet",
-                account_id=str(getattr(_gw_ref, "account_id", "deribit_testnet_f09")),
+                exchange=str(getattr(_gw_ref, "exchange", "DERIBIT")),
+                environment=str(getattr(_gw_ref, "environment", "testnet")),
+                account_id=str(getattr(_gw_ref, "account_id", os.getenv("DERIBIT_EXECUTION_ACCOUNT_ID", "deribit_testnet_f09"))),
                 currency="USDC",
                 observed_at=float(now.timestamp()),
                 equity=str(equity_dec),
@@ -1134,6 +1134,8 @@ def execute_f09_testnet_cycle(
             "utc_day": dr_res.utc_day,
             "baseline_source": getattr(dr_res, "baseline_source", None),
             "snapshot_age_hours": getattr(dr_res, "snapshot_age_hours", None),
+            "baseline_lateness_seconds": getattr(dr_res, "baseline_lateness_seconds", None),
+            "snapshot_write_error": snapshot_write_error,
             "baseline_equity": str(dr_res.baseline_equity) if dr_res.baseline_equity is not None else None,
             "adjusted_baseline_equity": (
                 str(dr_res.adjusted_baseline_equity) if dr_res.adjusted_baseline_equity is not None else None
@@ -1166,6 +1168,11 @@ def execute_f09_testnet_cycle(
     from portfolio_risk import sector as _portfolio_sector
     max_same_dir = int(spec.get("portfolio_rule", {}).get("max_same_direction", 4))
     max_sector_pos = int(spec.get("portfolio_rule", {}).get("max_sector", 3))
+    risk_per_trade_frac = float(spec.get("execution_and_risk_rule", {}).get("risk_per_trade_fraction", 0.01))
+    max_total_open_risk_frac = float(
+        spec.get("portfolio_rule", {}).get("max_total_open_risk_fraction", 0.06)
+    )
+    open_risk_fraction = float(len(active_open_all)) * risk_per_trade_frac
     open_side_counts: dict[str, int] = {"BUY": 0, "SELL": 0}
     open_sector_counts: dict[str, int] = {}
     for p in active_open_all:
@@ -1221,6 +1228,19 @@ def execute_f09_testnet_cycle(
                 "side": cand["side"],
                 "admitted": False,
                 "reasons": ["MAX_SECTOR_CONCENTRATION_CAP"],
+                "quantity": "0",
+                "notional_usdc": "0",
+            })
+            continue
+        if (open_risk_fraction + risk_per_trade_frac) > (max_total_open_risk_frac + 1e-12):
+            if cand["instrument_name"] in dec_by_inst:
+                dec_by_inst[cand["instrument_name"]]["decision"] = "SKIP"
+                dec_by_inst[cand["instrument_name"]]["reason_code"] = "OPEN_RISK_HEAT_CAP"
+            planned.append({
+                "symbol": cand["symbol"],
+                "side": cand["side"],
+                "admitted": False,
+                "reasons": ["OPEN_RISK_HEAT_CAP"],
                 "quantity": "0",
                 "notional_usdc": "0",
             })
@@ -1376,6 +1396,10 @@ def execute_f09_testnet_cycle(
                 admitted = False
                 reasons.append(f"CONFORMAL_GATE:{c_dec.reason}")
 
+        if admitted and slippage_detector.drift_detected:
+            effective_mult = effective_mult * Decimal("0.50")
+            reasons.append("PAGE_HINKLEY_SLIPPAGE_DRIFT_HALF_SIZE")
+
         if admitted:
             size_res = calculate_position_size(
                 capital,
@@ -1478,6 +1502,7 @@ def execute_f09_testnet_cycle(
             evidence={"strategy": spec["spec_id"], "signal_key": cand["signal_key"]},
         )
         open_instruments.add(cand["instrument_name"])
+        open_risk_fraction += risk_per_trade_frac
         if cand_side in open_side_counts:
             open_side_counts[cand_side] += 1
         open_sector_counts[cand_sec] = open_sector_counts.get(cand_sec, 0) + 1

@@ -42,6 +42,8 @@ CONSTITUTION_BOUNDS = {
     "rr25_min": (-15.0, 5.0),
     "term_slope_max": (-5.0, 15.0),
 }
+DEFAULT_PRE_REGISTERED_TRIAL_BUDGET = 120
+MIN_ALT_DATA_ARCHIVE_DAYS = 30
 
 
 def _norm_cdf(x: float) -> float:
@@ -116,10 +118,14 @@ def evaluate_purged_walk_forward_dsr(
     embargo_bars: int = 6,
     min_dsr_prob: float = 0.90,
     min_sharpe: float = 1.0,
+    *,
+    planned_trial_budget: int = DEFAULT_PRE_REGISTERED_TRIAL_BUDGET,
+    alt_data_archive_days: int | None = None,
 ) -> dict[str, Any]:
-    """Evaluate purged & embargoed OOS folds and return promotion verdict."""
+    """Evaluate purged & embargoed OOS folds with pre-registered DSR multiple-testing guard."""
     purged_returns: list[float] = []
     fold_sharpes: list[float] = []
+    effective_trials = max(int(num_trials), int(planned_trial_budget))
     for idx, fold in enumerate(oos_fold_returns):
         arr = list(fold)
         # Purge trailing overlap on prior fold and embargo leading bars on subsequent folds
@@ -131,7 +137,7 @@ def evaluate_purged_walk_forward_dsr(
         f_stats = compute_deflated_sharpe_ratio(arr, num_trials=1)
         fold_sharpes.append(f_stats["sharpe_annual"])
 
-    agg = compute_deflated_sharpe_ratio(purged_returns, num_trials=num_trials)
+    agg = compute_deflated_sharpe_ratio(purged_returns, num_trials=effective_trials)
     pbo_est = None
     try:
         from stat_validation import probability_of_backtest_overfitting
@@ -148,6 +154,7 @@ def evaluate_purged_walk_forward_dsr(
         pbo_est = None
 
     positive_folds = sum(1 for s in fold_sharpes if s > 0.0)
+    alt_history_ok = alt_data_archive_days is None or int(alt_data_archive_days) >= MIN_ALT_DATA_ARCHIVE_DAYS
     promoted = bool(
         agg["n_obs"] >= 30
         and agg["sharpe_annual"] >= min_sharpe
@@ -155,12 +162,16 @@ def evaluate_purged_walk_forward_dsr(
         and len(fold_sharpes) >= 2
         and positive_folds >= math.ceil(0.6 * len(fold_sharpes))
         and (pbo_est is None or float(pbo_est) <= 0.50)
+        and alt_history_ok
     )
     return {
         "promoted": promoted,
         "sharpe_annual": agg["sharpe_annual"],
         "dsr_prob": agg["dsr_prob"],
         "expected_max_sr": agg["expected_max_sr"],
+        "effective_trials": effective_trials,
+        "alt_data_archive_days": alt_data_archive_days,
+        "alt_history_ok": alt_history_ok,
         "pbo": pbo_est,
         "oos_observations": int(agg["n_obs"]),
         "fold_count": len(fold_sharpes),
@@ -246,6 +257,10 @@ def register_trial(
         reg = {"schema_version": "2.0.0", "total_trials": 0, "trials": []}
 
     reg["schema_version"] = "2.0.0"
+    reg["planned_trial_budget"] = max(
+        DEFAULT_PRE_REGISTERED_TRIAL_BUDGET,
+        int(reg.get("planned_trial_budget", DEFAULT_PRE_REGISTERED_TRIAL_BUDGET)),
+    )
     reg["total_trials"] = int(reg.get("total_trials", 0)) + 1
     trial_num = reg["total_trials"]
 

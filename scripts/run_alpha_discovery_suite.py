@@ -7,6 +7,7 @@ EV meta-labeling, and Deflated Sharpe Ratio (DSR) corrected for multiple testing
 from __future__ import annotations
 
 import json
+import os
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -26,8 +27,21 @@ from portfolio_risk_simulator import (
     simulate_non_overlapping_instrument_trades,
 )
 
-ARCHIVE_PARQUET = Path(r"D:\ABHI\Ai_Crypto_Bot_brain\Deribit_Research_Archive_v1\parquet")
-OUT_DIR = Path(r"D:\Chrome downloads\chatgpt_downloads")
+_env_arch = (os.getenv("DERIBIT_ARCHIVE_PARQUET_DIR") or os.getenv("F09_ARCHIVE_PARQUET_DIR") or "").strip()
+ARCHIVE_PARQUET = next(
+    (
+        p
+        for p in (
+            Path(_env_arch) if _env_arch else None,
+            REPO / "data" / "archive_parquet",
+            REPO / "research_outputs" / "parquet",
+            Path(r"D:\ABHI\Ai_Crypto_Bot_brain\Deribit_Research_Archive_v1\parquet"),
+        )
+        if p is not None and p.exists()
+    ),
+    REPO / "data" / "archive_parquet",
+)
+OUT_DIR = Path(os.getenv("RESEARCH_OUTPUT_DIR", "").strip() or (REPO / "artifacts" / "research_outputs"))
 
 
 def run_horizon(tf: str, *, bar_hours: float, horizon_bars: int, cost_bps: float) -> dict:

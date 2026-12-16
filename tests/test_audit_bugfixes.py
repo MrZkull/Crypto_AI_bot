@@ -361,3 +361,151 @@ def test_postgres_record_fill_avoids_integer_cast_on_decimal_remaining_qty() -> 
         assert "protection_state=CASE WHEN reduce_only=FALSE THEN %s ELSE protection_state END" in sql
         assert params[4] == expected_rem
         assert params[5] == expected_prot
+
+
+def test_unpriced_resolve_flat_unexplained_requires_excluded_from_stats(tmp_path: Path) -> None:
+    import json
+    import pytest
+    from exchange_reliability import ExecutionLedger
+
+    ledger = ExecutionLedger(tmp_path / "unpriced.db", require_writer_fence=True)
+    fence = ledger.acquire_fenced_run_lease("DERIBIT:TESTNET:test", "op", ttl_seconds=60.0)
+    try:
+        parent = ledger.create_intent(
+            exchange="DERIBIT", environment="testnet", account_id="deribit_testnet_f09",
+            client_order_id="f09_unpriced_1", instrument_id="BTC_USDC-PERPETUAL",
+            side="BUY", quantity="0.5", settlement_currency="USDC", reduce_only=False,
+            enforce_unresolved_gate=False, writer_fence=fence,
+        )
+        ledger.transition(parent["intent_id"], "SUBMITTING", writer_fence=fence)
+        ledger.transition(parent["intent_id"], "ACKNOWLEDGED", exchange_order_id="ex_u1", writer_fence=fence)
+        ledger.record_fill(
+            parent["intent_id"], cumulative_filled_quantity="0.5",
+            average_fill_price="50000", writer_fence=fence,
+        )
+        ts = 1_790_000_000.0
+        ledger.mark_flat_unexplained(
+            parent["intent_id"],
+            evidence={
+                "positions_snapshot_complete": True,
+                "open_orders_snapshot_complete": True,
+                "signed_position_zero": True,
+                "open_order_count": 0,
+                "snapshot_timestamps": [ts, ts],
+            },
+            writer_fence=fence,
+        )
+        with pytest.raises(ValueError, match="excluded_from_stats=True"):
+            ledger.resolve_flat_unexplained(
+                parent["intent_id"], exit_price=None, resolved_by="op_test",
+                excluded_from_stats=False, writer_fence=fence,
+            )
+        resolved = ledger.resolve_flat_unexplained(
+            parent["intent_id"], exit_price=None, resolved_by="op_test",
+            excluded_from_stats=True, writer_fence=fence,
+        )
+        assert resolved["protection_state"] == "FLAT_VERIFIED"
+        ev = [e for e in ledger.events(parent["intent_id"]) if e["event_type"] == "POSITION_FLAT_UNEXPLAINED_RESOLVED"][-1]
+        ev_p = json.loads(ev["payload_json"])
+        assert ev_p["exit_price"] is None
+        assert ev_p["price_status"] == "UNPRICED"
+        assert ev_p["excluded_from_stats"] is True
+    finally:
+        ledger.close()
+
+
+def test_f09_execution_gateway_snapshot_persist_and_risk_enhancements(tmp_path: Path) -> None:
+    import numpy as np
+    import pandas as pd
+    import daily_risk_control
+    import portfolio_risk
+    import f09_graduation_gates
+    import scripts.ai_mutation_search as ams
+    from datetime import datetime, timezone
+    from decimal import Decimal
+    from exchange_reliability import CircuitBreaker, ExecutionLedger
+    from deribit_execution_gateway import create_deribit_execution_gateway
+    from scripts.run_f09_testnet_live import execute_f09_testnet_cycle, load_f09_spec
+
+    ledger = ExecutionLedger(tmp_path / "f09_snap.db", require_writer_fence=True)
+    gw = create_deribit_execution_gateway(
+        ledger, CircuitBreaker(), account_id="deribit_testnet_f09",
+        owner_id="f09-snap-test", lease_key="F09:SNAP", ttl_seconds=60.0,
+    )
+    try:
+        # Simulate real DeribitClient attribute (execution_gateway, NOT .gateway)
+        class _ClientWithExecGw:
+            execution_gateway = gw
+            require_execution_gateway = True
+            allow_mutations = False
+            def is_venue_locked(self, currency="USDC", **_kw): return False
+            def get_risk_capital_snapshot(self):
+                return {"entry_enabled": True, "risk_equity": 8000.0, "available_funds": 8000.0, "margin_mode": "segregated"}
+            def get_positions(self): return []
+            def get_all_open_orders(self): return []
+            def get_tradeable(self): return ["ETHUSDT"]
+            def get_transaction_log(self, currency, *, start_timestamp, end_timestamp, count=1000, continuation=None):
+                return {"logs": [], "continuation": None}
+
+        step = 4 * 3600 * 1000
+        base = int(datetime(2026, 12, 10, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)
+        bars = [
+            {
+                "instrument_name": "BTC_USDC-PERPETUAL",
+                "timestamp_ms": base + i * step,
+                "open": 90000.0, "high": 90500.0, "low": 89500.0, "close": 90100.0, "volume": 100.0,
+            }
+            for i in range(5)
+        ]
+        c4 = pd.DataFrame(bars)
+        fh = pd.DataFrame(columns=["instrument_name", "timestamp_ms", "interest_1h", "interest_8h"])
+        now_2005 = datetime(2026, 12, 10, 20, 5, tzinfo=timezone.utc)
+        execute_f09_testnet_cycle(
+            client=_ClientWithExecGw(), gateway=gw, candles_4h=c4, funding_hourly=fh,
+            spec=load_f09_spec(), allow_live_orders=False, enforce_daily_risk_guard=True,
+            now_utc=now_2005, telemetry_path=tmp_path / "tel.jsonl",
+        )
+        assert daily_risk_control.MAX_DAY_START_SNAPSHOT_DELAY_SECONDS == 3600
+        # On 00:05 next UTC day, ROLLING_PRE_MIDNIGHT picks up the 20:05 snapshot written via execution_gateway
+        dr = daily_risk_control.evaluate_daily_risk_guard(
+            _ClientWithExecGw(), current_equity=Decimal("8000.0"),
+            now=datetime(2026, 12, 11, 0, 5, tzinfo=timezone.utc),
+        )
+        assert dr.allowed is True
+        assert dr.baseline_source == "ROLLING_PRE_MIDNIGHT"
+        assert dr.baseline_lateness_seconds == 0.0
+    finally:
+        gw.close()
+        ledger.close()
+
+    # Aggregate open-risk heat cap & vol targeting
+    ok, reason = portfolio_risk.admit(
+        [{"symbol": "ETHUSDT", "signal": "BUY", "notional": 1000.0, "risk_usd": 700.0}],
+        "SOLUSDT", "SELL", 10000.0, 1000.0, 200.0,
+    )
+    assert ok is False and reason == "MAX_TOTAL_OPEN_RISK"
+    assert portfolio_risk.compute_vol_target_multiplier(0.05) == 0.5
+
+    # Gate E correlation clustering, cadence ETA, implementation shortfall & carry screening
+    clust = f09_graduation_gates.cluster_correlated_trades_by_bar([
+        {"timestamp_ms": 1_790_000_000_000},
+        {"timestamp_ms": 1_790_000_000_000},
+        {"timestamp_ms": 1_790_000_000_000},
+    ])
+    assert clust["clusters"] == 1 and clust["effective_sample_size"] < 3.0
+    eta = f09_graduation_gates.estimate_gate_e_time_to_target(10, 20.0, target_trades=80)
+    assert eta["trades_per_day"] == 0.5 and eta["estimated_days_remaining"] == 140.0
+    ish = f09_graduation_gates.compute_implementation_shortfall_bps(
+        [{"signal_key": "k1", "side": "BUY", "entry_price": 100.0}],
+        [{"signal_key": "k1", "side": "BUY", "average_fill_price": 100.15}],
+    )
+    assert ish["mean_shortfall_bps"] == 15.0 and ish["recommend_maker_first"] is True
+    carry = f09_graduation_gates.screen_carry_sleeve_opportunities({"hyperliquid_funding": {"BTC": "0.00002"}})
+    assert carry["opportunity_count"] == 1 and carry["opportunities"][0]["direction"] == "SHORT_PERP_LONG_SPOT"
+
+    # Pre-registered trial budget & 30-day alt-data guard
+    res_alt = ams.evaluate_purged_walk_forward_dsr(
+        [[0.02] * 25, [0.015] * 25], num_trials=1, alt_data_archive_days=5
+    )
+    assert res_alt["promoted"] is False
+    assert res_alt["effective_trials"] >= ams.DEFAULT_PRE_REGISTERED_TRIAL_BUDGET

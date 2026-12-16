@@ -44,7 +44,25 @@ def test_daily_risk_guard_passes_within_limit_and_latches_sticky_halt_on_breach(
         owner_id="runner-1", lease_key="F09:DRG:STICKY", ttl_seconds=60.0,
     )
     try:
-        day_start = datetime(2026, 12, 6, 6, 30, tzinfo=timezone.utc).timestamp()
+        # Late baseline (06:30 UTC > 60m opening window) must fail closed
+        late_ts = datetime(2026, 12, 6, 6, 30, tzinfo=timezone.utc).timestamp()
+        ledger.record_account_risk_snapshot(
+            exchange="DERIBIT",
+            environment="testnet",
+            account_id="deribit_testnet_f09",
+            currency="USDC",
+            observed_at=late_ts,
+            equity="8000.00",
+        )
+        client = _FakeDeribitWithLogs(gw)
+        now = datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc)
+        late_res = evaluate_daily_risk_guard(
+            client, current_equity=Decimal("7920.00"), max_daily_loss_fraction=Decimal("0.02"), now=now
+        )
+        assert late_res.allowed is False
+        assert late_res.reason == "DAY_START_BASELINE_MISSING_OR_LATE"
+
+        day_start = datetime(2026, 12, 6, 0, 15, tzinfo=timezone.utc).timestamp()
         ledger.record_account_risk_snapshot(
             exchange="DERIBIT",
             environment="testnet",
@@ -53,8 +71,6 @@ def test_daily_risk_guard_passes_within_limit_and_latches_sticky_halt_on_breach(
             observed_at=day_start,
             equity="8000.00",
         )
-        client = _FakeDeribitWithLogs(gw)
-        now = datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc)
 
         ok = evaluate_daily_risk_guard(
             client, current_equity=Decimal("7920.00"), max_daily_loss_fraction=Decimal("0.02"), now=now

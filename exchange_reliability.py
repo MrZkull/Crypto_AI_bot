@@ -1987,15 +1987,23 @@ class ExecutionLedger:
         actor = str(resolved_by or "").strip()
         if not actor:
             raise ValueError("resolved_by is required")
-        px = Decimal(str(exit_price))
-        if not px.is_finite() or px <= 0:
-            raise ValueError("exit_price must be a finite positive decimal")
+        is_unpriced = exit_price is None or str(exit_price).strip().upper() in {"", "NONE", "UNPRICED"}
+        if is_unpriced:
+            if not bool(excluded_from_stats):
+                raise ValueError("exit_price=None/'UNPRICED' requires excluded_from_stats=True")
+            px_val: Optional[str] = None
+        else:
+            px = Decimal(str(exit_price))
+            if not px.is_finite() or px <= 0:
+                raise ValueError("exit_price must be a finite positive decimal")
+            px_val = str(px)
         fee_dec = Decimal(str(fee))
         if not fee_dec.is_finite() or fee_dec < 0:
             raise ValueError("fee must be a finite non-negative decimal")
         payload = dict(evidence or {})
         payload.update({
-            "exit_price": str(px),
+            "exit_price": px_val,
+            "price_status": "UNPRICED" if px_val is None else "PRICED",
             "fee": str(fee_dec),
             "fee_currency": str(fee_currency or "USDC").upper(),
             "resolved_by": actor,

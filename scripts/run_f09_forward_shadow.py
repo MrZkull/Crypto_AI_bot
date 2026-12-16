@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -105,7 +106,18 @@ def evaluate_f09_shadow_signals(
 def main(argv=None) -> int:
     spec_path = REPO / "config" / "f09_spec_v1.json"
     spec = json.loads(spec_path.read_text(encoding="utf-8"))
-    arch = Path(r"D:\ABHI\Ai_Crypto_Bot_brain\Deribit_Research_Archive_v1\parquet")
+    _env_arch = (os.getenv("DERIBIT_ARCHIVE_PARQUET_DIR") or os.getenv("F09_ARCHIVE_PARQUET_DIR") or "").strip()
+    _arch_candidates = [
+        Path(_env_arch) if _env_arch else None,
+        REPO / "data" / "archive_parquet",
+        REPO / "research_outputs" / "parquet",
+        Path(r"D:\ABHI\Ai_Crypto_Bot_brain\Deribit_Research_Archive_v1\parquet"),
+    ]
+    arch = next((p for p in _arch_candidates if p is not None and (p / "candles_4h.parquet").exists()), None)
+    if arch is None:
+        raise FileNotFoundError(
+            "Deribit parquet archive not found; set DERIBIT_ARCHIVE_PARQUET_DIR or place parquet files under data/archive_parquet"
+        )
     c4 = pd.read_parquet(arch / "candles_4h.parquet", columns=["instrument_name", "timestamp_ms", "open", "high", "low", "close", "volume"])
     fh = pd.read_parquet(arch / "funding_hourly.parquet")
     sigs = evaluate_f09_shadow_signals(c4, fh, spec)
