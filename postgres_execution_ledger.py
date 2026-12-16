@@ -1624,18 +1624,6 @@ class PostgresExecutionLedger:
         now = time.time()
         with self._connect() as conn:
             with conn.cursor() as cur:
-                cur.execute(
-                    """SELECT COUNT(*) AS cnt
-                    FROM execution_exit_links l
-                    JOIN order_intents c ON c.intent_id = l.exit_intent_id
-                    WHERE l.parent_intent_id = %s
-                      AND c.state NOT IN ('FILLED', 'CANCELLED', 'REJECTED')""",
-                    (str(intent_id),),
-                )
-                row_cnt = cur.fetchone()
-                non_term = int((row_cnt["cnt"] if isinstance(row_cnt, dict) else row_cnt[0]) or 0)
-                if non_term > 0:
-                    raise ProtectionInvariantError("A linked exit order remains non-terminal")
                 self._assert_writer_fence(cur, writer_fence)
                 cur.execute(
                     "SELECT state, reduce_only, protection_state FROM order_intents WHERE intent_id=%s FOR UPDATE",
@@ -1648,6 +1636,18 @@ class PostgresExecutionLedger:
                     raise ProtectionInvariantError(
                         f"Intent {intent_id} is {row['protection_state']}, not FLAT_UNEXPLAINED"
                     )
+                cur.execute(
+                    """SELECT COUNT(*) AS cnt
+                    FROM execution_exit_links l
+                    JOIN order_intents c ON c.intent_id = l.exit_intent_id
+                    WHERE l.parent_intent_id = %s
+                      AND c.state NOT IN ('FILLED', 'CANCELLED', 'REJECTED')""",
+                    (str(intent_id),),
+                )
+                row_cnt = cur.fetchone()
+                non_term = int((row_cnt["cnt"] if isinstance(row_cnt, dict) else row_cnt[0]) or 0)
+                if non_term > 0:
+                    raise ProtectionInvariantError("A linked exit order remains non-terminal")
                 cur.execute(
                     "UPDATE order_intents SET protected_quantity='0', required_protection_quantity='0', "
                     "protection_state='FLAT_VERIFIED', updated_at=%s WHERE intent_id=%s",
@@ -1834,6 +1834,42 @@ class PostgresExecutionLedger:
                           AND observed_at >= %s
                           AND observed_at <= %s
                         ORDER BY observed_at ASC
+                        LIMIT 1
+                        """,
+                        (exchange, environment, account_id, currency, float(start), float(end)),
+                    )
+                    row = cur.fetchone()
+            return dict(row) if row else None
+        except Exception as exc:
+            raise ReliabilityError(
+                f"Failed to query account risk snapshots ({type(exc).__name__})"
+            ) from exc
+
+    def last_account_risk_snapshot_between(
+        self,
+        *,
+        exchange: str,
+        environment: str,
+        account_id: str,
+        currency: str,
+        start: float,
+        end: float,
+    ) -> Optional[dict]:
+        """Return the latest account risk snapshot in [start, end] (inclusive)."""
+        try:
+            with self._connect() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT exchange, environment, account_id, currency, observed_at, equity, source
+                        FROM account_risk_snapshots
+                        WHERE exchange = %s
+                          AND environment = %s
+                          AND account_id = %s
+                          AND currency = %s
+                          AND observed_at >= %s
+                          AND observed_at <= %s
+                        ORDER BY observed_at DESC
                         LIMIT 1
                         """,
                         (exchange, environment, account_id, currency, float(start), float(end)),

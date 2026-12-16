@@ -679,6 +679,28 @@ class ExecutionLedger:
             ).fetchone()
         return dict(row) if row else None
 
+    def last_account_risk_snapshot_between(
+        self,
+        *,
+        exchange: str,
+        environment: str,
+        account_id: str,
+        currency: str,
+        start: float,
+        end: float,
+    ) -> Optional[dict]:
+        with self._lock:
+            self._ensure_daily_risk_tables()
+            row = self._conn.execute(
+                """SELECT exchange, environment, account_id, currency, observed_at, equity, source
+                   FROM account_risk_snapshots
+                   WHERE exchange=? AND environment=? AND account_id=? AND currency=?
+                     AND observed_at >= ? AND observed_at <= ?
+                   ORDER BY observed_at DESC LIMIT 1""",
+                (str(exchange).upper(), str(environment).lower(), str(account_id), str(currency).upper(), float(start), float(end)),
+            ).fetchone()
+        return dict(row) if row else None
+
     def get_daily_risk_halt(
         self,
         *,
@@ -695,6 +717,28 @@ class ExecutionLedger:
                    FROM daily_risk_halts
                    WHERE exchange=? AND environment=? AND account_id=? AND utc_day=?""",
                 (str(exchange).upper(), str(environment).lower(), str(account_id), str(utc_day)),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def last_account_risk_snapshot_between(
+        self,
+        *,
+        exchange: str,
+        environment: str,
+        account_id: str,
+        currency: str,
+        start: float,
+        end: float,
+    ) -> Optional[dict]:
+        with self._lock:
+            self._ensure_daily_risk_tables()
+            row = self._conn.execute(
+                """SELECT exchange, environment, account_id, currency, observed_at, equity, source
+                   FROM account_risk_snapshots
+                   WHERE exchange=? AND environment=? AND account_id=? AND currency=?
+                     AND observed_at >= ? AND observed_at <= ?
+                   ORDER BY observed_at DESC LIMIT 1""",
+                (str(exchange).upper(), str(environment).lower(), str(account_id), str(currency).upper(), float(start), float(end)),
             ).fetchone()
         return dict(row) if row else None
 
@@ -1528,6 +1572,28 @@ class ExecutionLedger:
     def get_exit_link(self, exit_intent_id: str) -> Optional[dict]:
         with self._lock:
             row = self._conn.execute('SELECT * FROM execution_exit_links WHERE exit_intent_id=?', (str(exit_intent_id),)).fetchone()
+        return dict(row) if row else None
+
+    def last_account_risk_snapshot_between(
+        self,
+        *,
+        exchange: str,
+        environment: str,
+        account_id: str,
+        currency: str,
+        start: float,
+        end: float,
+    ) -> Optional[dict]:
+        with self._lock:
+            self._ensure_daily_risk_tables()
+            row = self._conn.execute(
+                """SELECT exchange, environment, account_id, currency, observed_at, equity, source
+                   FROM account_risk_snapshots
+                   WHERE exchange=? AND environment=? AND account_id=? AND currency=?
+                     AND observed_at >= ? AND observed_at <= ?
+                   ORDER BY observed_at DESC LIMIT 1""",
+                (str(exchange).upper(), str(environment).lower(), str(account_id), str(currency).upper(), float(start), float(end)),
+            ).fetchone()
         return dict(row) if row else None
 
     def apply_exit_fill(self, exit_intent_id: str, cumulative_filled_quantity: Any, *, payload: Optional[Mapping[str, Any]]=None, writer_fence: Optional[WriterFence]=None) -> Optional[dict]:

@@ -147,26 +147,45 @@ def agent_a_ledger_auditor(dsn: str) -> dict[str, Any]:
                     """
                     SELECT column_name
                     FROM information_schema.columns
-                    WHERE table_name = 'order_intents'
+                    WHERE table_schema = current_schema()
+                      AND table_name = 'order_intents'
                     """
                 )
                 cols = {r["column_name"] for r in cur.fetchall()}
-                if "entry_price" in cols and "exit_price" in cols:
+                if "average_fill_price" in cols:
                     cur.execute(
                         """
-                        SELECT side, entry_price, exit_price
-                        FROM order_intents
-                        WHERE reduce_only = FALSE
-                          AND protection_state = 'FLAT_VERIFIED'
-                          AND entry_price IS NOT NULL
-                          AND exit_price IS NOT NULL
-                        ORDER BY updated_at DESC
+                        SELECT p.intent_id, p.side, p.average_fill_price AS entry_price,
+                               COALESCE(
+                                   (SELECT SUM(CAST(c.average_fill_price AS NUMERIC) * CAST(c.filled_quantity AS NUMERIC))
+                                           / NULLIF(SUM(CAST(c.filled_quantity AS NUMERIC)), 0)
+                                    FROM execution_exit_links l
+                                    JOIN order_intents c ON c.intent_id = l.exit_intent_id
+                                    WHERE l.parent_intent_id = p.intent_id
+                                      AND c.average_fill_price IS NOT NULL
+                                      AND CAST(c.filled_quantity AS NUMERIC) > 0),
+                                   (SELECT SUM(CAST(c.average_fill_price AS NUMERIC) * CAST(c.filled_quantity AS NUMERIC))
+                                           / NULLIF(SUM(CAST(c.filled_quantity AS NUMERIC)), 0)
+                                    FROM execution_protection_links l
+                                    JOIN order_intents c ON c.intent_id = l.protective_intent_id
+                                    WHERE l.parent_intent_id = p.intent_id
+                                      AND c.average_fill_price IS NOT NULL
+                                      AND CAST(c.filled_quantity AS NUMERIC) > 0)
+                               ) AS exit_price
+                        FROM order_intents p
+                        WHERE p.reduce_only = FALSE
+                          AND p.protection_state = 'FLAT_VERIFIED'
+                          AND p.average_fill_price IS NOT NULL
+                          AND CAST(p.filled_quantity AS NUMERIC) > 0
+                        ORDER BY p.updated_at DESC
                         LIMIT 30
                         """
                     )
                     closed = cur.fetchall()
                     returns: list[float] = []
                     for c in closed:
+                        if c.get("entry_price") is None or c.get("exit_price") is None:
+                            continue
                         ep = float(c["entry_price"])
                         xp = float(c["exit_price"])
                         if ep > 0 and xp > 0:

@@ -98,7 +98,7 @@ def classify_trade_deterministic(trade: dict[str, Any], alt_ctx: dict[str, Any])
             ret_pct = None
 
     inst = str(trade.get("instrument_id", "UNKNOWN"))
-    base_coin = inst.split("_")[0].upper()
+    base_coin = inst.split("_")[0].split("-")[0].upper()
     hl_funding_raw = alt_ctx.get("hyperliquid_funding", {}).get(base_coin)
     hl_funding = float(hl_funding_raw) if hl_funding_raw not in (None, "") else None
     btc_dvol = alt_ctx.get("btc_dvol")
@@ -161,8 +161,8 @@ def fetch_closed_trades_readonly(dsn: str, limit: int = 15) -> tuple[str, list[d
                 cols = {r["column_name"] for r in cur.fetchall()}
                 wanted = [
                     "intent_id", "instrument_id", "side", "reduce_only", "state",
-                    "filled_quantity", "protection_state", "updated_at",
-                    "entry_price", "exit_price",
+                    "filled_quantity", "average_fill_price", "protection_state",
+                    "payload_json", "updated_at", "entry_price", "exit_price",
                 ]
                 selected = [c for c in wanted if c in cols]
                 if "intent_id" not in selected:
@@ -183,31 +183,102 @@ def fetch_closed_trades_readonly(dsn: str, limit: int = 15) -> tuple[str, list[d
                 )
                 rows = cur.fetchall()
 
-                # Attach recent lifecycle events per intent if order_intent_events exists
                 cur.execute(
                     """
-                    SELECT EXISTS (
-                        SELECT 1 FROM information_schema.tables
-                        WHERE table_name = 'order_intent_events'
-                    ) AS has_events
+                    SELECT table_name FROM information_schema.tables
+                    WHERE table_schema = current_schema()
+                      AND table_name IN ('order_events', 'execution_exit_links', 'execution_protection_links')
                     """
                 )
-                has_events = bool(cur.fetchone()["has_events"])
+                existing_tables = {r["table_name"] for r in cur.fetchall()}
+                has_events = "order_events" in existing_tables
+                has_exit_links = "execution_exit_links" in existing_tables
+                has_prot_links = "execution_protection_links" in existing_tables
+
                 for r in rows:
                     if has_events:
                         cur.execute(
                             """
-                            SELECT event_type, state, created_at
-                            FROM order_intent_events
+                            SELECT event_type, state, payload_json, created_at
+                            FROM order_events
                             WHERE intent_id = %s
                             ORDER BY created_at DESC
-                            LIMIT 8
+                            LIMIT 12
                             """,
                             (r["intent_id"],),
                         )
                         r["events"] = cur.fetchall()
                     else:
                         r["events"] = []
+
+                    # Resolve entry_price from average_fill_price if entry_price column absent
+                    if r.get("entry_price") is None and r.get("average_fill_price") is not None:
+                        r["entry_price"] = r["average_fill_price"]
+
+                    # Resolve exit_price from linked filled child intents or resolved event payload,
+                    # excluding synthetic/placeholder backfills (excluded_from_stats=True).
+                    if r.get("exit_price") is None:
+                        excluded = False
+                        try:
+                            p_payload = json.loads(r.get("payload_json") or "{}") if isinstance(r.get("payload_json"), str) else (r.get("payload_json") or {})
+                            if p_payload.get("excluded_from_stats") is True:
+                                excluded = True
+                        except Exception:
+                            pass
+
+                        for ev in r["events"]:
+                            try:
+                                ev_p = json.loads(ev.get("payload_json") or "{}") if isinstance(ev.get("payload_json"), str) else (ev.get("payload_json") or {})
+                            except Exception:
+                                ev_p = {}
+                            if ev_p.get("excluded_from_stats") is True or ev_p.get("price_source") == "deribit_public_mark_reference":
+                                excluded = True
+                            if not excluded and ev_p.get("exit_price") not in (None, ""):
+                                r["exit_price"] = ev_p["exit_price"]
+                                break
+
+                        if not excluded and r.get("exit_price") is None and (has_exit_links or has_prot_links):
+                            child_rows = []
+                            if has_exit_links:
+                                cur.execute(
+                                    """
+                                    SELECT c.average_fill_price, c.filled_quantity
+                                    FROM execution_exit_links l
+                                    JOIN order_intents c ON c.intent_id = l.exit_intent_id
+                                    WHERE l.parent_intent_id = %s
+                                      AND c.average_fill_price IS NOT NULL
+                                      AND CAST(c.filled_quantity AS NUMERIC) > 0
+                                    ORDER BY c.updated_at DESC
+                                    """,
+                                    (r["intent_id"],),
+                                )
+                                child_rows.extend(cur.fetchall())
+                            if not child_rows and has_prot_links:
+                                cur.execute(
+                                    """
+                                    SELECT c.average_fill_price, c.filled_quantity
+                                    FROM execution_protection_links l
+                                    JOIN order_intents c ON c.intent_id = l.protective_intent_id
+                                    WHERE l.parent_intent_id = %s
+                                      AND c.average_fill_price IS NOT NULL
+                                      AND CAST(c.filled_quantity AS NUMERIC) > 0
+                                    ORDER BY c.updated_at DESC
+                                    """,
+                                    (r["intent_id"],),
+                                )
+                                child_rows.extend(cur.fetchall())
+                            num, den = 0.0, 0.0
+                            for cr in child_rows:
+                                try:
+                                    px_c = float(cr["average_fill_price"])
+                                    q_c = float(cr["filled_quantity"])
+                                    if px_c > 0 and q_c > 0:
+                                        num += px_c * q_c
+                                        den += q_c
+                                except (TypeError, ValueError):
+                                    pass
+                            if den > 0:
+                                r["exit_price"] = round(num / den, 8)
                 return "OK", rows, None
     except Exception as exc:
         return "ERROR", [], f"Neon read-only autopsy query failed: {exc}"

@@ -13,7 +13,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
-from typing import Any, Iterable
+from typing import Any, Iterable, Optional
 
 
 MAX_DAY_START_SNAPSHOT_DELAY_SECONDS = 24 * 3600
@@ -275,6 +275,7 @@ def evaluate_daily_risk_guard(
 
         baseline_source = "DAY_START_WINDOW"
         snapshot_age_hours: float | None = 0.0
+        tx_log_start: float | None = None
         baseline_row = ledger.first_account_risk_snapshot_between(
             exchange=coordinator.exchange, environment=coordinator.environment,
             account_id=coordinator.account_id, currency="USDC",
@@ -283,7 +284,8 @@ def evaluate_daily_risk_guard(
         if not isinstance(baseline_row, dict):
             # Rolling baseline fallback: last snapshot <= 00:00 UTC within 5h staleness bound
             rolling_window_s = 5.0 * 3600.0
-            prior_probe = ledger.first_account_risk_snapshot_between(
+            last_fn = getattr(ledger, "last_account_risk_snapshot_between", None) or ledger.first_account_risk_snapshot_between
+            prior_probe = last_fn(
                 exchange=coordinator.exchange, environment=coordinator.environment,
                 account_id=coordinator.account_id, currency="USDC",
                 start=day_start - rolling_window_s, end=day_start,
@@ -293,6 +295,7 @@ def evaluate_daily_risk_guard(
                 age_h = max(0.0, (day_start - obs_ts) / 3600.0)
                 if age_h <= 5.0:
                     baseline_row = dict(prior_probe)
+                    tx_log_start = obs_ts
                     baseline_row["observed_at"] = day_start
                     baseline_source = "ROLLING_PRE_MIDNIGHT"
                     snapshot_age_hours = round(age_h, 3)
@@ -313,7 +316,7 @@ def evaluate_daily_risk_guard(
             raise DailyRiskControlError("Daily account equity must be positive")
 
         log_rows = _read_transaction_logs(
-            deribit, start_epoch=baseline_time, end_epoch=current_time.timestamp(),
+            deribit, start_epoch=(tx_log_start if tx_log_start is not None else baseline_time), end_epoch=current_time.timestamp(),
         )
         external_flows = extract_external_flows(log_rows, currency="USDC")
         measured = calculate_daily_equity_drawdown(

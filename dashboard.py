@@ -1811,13 +1811,24 @@ def api_kill_switch():
     try:
         positions = client.get_positions()
         cancelled, flattened = 0, 0
+        seen_oids: set[str] = set()
+        if hasattr(client, "get_all_open_orders"):
+            for o in client.get_all_open_orders() or []:
+                oid = str(o.get("order_id", "")).strip()
+                if oid and oid not in seen_oids:
+                    client.cancel_order(oid)
+                    seen_oids.add(oid)
+                    cancelled += 1
         for p in positions:
             inst = p.get("instrument_name", "")
             base = inst.split("_")[0] if "_" in inst else inst.split("-")[0]
             sym = f"{base}USDT"
             for o in client.get_open_orders(sym):
-                oid = str(o.get("order_id", ""))
-                if oid: client.cancel_order(oid); cancelled += 1
+                oid = str(o.get("order_id", "")).strip()
+                if oid and oid not in seen_oids:
+                    client.cancel_order(oid)
+                    seen_oids.add(oid)
+                    cancelled += 1
             size = float(p.get("size", 0) or 0)
             if abs(size) > 0.0005:
                 side = "SELL" if size > 0 else "BUY"
@@ -2731,7 +2742,7 @@ def api_eye_report():
     if request.method == "POST":
         expected = os.getenv("EYE_WEBHOOK_SECRET", "").strip()
         provided = (request.headers.get("X-Eye-Secret") or "").strip()
-        if expected and provided != expected:
+        if not expected or not hmac.compare_digest(provided, expected):
             return jsonify({"ok": False, "error": "unauthorized"}), 401
         data = request.get_json(silent=True) or {}
         report_file.write_text(json.dumps(data, indent=2), encoding="utf-8")
@@ -2782,7 +2793,7 @@ def api_autopsy_report():
     if request.method == "POST":
         expected = os.getenv("EYE_WEBHOOK_SECRET", "").strip()
         provided = (request.headers.get("X-Eye-Secret") or "").strip()
-        if expected and provided != expected:
+        if not expected or not hmac.compare_digest(provided, expected):
             return jsonify({"ok": False, "error": "unauthorized"}), 401
         data = request.get_json(silent=True) or {}
         report_file.write_text(json.dumps(data, indent=2), encoding="utf-8")
@@ -2845,9 +2856,6 @@ _DASHBOARD_BUILD_ID = _compute_dashboard_build_id()
 def api_dashboard_version():
     return jsonify({"build_id": _DASHBOARD_BUILD_ID})
 
-@app.route("/api/eye-history", methods=["GET"])
-
-
 @app.route("/api/analytics/live", methods=["GET"])
 def api_analytics_live():
     f09 = _query_f09_neon_telemetry()
@@ -2901,6 +2909,7 @@ def api_analytics_live():
     })
 
 
+@app.route("/api/eye-history", methods=["GET"])
 def api_eye_history():
     import json
     from pathlib import Path

@@ -1076,7 +1076,8 @@ class DeribitExecutionGateway:
                             )
                     if (
                         not bool(res.get("reduce_only"))
-                        and str(res.get("state") or "") == OrderState.FILLED.value
+                        and str(res.get("state") or "") in {OrderState.FILLED.value, OrderState.CANCELLED.value}
+                        and Decimal(str(res.get("filled_quantity") or "0")) > 0
                         and (str(res.get("protection_state") or "") not in {"PROTECTED", "FLAT_VERIFIED", "FLAT_UNEXPLAINED"} or Decimal(str(res.get("required_protection_quantity") or "0")) <= 0)
                         and not inst_open
                         and not inst_pos
@@ -1602,7 +1603,7 @@ class DeribitExecutionGateway:
             )
             if is_edit_11030:
                 oid_str = str(body["order_id"])
-                client_ref = getattr(self, "_client", None)
+                client_ref = getattr(self, "_exchange_client", None) or getattr(self, "_client", None)
                 if client_ref is not None and hasattr(client_ref, "get_order"):
                     try:
                         raw_snap = client_ref.get_order(oid_str)
@@ -1621,7 +1622,7 @@ class DeribitExecutionGateway:
                 oid_str = str(body["order_id"])
                 resolved_payload: dict[str, Any] = {"resolved_via_11044": True, "order_id": oid_str}
                 order_snap: Mapping[str, Any] | None = None
-                client_ref = getattr(self, "_client", None)
+                client_ref = getattr(self, "_exchange_client", None) or getattr(self, "_client", None)
                 if client_ref is not None and hasattr(client_ref, "get_order"):
                     try:
                         raw_snap = client_ref.get_order(oid_str)
@@ -1686,7 +1687,7 @@ class DeribitExecutionGateway:
             )
             if path == "/private/cancel" and body.get("order_id"):
                 oid_str = str(body["order_id"])
-                client_ref = getattr(self, "_client", None)
+                client_ref = getattr(self, "_exchange_client", None) or getattr(self, "_client", None)
                 post_cancel_snap = None
                 if client_ref is not None and hasattr(client_ref, "get_order"):
                     try:
@@ -1990,6 +1991,10 @@ class DeribitExecutionGateway:
                     if str(observed.get("order_state") or "").lower() == "not_found":
                         blockers.append(f"order_id_not_found:{intent['intent_id']}")
                     else:
+                        if isinstance(observed, Mapping) and hasattr(self, "observe_order_state"):
+                            obs_filled = Decimal(str(observed.get("filled_amount") or "0"))
+                            if obs_filled <= 0 or callable(getattr(client, "get_user_trades_by_order", None)):
+                                self.observe_order_state(observed, client=client)
                         reconciled.append(str(intent["intent_id"]))
                 else:
                     label = str(intent.get("client_order_id") or "")
