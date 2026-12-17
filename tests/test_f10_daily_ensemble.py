@@ -365,3 +365,63 @@ def test_f10_dashboard_lanes_and_auth_isolation(monkeypatch: pytest.MonkeyPatch)
     with dashboard.app.test_client() as tc:
         unauth = tc.get("/api/f10/telemetry")
         assert unauth.status_code in {302, 401, 503}
+
+
+def test_verify_f10_postgres_isolation_blocks_neondb_or_excess_privileges() -> None:
+    from scripts.run_f10_testnet_live import verify_f10_postgres_isolation
+
+    class _FakeCursor:
+        def __init__(self, row, tables):
+            self._row = row
+            self._tables = tables
+
+        def fetchone(self):
+            return self._row
+
+        def fetchall(self):
+            return self._tables
+
+    class _FakeConn:
+        def __init__(self, row, tables):
+            self._row = row
+            self._tables = tables
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def execute(self, q, params=()):
+            if "information_schema.tables" in q:
+                return _FakeCursor(None, self._tables)
+            return _FakeCursor(self._row, self._tables)
+
+    class _FakePgLedger:
+        _dsn = "postgresql://stub"
+
+        def __init__(self, row, tables):
+            self._row = row
+            self._tables = tables
+
+        def _connect(self):
+            return _FakeConn(self._row, self._tables)
+
+    ok_tables = [
+        {"table_name": "f10_forward_cycles"},
+        {"table_name": "f10_shadow_positions"},
+        {"table_name": "f10_shadow_decisions"},
+        {"table_name": "f10_halt_state"},
+    ]
+    with pytest.raises(RuntimeError, match="points to 'neondb'"):
+        verify_f10_postgres_isolation(
+            _FakePgLedger({"db_name": "neondb", "db_user": "f10_app_writer", "can_delete_intents": False, "can_update_events": False}, ok_tables)
+        )
+    with pytest.raises(RuntimeError, match="DELETE on order_intents"):
+        verify_f10_postgres_isolation(
+            _FakePgLedger({"db_name": "f10db", "db_user": "f10_writer", "can_delete_intents": True, "can_update_events": False}, ok_tables)
+        )
+    ok = verify_f10_postgres_isolation(
+        _FakePgLedger({"db_name": "f10db", "db_user": "f10_app_writer", "can_delete_intents": False, "can_update_events": False}, ok_tables)
+    )
+    assert ok == {"isolated": True, "db_name": "f10db", "db_user": "f10_app_writer"}
