@@ -181,6 +181,9 @@ def main() -> int:
             "execution_mutation_events",
             "operator_resolutions",
         )
+        ro_tables = (
+            "execution_ledger_schema",
+        )
 
         has_writer = conn.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (writer_role,)).fetchone()
         if has_writer:
@@ -205,7 +208,10 @@ def main() -> int:
             for tbl in append_only_tables:
                 conn.execute(sql.SQL("GRANT SELECT, INSERT ON TABLE public.{} TO {}").format(sql.Identifier(tbl), sql.Identifier(writer_role)))
                 conn.execute(sql.SQL("REVOKE UPDATE, DELETE ON TABLE public.{} FROM {}").format(sql.Identifier(tbl), sql.Identifier(writer_role)))
-            print(f"  Granted write/append privileges (no DELETE, no DDL, stripped superuser/owner inheritance) to `{writer_role}`.")
+            for tbl in ro_tables:
+                conn.execute(sql.SQL("GRANT SELECT ON TABLE public.{} TO {}").format(sql.Identifier(tbl), sql.Identifier(writer_role)))
+                conn.execute(sql.SQL("REVOKE INSERT, UPDATE, DELETE ON TABLE public.{} FROM {}").format(sql.Identifier(tbl), sql.Identifier(writer_role)))
+            print(f"  Granted write/append/ro privileges (no DELETE, no DDL, stripped superuser/owner inheritance) to `{writer_role}`.")
 
         has_risk = conn.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (risk_role,)).fetchone()
         if has_risk:
@@ -231,11 +237,17 @@ def main() -> int:
                     has_table_privilege(%s, 'public.order_intents', 'DELETE') AS can_delete_intents,
                     has_table_privilege(%s, 'public.order_events', 'UPDATE') AS can_update_events,
                     has_table_privilege(%s, 'public.f10_shadow_decisions', 'INSERT') AS can_insert_f10,
-                    has_sequence_privilege(%s, 'public.f10_shadow_decisions_decision_id_seq', 'USAGE') AS can_use_seq
+                    has_sequence_privilege(%s, 'public.f10_shadow_decisions_decision_id_seq', 'USAGE') AS can_use_seq,
+                    has_table_privilege(%s, 'public.execution_ledger_schema', 'SELECT') AS can_read_schema
                 """,
-                (writer_role, writer_role, writer_role, writer_role, writer_role),
+                (writer_role, writer_role, writer_role, writer_role, writer_role, writer_role),
             ).fetchone()
-            print(f"  {writer_role} checks: update_intents={row[0]} delete_intents={row[1]} update_events={row[2]} insert_f10={row[3]} use_seq={row[4]}")
+            print(f"  {writer_role} checks: update_intents={row[0]} delete_intents={row[1]} update_events={row[2]} insert_f10={row[3]} use_seq={row[4]} read_schema={row[5]}")
+            if not row[0] or not row[3] or not row[4] or not row[5]:
+                raise RuntimeError(
+                    f"Missing required least-privilege grant on `{writer_role}`: "
+                    f"update_intents={row[0]} insert_f10={row[3]} use_seq={row[4]} read_schema={row[5]}"
+                )
             if row[1] or row[2]:
                 print(
                     f"  WARNING: `{writer_role}` still has delete_intents={row[1]} / update_events={row[2]} (usually because it was created as a Neon UI owner/neon_superuser role). Create a plain non-owner role via SQL instead of Neon UI!",
