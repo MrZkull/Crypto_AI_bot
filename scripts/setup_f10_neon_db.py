@@ -184,13 +184,17 @@ def main() -> int:
 
         has_writer = conn.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (writer_role,)).fetchone()
         if has_writer:
-            # Strip elevated Neon UI default memberships (e.g. neon_superuser / pg_write_all_data) if present
-            conn.execute(sql.SQL("ALTER ROLE {} NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT").format(sql.Identifier(writer_role)))
+            # Strip elevated Neon UI default memberships without requiring platform SUPERUSER attribute
+            try:
+                conn.execute(sql.SQL("ALTER ROLE {} NOCREATEDB NOCREATEROLE NOINHERIT").format(sql.Identifier(writer_role)))
+            except Exception as exc:
+                print(f"  [note] Could not alter role flags for `{writer_role}` ({type(exc).__name__}); continuing with REVOKEs.")
             for parent_role in ("neon_superuser", "pg_write_all_data", "pg_read_all_data", "pg_database_owner", "neondb_owner"):
                 try:
                     conn.execute(sql.SQL("REVOKE {} FROM {}").format(sql.Identifier(parent_role), sql.Identifier(writer_role)))
                 except Exception:
                     pass
+            conn.execute("REVOKE ALL ON ALL TABLES IN SCHEMA public FROM PUBLIC")
             conn.execute(sql.SQL("GRANT CONNECT ON DATABASE {} TO {}").format(sql.Identifier(db_name), sql.Identifier(writer_role)))
             conn.execute(sql.SQL("GRANT USAGE ON SCHEMA public TO {}").format(sql.Identifier(writer_role)))
             conn.execute(sql.SQL("REVOKE ALL ON ALL TABLES IN SCHEMA public FROM {}").format(sql.Identifier(writer_role)))
