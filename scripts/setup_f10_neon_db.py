@@ -16,12 +16,14 @@ import argparse
 import getpass
 import os
 import re
+import socket
 import sys
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
 import certifi
 import psycopg
+import requests
 from psycopg import sql
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -38,6 +40,45 @@ def _validate_ident(val: str, label: str) -> str:
     if not _IDENT_RE.fullmatch(v):
         raise ValueError(f"Invalid SQL identifier for {label}: {v!r}")
     return v
+
+
+def _sanitize_dsn_input(raw: str) -> str:
+    s = str(raw or "").strip()
+    if s.lower().startswith("psql "):
+        s = s[5:].strip()
+    if (s.startswith("'") and s.endswith("'")) or (s.startswith('"') and s.endswith('"')):
+        s = s[1:-1].strip()
+    return s
+
+
+def _resolve_ipv4_doh(hostname: str) -> str | None:
+    try:
+        r = requests.get(
+            "https://1.1.1.1/dns-query",
+            params={"name": hostname, "type": "A"},
+            headers={"accept": "application/dns-json"},
+            timeout=10,
+        ).json()
+        for ans in (r.get("Answer") or []):
+            if ans.get("type") == 1 and ans.get("data"):
+                return str(ans["data"]).strip()
+    except Exception:
+        return None
+    return None
+
+
+def _connect_neon(dsn: str):
+    host = urlsplit(dsn).hostname or ""
+    try:
+        if host:
+            socket.getaddrinfo(host, 5432)
+        return psycopg.connect(dsn, sslmode="verify-full", autocommit=True)
+    except OSError:
+        ip = _resolve_ipv4_doh(host) if host else None
+        if not ip:
+            raise
+        print(f"  [DNS fallback] Local ISP DNS failed for {host}; connecting via DoH-resolved {ip} with verify-full TLS SNI...")
+        return psycopg.connect(dsn, hostaddr=ip, sslmode="verify-full", autocommit=True)
 
 
 def _replace_db_in_dsn(dsn: str, new_db: str) -> str:
@@ -71,15 +112,15 @@ def main() -> int:
     if db_name == source_db:
         raise ValueError("db-name must differ from source-db to preserve blast-radius isolation.")
 
-    admin_dsn = (os.getenv("NEON_ADMIN_DSN") or "").strip()
+    admin_dsn = _sanitize_dsn_input(os.getenv("NEON_ADMIN_DSN") or "")
     if not admin_dsn:
-        admin_dsn = getpass.getpass("Enter Neon owner/admin DSN (input hidden): ").strip()
+        admin_dsn = _sanitize_dsn_input(getpass.getpass("Enter Neon owner/admin DSN (input hidden): "))
     if not admin_dsn:
         raise SystemExit("ERROR: Empty admin DSN.")
 
     base_dsn = _replace_db_in_dsn(admin_dsn, source_db)
     print(f"[1/5] Connecting to {source_db} as owner to verify roles & create database `{db_name}`...")
-    with psycopg.connect(base_dsn, sslmode="verify-full", autocommit=True) as conn:
+    with _connect_neon(base_dsn) as conn:
         exists = conn.execute("SELECT 1 FROM pg_database WHERE datname = %s", (db_name,)).fetchone()
         if not exists:
             conn.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(db_name)))
@@ -109,7 +150,7 @@ def main() -> int:
 
     f10_dsn = _replace_db_in_dsn(admin_dsn, db_name)
     print(f"[2/5] Applying base ledger schema and migrations inside `{db_name}`...")
-    with psycopg.connect(f10_dsn, sslmode="verify-full", autocommit=True) as conn:
+    with _connect_neon(f10_dsn) as conn:
         for stmt in _SCHEMA_STATEMENTS:
             conn.execute(stmt)
         for mig in ("008_run_lease_generation.sql", "009_execution_lifecycle.sql", "010_f09_forward_telemetry.sql", "011_daily_risk_tables.sql", "012_f10_shadow_and_telemetry.sql"):
@@ -182,7 +223,10 @@ def main() -> int:
             ).fetchone()
             print(f"  {writer_role} checks: update_intents={row[0]} delete_intents={row[1]} update_events={row[2]} insert_f10={row[3]} use_seq={row[4]}")
 
-    print("[5/5] Done. Build your F10_NEON_DSN secret by replacing '/neondb' with '/f10db' and using role 'f10_writer'.")
+    host_part = urlsplit(admin_dsn).hostname or "<your-neon-host>"
+    print("\n[5/5] Done! Now create GitHub Environment 'deribit-testnet-f10' (main branch only) and add these 2 Neon secrets:")
+    print(f"  F10_NEON_DSN         = postgresql://{writer_role}:<YOUR_{writer_role.upper()}_PASSWORD>@{host_part}/{db_name}?sslmode=require")
+    print(f"  F10_RISK_CAPTURE_DSN = postgresql://{risk_role}:<YOUR_{risk_role.upper()}_PASSWORD>@{host_part}/{db_name}?sslmode=require")
     return 0
 
 
