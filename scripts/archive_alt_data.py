@@ -250,7 +250,7 @@ def collect_hyperliquid_positioning() -> dict[str, Any]:
         coins: dict[str, Any] = {}
         for item, ctx in zip(meta, ctxs):
             name = item.get("name")
-            if name in ("BTC", "ETH", "SOL", "DOGE", "AVAX", "LINK", "SUI", "ARB", "OP", "XRP"):
+            if name in ("BTC", "ETH", "SOL", "DOGE", "AVAX", "LINK", "SUI", "ARB", "OP", "XRP", "HYPE", "FET", "WLD", "RENDER"):
                 coins[name] = {
                     "funding": ctx.get("funding"),
                     "open_interest": ctx.get("openInterest"),

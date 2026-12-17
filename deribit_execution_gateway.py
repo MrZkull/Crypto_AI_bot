@@ -905,6 +905,34 @@ class DeribitExecutionGateway:
                     recent_trades = _fetch_order_trades(False)
                     hist_trades = _fetch_order_trades(True)
                     if len(recent_trades) == 0 and len(hist_trades) == 0:
+                        lbl = str(child.get("client_order_id") or "").strip()
+                        if (
+                            lbl
+                            and callable(getattr(client, "get_order_state_by_label", None))
+                            and callable(getattr(client, "get_open_orders_by_label", None))
+                        ):
+                            try:
+                                ccy = _currency(inst)
+                                lbl_rows = list(client.get_open_orders_by_label(ccy, lbl) or []) + list(
+                                    client.get_order_state_by_label(ccy, lbl) or []
+                                )
+                                if lbl_rows:
+                                    rec = self.reconcile_order_label(lbl, lbl_rows, queries_complete=True)
+                                    if rec.get("state") in {
+                                        OrderState.FILLED.value,
+                                        OrderState.CANCELLED.value,
+                                        OrderState.REJECTED.value,
+                                    } and hasattr(self.ledger, "deactivate_protection_links"):
+                                        self.ledger.deactivate_protection_links(cid, **self._lease_kwargs())
+                                    resolved_children.append(
+                                        {"intent_id": cid, "action": "RECONCILED_TRIGGERED_CHILD_BY_LABEL", "state": rec.get("state")}
+                                    )
+                                    continue
+                            except Exception as lbl_exc:
+                                log.warning(
+                                    "Child-first label lookup fallback skipped intent=%s label=%s (%s): %s",
+                                    cid, lbl, type(lbl_exc).__name__, lbl_exc,
+                                )
                         self.coordinator.reconcile_orphan_stop_order_gone(
                             cid,
                             evidence_ref=f"child_first_reconcile_zero_trades:{oid}",

@@ -607,3 +607,108 @@ def test_x01_stop_clamp_and_mark_health_guard() -> None:
     # SELL entry filled low on Testnet -> raw stop 44950 < mark 45000 must clamp strictly > 45000
     clamped_sell = _clamp_stop_trigger_to_mark(c, "BTCUSDT", "SELL", 44950.0)
     assert clamped_sell > 45000.0
+
+
+def test_gateway_child_reconcile_resolves_triggered_stop_with_rotated_order_id(tmp_path: Path) -> None:
+    from decimal import Decimal
+    from exchange_reliability import CircuitBreaker, ExecutionLedger, OrderState
+    from deribit_execution_gateway import create_deribit_execution_gateway
+
+    ledger = ExecutionLedger(str(tmp_path / "trig_id_swap.sqlite3"), require_writer_fence=True)
+    gw = create_deribit_execution_gateway(
+        ledger,
+        CircuitBreaker(),
+        account_id="deribit_testnet_x01",
+        owner_id="test-x01-trig-owner",
+        close_ledger=True,
+    )
+
+    class _TrigSwapClient:
+        allow_mutations = True
+        base = "https://test.deribit.com/api/v2"
+
+        def get_all_open_orders(self):
+            return []
+
+        def get_positions(self):
+            return []
+
+        def get_order_state(self, oid):
+            return None
+
+        def get_user_trades_by_order(self, order_id, historical: bool = False, strict: bool = False):
+            if str(order_id) == "NEW-TRIGGERED-ID-999" and not historical:
+                return [{
+                    "trade_id": "T-NEW-999",
+                    "order_id": "NEW-TRIGGERED-ID-999",
+                    "instrument_name": "ETH_USDC-PERPETUAL",
+                    "direction": "sell",
+                    "amount": "0.1",
+                    "price": "2000",
+                    "fee": "0.1",
+                    "fee_currency": "USDC",
+                }]
+            return []
+
+        def position_size_from_record(self, rec):
+            return float(rec.get("size", 0.0))
+
+        def get_open_orders_by_label(self, ccy, label):
+            return []
+
+        def get_order_state_by_label(self, ccy, label):
+            if label == "x01_stop_swap":
+                return [{
+                    "order_id": "NEW-TRIGGERED-ID-999",
+                    "label": "x01_stop_swap",
+                    "instrument_name": "ETH_USDC-PERPETUAL",
+                    "order_state": "filled",
+                    "amount": "0.1",
+                    "filled_amount": "0.1",
+                    "average_price": "2000",
+                    "direction": "sell",
+                }]
+            return []
+
+    try:
+        client = _TrigSwapClient()
+        gw.bind_exchange_client(client)
+        fence = gw.coordinator.writer_fence
+        parent = gw.coordinator.create_intent(
+            client_order_id="x01_parent_swap",
+            instrument_id="ETH_USDC-PERPETUAL",
+            side="BUY",
+            quantity=Decimal("0.1"),
+            settlement_currency="USDC",
+            reduce_only=False,
+        )
+        gw.coordinator.claim_submission(parent["intent_id"])
+        gw.coordinator.record_fill(
+            parent["intent_id"],
+            cumulative_filled_quantity=Decimal("0.1"),
+            average_fill_price=Decimal("2010"),
+            exchange_order_id="P-1",
+        )
+        stop = gw.coordinator.create_intent(
+            client_order_id="x01_stop_swap",
+            instrument_id="ETH_USDC-PERPETUAL",
+            side="SELL",
+            quantity=Decimal("0.1"),
+            settlement_currency="USDC",
+            reduce_only=True,
+            payload={"order_type": "stop_market", "trigger": "mark_price"},
+        )
+        ledger.link_exit_order(parent["intent_id"], stop["intent_id"], payload={"protective_stop": True}, writer_fence=fence)
+        gw.coordinator.claim_submission(stop["intent_id"])
+        gw.coordinator.record_acknowledged(stop["intent_id"], exchange_order_id="OLD-STOP-ID-111")
+        ledger.link_protection_order(parent["intent_id"], stop["intent_id"], payload={"protective_order_id": "OLD-STOP-ID-111"}, writer_fence=fence)
+
+        resolved, errors = gw._reconcile_non_terminal_exit_children(client, [ledger.get_intent(stop["intent_id"])])
+        assert errors == []
+        assert any(r["action"] == "RECONCILED_TRIGGERED_CHILD_BY_LABEL" for r in resolved)
+        refreshed = ledger.get_intent(stop["intent_id"])
+        assert refreshed["state"] == OrderState.FILLED.value
+        assert refreshed["exchange_order_id"] == "NEW-TRIGGERED-ID-999"
+        assert ledger.active_protection_links(parent["intent_id"]) == []
+    finally:
+        gw.close()

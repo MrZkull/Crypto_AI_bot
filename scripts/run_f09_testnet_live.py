@@ -1527,11 +1527,16 @@ def execute_f09_testnet_cycle(
         (int(v.get("timestamp_ms", 0)) for v in latest_bar_by_inst.values()),
         default=None,
     )
+    import hashlib as _hashlib
+    _u_syms = sorted(SYMBOL_MAP.keys())
+    _universe_version = f"deribit_usdc_{len(_u_syms)}_{_hashlib.sha256(','.join(_u_syms).encode()).hexdigest()[:8]}"
     result = {
         "status": "COMPLETED",
         "timestamp_utc": now.isoformat(),
         "bar_timestamp_ms": latest_bar_ms,
         "spec_id": spec["spec_id"],
+        "universe_version": _universe_version,
+        "universe_size": len(_u_syms),
         "signal_source": str(spec.get("market_data_rule", {}).get("signal_data_source", "DERIBIT_MAINNET_PUBLIC")),
         "execution_venue": str(spec.get("market_data_rule", {}).get("execution_venue", "DERIBIT_TESTNET")),
         "allow_live_orders": allow_live_orders,
