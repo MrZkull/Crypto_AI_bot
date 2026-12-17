@@ -1327,6 +1327,10 @@ def api_trade_history():
         return jsonify(lanes["LEGACY_SCANNER_ARCHIVED"].get("history") or [])
     if lane == "F09_SHADOW_GATES":
         return jsonify(lanes["F09_SHADOW_GATES"].get("shadow_trades") or [])
+    if lane == "F10_LIVE_TESTNET":
+        return jsonify(lanes.get("F10_LIVE_TESTNET", {}).get("history") or [])
+    if lane == "F10_SHADOW_BOOK":
+        return jsonify(lanes.get("F10_SHADOW_BOOK", {}).get("history") or [])
     return jsonify(lanes.get("F09_LIVE_TESTNET", {}).get("history") or [])
 
 @app.route("/api/signals")
@@ -2363,6 +2367,176 @@ def _query_f09_neon_telemetry() -> dict:
 
 
 
+def _query_f10_readonly() -> dict:
+    """Read-only view of the isolated `f10db` ledger, 3-variant shadow book, and halt state."""
+    now_iso = datetime.now(timezone.utc).isoformat()
+    f10_reader_dsn = (os.getenv("F10_LEDGER_READER_DSN") or os.getenv("F10_NEON_DSN") or "").strip()
+    sslmode = os.getenv("EXECUTION_LEDGER_SSLMODE", "verify-full").strip().lower()
+    out: dict[str, Any] = {
+        "ok": False,
+        "generated_at_utc": now_iso,
+        "reason": None if f10_reader_dsn else "F10_LEDGER_READER_DSN_NOT_SET",
+        "halt_state": {"halted": False, "halt_reason": None, "drawdown_r": "0", "drawdown_pct": "0"},
+        "live_open_trades": [],
+        "live_history": [],
+        "shadow_open_trades": [],
+        "shadow_history": [],
+        "variant_stats": [],
+        "counterfactuals": [],
+        "cycles": [],
+    }
+    if not f10_reader_dsn:
+        return out
+    try:
+        import psycopg
+        from psycopg.rows import dict_row
+
+        kw: dict[str, Any] = {"sslmode": sslmode, "connect_timeout": 10, "row_factory": dict_row}
+        if sslmode in {"verify-ca", "verify-full"} and "sslrootcert=" not in f10_reader_dsn.lower():
+            try:
+                import certifi
+                kw["sslrootcert"] = certifi.where()
+            except Exception:
+                pass
+        with psycopg.connect(f10_reader_dsn, **kw) as conn:
+            conn.execute("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY;")
+            with conn.cursor() as cur:
+                cur.execute("SELECT * FROM f10_halt_state WHERE account_id = 'deribit_testnet_f10' LIMIT 1")
+                hrow = cur.fetchone()
+                if hrow:
+                    out["halt_state"] = dict(hrow)
+
+                cur.execute(
+                    """
+                    SELECT cycle_id, spec_id, spec_hash, mode, day_bar_ms, halted, halt_reason, payload_json, created_at
+                    FROM f10_forward_cycles
+                    ORDER BY created_at DESC LIMIT 30
+                    """
+                )
+                for r in cur.fetchall():
+                    rec = dict(r)
+                    rec["created_at_utc"] = datetime.fromtimestamp(float(rec["created_at"]), tz=timezone.utc).isoformat()
+                    out["cycles"].append(rec)
+
+                cur.execute(
+                    """
+                    SELECT intent_id, client_order_id, instrument_id, side, quantity, filled_quantity,
+                           average_fill_price, state, protection_state, created_at, updated_at
+                    FROM order_intents
+                    WHERE account_id = 'deribit_testnet_f10' AND reduce_only = FALSE
+                      AND CAST(filled_quantity AS NUMERIC) > 0
+                    ORDER BY updated_at DESC LIMIT 100
+                    """
+                )
+                for r in cur.fetchall():
+                    inst = str(r.get("instrument_id") or "")
+                    sym = inst.split("_")[0] + "USDT" if "_" in inst else inst
+                    pstate = str(r.get("protection_state") or "")
+                    ts_open = datetime.fromtimestamp(float(r["created_at"]), tz=timezone.utc).isoformat()
+                    ts_upd = datetime.fromtimestamp(float(r["updated_at"]), tz=timezone.utc).isoformat()
+                    item = {
+                        "lane": "F10_LIVE_TESTNET",
+                        "lane_badge": "F10 LIVE TESTNET · f10_",
+                        "symbol": sym,
+                        "instrument_name": inst,
+                        "signal": str(r.get("side") or "BUY").upper(),
+                        "entry": float(r.get("average_fill_price") or 0.0),
+                        "live_price": float(r.get("average_fill_price") or 0.0),
+                        "close": float(r.get("average_fill_price") or 0.0),
+                        "qty": abs(float(r.get("filled_quantity") or r.get("quantity") or 0.0)),
+                        "unrealised": 0.0,
+                        "pnl": 0.0,
+                        "protection_state": pstate,
+                        "close_reason": pstate,
+                        "client_label": str(r.get("client_order_id") or ""),
+                        "opened_at": ts_open,
+                        "closed_at": ts_upd,
+                    }
+                    if pstate in {"FLAT_VERIFIED", "FLAT_UNEXPLAINED"}:
+                        out["live_history"].append(item)
+                    else:
+                        out["live_open_trades"].append(item)
+
+                cur.execute(
+                    """
+                    SELECT shadow_id, variant_id, symbol, side, entry_day_ms, entry_price, current_stop_price,
+                           weight, state, accrued_funding_r, exit_ts_ms, exit_price, exit_reason, net_r, weighted_r, created_at, updated_at
+                    FROM f10_shadow_positions
+                    ORDER BY updated_at DESC LIMIT 300
+                    """
+                )
+                vstats: dict[str, dict[str, Any]] = {}
+                for r in cur.fetchall():
+                    vid = str(r["variant_id"])
+                    st = vstats.setdefault(vid, {"variant_id": vid, "open": 0, "closed": 0, "wins": 0, "sum_weighted_r": 0.0, "sum_funding_r": 0.0})
+                    fund_r = float(r.get("accrued_funding_r") or 0.0)
+                    st["sum_funding_r"] += fund_r
+                    open_iso = datetime.fromtimestamp(float(r["entry_day_ms"]) / 1000.0, tz=timezone.utc).isoformat()
+                    if str(r["state"]) == "OPEN":
+                        st["open"] += 1
+                        out["shadow_open_trades"].append({
+                            "lane": "F10_SHADOW_BOOK",
+                            "lane_badge": f"F10 SHADOW · {vid}",
+                            "symbol": r["symbol"],
+                            "signal": str(r["side"]).upper(),
+                            "entry": float(r["entry_price"]),
+                            "live_price": float(r["entry_price"]),
+                            "stop": float(r["current_stop_price"]),
+                            "qty": float(r.get("weight") or 1.0),
+                            "unrealised": round(fund_r, 4),
+                            "client_label": vid,
+                            "opened_at": open_iso,
+                        })
+                    else:
+                        st["closed"] += 1
+                        wr_val = float(r.get("weighted_r") or 0.0)
+                        st["sum_weighted_r"] += wr_val
+                        if wr_val > 0:
+                            st["wins"] += 1
+                        close_iso = datetime.fromtimestamp(float(r["exit_ts_ms"] or r["updated_at"] * 1000.0) / 1000.0, tz=timezone.utc).isoformat()
+                        out["shadow_history"].append({
+                            "lane": "F10_SHADOW_BOOK",
+                            "lane_badge": f"F10 SHADOW · {vid}",
+                            "symbol": r["symbol"],
+                            "signal": str(r["side"]).upper(),
+                            "entry": float(r["entry_price"]),
+                            "close": float(r.get("exit_price") or r["entry_price"]),
+                            "pnl": round(wr_val, 4),
+                            "accrued_funding_r": round(fund_r, 4),
+                            "close_reason": f"{vid} · {r.get('exit_reason') or 'CLOSED'}",
+                            "opened_at": open_iso,
+                            "closed_at": close_iso,
+                        })
+                for vid, sv in sorted(vstats.items()):
+                    c = sv["closed"]
+                    out["variant_stats"].append({
+                        "variant_id": vid,
+                        "open": sv["open"],
+                        "closed": c,
+                        "win_rate_pct": round(100.0 * sv["wins"] / c, 1) if c else None,
+                        "mean_r": round(sv["sum_weighted_r"] / c, 3) if c else None,
+                        "total_r": round(sv["sum_weighted_r"], 3),
+                        "total_funding_r": round(sv["sum_funding_r"], 4),
+                    })
+
+                cur.execute(
+                    """
+                    SELECT variant_id, symbol, day_bar_ms, action, reason_code, usd_vol_30d, created_at
+                    FROM f10_shadow_decisions
+                    WHERE counterfactual_eligible = TRUE
+                    ORDER BY created_at DESC LIMIT 60
+                    """
+                )
+                for r in cur.fetchall():
+                    cf = dict(r)
+                    cf["created_at_utc"] = datetime.fromtimestamp(float(cf["created_at"]), tz=timezone.utc).isoformat()
+                    out["counterfactuals"].append(cf)
+                out["ok"] = True
+    except Exception as exc:
+        out["reason"] = f"QUERY_ERROR:{type(exc).__name__}"
+    return out
+
+
 def _query_all_lanes_readonly() -> dict:
     """Read-only Neon + local archived view for all 4 strictly separated lanes."""
     now_iso = datetime.now(timezone.utc).isoformat()
@@ -2535,6 +2709,35 @@ def _query_all_lanes_readonly() -> dict:
     except Exception as exc:
         f09_live["error"] = type(exc).__name__
 
+    f10_rep = _query_f10_readonly()
+    f10_live_lane = {
+        "lane_id": "F10_LIVE_TESTNET",
+        "label": "F10 1D Live Testnet (deribit_testnet_f10)",
+        "account_id": "deribit_testnet_f10",
+        "label_prefix": "f10_",
+        "freshness_utc": (f10_rep.get("cycles") or [{}])[0].get("created_at_utc") or now_iso,
+        "open_trades": f10_rep.get("live_open_trades") or [],
+        "history": f10_rep.get("live_history") or [],
+        "metrics": {
+            "open_count": len(f10_rep.get("live_open_trades") or []),
+            "closed_count": len(f10_rep.get("live_history") or []),
+        },
+        "source": "NEON_F10DB_READONLY",
+        "ok": bool(f10_rep.get("ok")),
+    }
+    f10_shadow_lane = {
+        "lane_id": "F10_SHADOW_BOOK",
+        "label": "F10 3-Variant Mainnet Shadow Book (1D + Funding)",
+        "account_id": "mainnet_1d_shadow",
+        "label_prefix": "f10_shadow_",
+        "freshness_utc": (f10_rep.get("cycles") or [{}])[0].get("created_at_utc") or now_iso,
+        "open_trades": f10_rep.get("shadow_open_trades") or [],
+        "history": f10_rep.get("shadow_history") or [],
+        "variant_stats": f10_rep.get("variant_stats") or [],
+        "source": "NEON_F10DB_READONLY",
+        "ok": bool(f10_rep.get("ok")),
+    }
+
     return {
         "ok": True,
         "generated_at_utc": now_iso,
@@ -2542,10 +2745,23 @@ def _query_all_lanes_readonly() -> dict:
         "lanes": {
             "F09_LIVE_TESTNET": f09_live,
             "F09_SHADOW_GATES": f09_shadow,
+            "F10_LIVE_TESTNET": f10_live_lane,
+            "F10_SHADOW_BOOK": f10_shadow_lane,
             "X01_PLUMBING_MONITOR": x01_monitor,
             "LEGACY_SCANNER_ARCHIVED": legacy_lane,
         },
     }
+
+
+@app.route("/api/f10/telemetry", methods=["GET"])
+def api_f10_telemetry():
+    now = time.time()
+    if "f10_neon_telemetry" in _cache and (now - _cache_ts.get("f10_neon_telemetry", 0)) < 20:
+        return jsonify(_cache["f10_neon_telemetry"])
+    rep = _query_f10_readonly()
+    _cache["f10_neon_telemetry"] = rep
+    _cache_ts["f10_neon_telemetry"] = now
+    return jsonify(rep)
 
 
 @app.route("/api/lanes/overview", methods=["GET"])

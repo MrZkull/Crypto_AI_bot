@@ -184,14 +184,28 @@ def main() -> int:
 
         has_writer = conn.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (writer_role,)).fetchone()
         if has_writer:
+            # Strip elevated Neon UI default memberships without requiring platform SUPERUSER attribute
+            try:
+                conn.execute(sql.SQL("ALTER ROLE {} NOCREATEDB NOCREATEROLE NOINHERIT").format(sql.Identifier(writer_role)))
+            except Exception as exc:
+                print(f"  [note] Could not alter role flags for `{writer_role}` ({type(exc).__name__}); continuing with REVOKEs.")
+            for parent_role in ("neon_superuser", "pg_write_all_data", "pg_read_all_data", "pg_database_owner", "neondb_owner"):
+                try:
+                    conn.execute(sql.SQL("REVOKE {} FROM {}").format(sql.Identifier(parent_role), sql.Identifier(writer_role)))
+                except Exception:
+                    pass
+            conn.execute("REVOKE ALL ON ALL TABLES IN SCHEMA public FROM PUBLIC")
             conn.execute(sql.SQL("GRANT CONNECT ON DATABASE {} TO {}").format(sql.Identifier(db_name), sql.Identifier(writer_role)))
             conn.execute(sql.SQL("GRANT USAGE ON SCHEMA public TO {}").format(sql.Identifier(writer_role)))
+            conn.execute(sql.SQL("REVOKE ALL ON ALL TABLES IN SCHEMA public FROM {}").format(sql.Identifier(writer_role)))
             conn.execute(sql.SQL("GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO {}").format(sql.Identifier(writer_role)))
             for tbl in rw_tables:
                 conn.execute(sql.SQL("GRANT SELECT, INSERT, UPDATE ON TABLE public.{} TO {}").format(sql.Identifier(tbl), sql.Identifier(writer_role)))
+                conn.execute(sql.SQL("REVOKE DELETE ON TABLE public.{} FROM {}").format(sql.Identifier(tbl), sql.Identifier(writer_role)))
             for tbl in append_only_tables:
                 conn.execute(sql.SQL("GRANT SELECT, INSERT ON TABLE public.{} TO {}").format(sql.Identifier(tbl), sql.Identifier(writer_role)))
-            print(f"  Granted write/append privileges (no DELETE, no DDL) to `{writer_role}`.")
+                conn.execute(sql.SQL("REVOKE UPDATE, DELETE ON TABLE public.{} FROM {}").format(sql.Identifier(tbl), sql.Identifier(writer_role)))
+            print(f"  Granted write/append privileges (no DELETE, no DDL, stripped superuser/owner inheritance) to `{writer_role}`.")
 
         has_risk = conn.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (risk_role,)).fetchone()
         if has_risk:
@@ -222,6 +236,10 @@ def main() -> int:
                 (writer_role, writer_role, writer_role, writer_role, writer_role),
             ).fetchone()
             print(f"  {writer_role} checks: update_intents={row[0]} delete_intents={row[1]} update_events={row[2]} insert_f10={row[3]} use_seq={row[4]}")
+            if row[1] or row[2]:
+                print(
+                    f"  WARNING: `{writer_role}` still has delete_intents={row[1]} / update_events={row[2]} (usually because it was created as a Neon UI owner/neon_superuser role). Create a plain non-owner role via SQL instead of Neon UI!",
+                )
 
     host_part = urlsplit(admin_dsn).hostname or "<your-neon-host>"
     print("\n[5/5] Done! Now create GitHub Environment 'deribit-testnet-f10' (main branch only) and add these 2 Neon secrets:")
