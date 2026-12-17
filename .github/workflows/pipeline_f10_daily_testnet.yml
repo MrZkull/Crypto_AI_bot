@@ -1,0 +1,66 @@
+name: CryptoBot AI - F10 Daily Zarattini Shadow & Testnet
+
+on:
+  schedule:
+    # Runs 10 minutes past every 4H bar for ATR trailing ratchets & new closed 1D entries
+    - cron: '10 */4 * * *'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Execution mode (shadow-only or live-testnet)'
+        required: true
+        default: 'shadow-only'
+        type: choice
+        options:
+          - shadow-only
+          - live-testnet
+
+permissions:
+  contents: read
+
+concurrency:
+  group: f10-daily-testnet-execution
+  cancel-in-progress: false
+
+jobs:
+  f10-cycle:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: deribit-testnet-f10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+          pip install -r requirements-postgres.txt
+
+      - name: Run F10 Shadow & Isolated Testnet Runner
+        env:
+          DERIBIT_ENVIRONMENT: testnet
+          DERIBIT_BASE_URL: https://test.deribit.com/api/v2
+          DERIBIT_TESTNET_CLIENT_ID: ${{ secrets.DERIBIT_TESTNET_F10_CLIENT_ID }}
+          DERIBIT_TESTNET_CLIENT_SECRET: ${{ secrets.DERIBIT_TESTNET_F10_CLIENT_SECRET }}
+          DERIBIT_TESTNET_MUTATIONS_ENABLED: "true"
+          DERIBIT_TESTNET_MUTATION_ACK: "I_ACKNOWLEDGE_DERIBIT_TESTNET_ONLY"
+          EXECUTION_LEDGER_BACKEND: "postgresql"
+          EXECUTION_LEDGER_SSLMODE: "verify-full"
+          DERIBIT_EXECUTION_ACCOUNT_ID: "deribit_testnet_f10"
+          EXECUTION_OWNER_ID: "gha-f10-${{ github.run_id }}-${{ github.run_attempt }}"
+          F10_NEON_DSN: ${{ secrets.F10_NEON_DSN }}
+        run: |
+          MODE="${{ github.event.inputs.mode || 'live-testnet' }}"
+          if [ -z "$F10_NEON_DSN" ]; then
+            echo "FATAL: F10_NEON_DSN is empty; refusing un-fenced execution." >&2
+            exit 1
+          fi
+          export SSL_CERT_FILE="$(python -c 'import certifi; print(certifi.where())')"
+          export PGSSLROOTCERT="$SSL_CERT_FILE"
+          python scripts/run_f10_testnet_live.py --mode "$MODE"
