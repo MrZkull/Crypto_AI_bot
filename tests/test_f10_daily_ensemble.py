@@ -346,3 +346,22 @@ def test_f10_cycle_shadows_all_3_variants_logs_counterfactuals_and_protects_live
         assert cleared["halted"] is False
     finally:
         ledger.close()
+
+
+def test_f10_dashboard_lanes_and_auth_isolation(monkeypatch: pytest.MonkeyPatch) -> None:
+    import dashboard
+
+    monkeypatch.delenv("F10_LEDGER_READER_DSN", raising=False)
+    monkeypatch.delenv("F10_NEON_DSN", raising=False)
+    rep = dashboard._query_f10_readonly()
+    assert rep["ok"] is False
+    assert rep["reason"] == "F10_LEDGER_READER_DSN_NOT_SET"
+
+    ov = dashboard._query_all_lanes_readonly()
+    assert "F10_LIVE_TESTNET" in ov["lanes"]
+    assert "F10_SHADOW_BOOK" in ov["lanes"]
+    assert "F09_LIVE_TESTNET" in ov["lanes"]
+
+    with dashboard.app.test_client() as tc:
+        unauth = tc.get("/api/f10/telemetry")
+        assert unauth.status_code in {302, 401, 503}
