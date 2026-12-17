@@ -425,3 +425,10 @@ def test_verify_f10_postgres_isolation_blocks_neondb_or_excess_privileges() -> N
         _FakePgLedger({"db_name": "f10db", "db_user": "f10_app_writer", "can_delete_intents": False, "can_update_events": False}, ok_tables)
     )
     assert ok == {"isolated": True, "db_name": "f10db", "db_user": "f10_app_writer"}
+
+
+def test_setup_f10_neon_db_grants_readonly_execution_ledger_schema() -> None:
+    src = Path("scripts/setup_f10_neon_db.py").read_text(encoding="utf-8")
+    assert '"execution_ledger_schema"' in src
+    assert "REVOKE INSERT, UPDATE, DELETE ON TABLE public.{}" in src
+    assert "has_table_privilege(%s, 'public.execution_ledger_schema', 'SELECT')" in src
