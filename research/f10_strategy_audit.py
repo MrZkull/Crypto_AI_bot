@@ -24,12 +24,14 @@ import math
 import sys
 import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pandas as pd
 import requests
+from scipy import stats
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -142,7 +144,12 @@ def fetch_deribit_mainnet_maps(symbols: list[str], lookback_days: int = 195) -> 
     return df_4h, df_1d
 
 
-def simulate_variant_trades(bars_map: dict[str, pd.DataFrame], spec: VariantSpec) -> list[dict[str, Any]]:
+def simulate_variant_trades(
+    bars_map: dict[str, pd.DataFrame],
+    spec: VariantSpec,
+    *,
+    fee_bps: float = FEE_BPS_ROUND_TRIP,
+) -> list[dict[str, Any]]:
     btc_key = next((k for k in bars_map if k.startswith("BTC")), None)
     if btc_key is None:
         return []
@@ -160,10 +167,12 @@ def simulate_variant_trades(bars_map: dict[str, pd.DataFrame], spec: VariantSpec
         h = d["high"].values
         l = d["low"].values
         c = d["close"].values
+        v = d["volume"].values
         idx = d.index
         c_ser = d["close"]
         h_ser = d["high"]
         l_ser = d["low"]
+        usd_vol = (c_ser * d["volume"]).rolling(30 if spec.timeframe == "1D" else 180, min_periods=1).sum().values
         tr = pd.concat([h_ser - l_ser, (h_ser - c_ser.shift(1)).abs(), (l_ser - c_ser.shift(1)).abs()], axis=1).max(axis=1)
         atr = tr.rolling(14).mean().values
         ema = c_ser.ewm(span=spec.ema_len, adjust=False).mean().values
@@ -191,6 +200,7 @@ def simulate_variant_trades(bars_map: dict[str, pd.DataFrame], spec: VariantSpec
         risk = 0.0
         wt = 1.0
         entry_ts = None
+        entry_vol = 0.0
 
         for i in range(warmup, len(d) - 1):
             ts_next = idx[i + 1]
@@ -199,46 +209,48 @@ def simulate_variant_trades(bars_map: dict[str, pd.DataFrame], spec: VariantSpec
                 continue
 
             if in_pos != 0:
-                # Check stop intrabar on i+1
+                # Gap-aware stop: if bar i+1 opens beyond stop_px, fill at worse open[i+1]
                 if in_pos == 1:
                     if l[i + 1] <= stop_px:
-                        raw_r = (stop_px - entry_px) / risk
-                        fee_r = (FEE_BPS_ROUND_TRIP / 10000.0) / (risk / entry_px)
+                        fill_px = min(stop_px, float(o[i + 1]))
+                        raw_r = (fill_px - entry_px) / risk
+                        fee_r = (fee_bps / 10000.0) / (risk / entry_px)
                         all_trades.append({
                             "symbol": sym, "side": "LONG", "entry_ts": entry_ts, "exit_ts": ts_next,
-                            "weight": wt, "net_r": raw_r - fee_r, "weighted_r": (raw_r - fee_r) * wt,
+                            "weight": wt, "usd_vol": entry_vol, "net_r": raw_r - fee_r, "weighted_r": (raw_r - fee_r) * wt,
                         })
                         in_pos = 0
                         continue
                     stop_px = max(stop_px, c[i + 1] - spec.atr_mult * a_i)
                     if (not spec.only_trailing) and vote[i + 1] <= 0:
-                        exit_px = c[i + 1]
+                        exit_px = float(c[i + 1])
                         raw_r = (exit_px - entry_px) / risk
-                        fee_r = (FEE_BPS_ROUND_TRIP / 10000.0) / (risk / entry_px)
+                        fee_r = (fee_bps / 10000.0) / (risk / entry_px)
                         all_trades.append({
                             "symbol": sym, "side": "LONG", "entry_ts": entry_ts, "exit_ts": ts_next,
-                            "weight": wt, "net_r": raw_r - fee_r, "weighted_r": (raw_r - fee_r) * wt,
+                            "weight": wt, "usd_vol": entry_vol, "net_r": raw_r - fee_r, "weighted_r": (raw_r - fee_r) * wt,
                         })
                         in_pos = 0
                         continue
                 else:
                     if h[i + 1] >= stop_px:
-                        raw_r = (entry_px - stop_px) / risk
-                        fee_r = (FEE_BPS_ROUND_TRIP / 10000.0) / (risk / entry_px)
+                        fill_px = max(stop_px, float(o[i + 1]))
+                        raw_r = (entry_px - fill_px) / risk
+                        fee_r = (fee_bps / 10000.0) / (risk / entry_px)
                         all_trades.append({
                             "symbol": sym, "side": "SHORT", "entry_ts": entry_ts, "exit_ts": ts_next,
-                            "weight": wt, "net_r": raw_r - fee_r, "weighted_r": (raw_r - fee_r) * wt,
+                            "weight": wt, "usd_vol": entry_vol, "net_r": raw_r - fee_r, "weighted_r": (raw_r - fee_r) * wt,
                         })
                         in_pos = 0
                         continue
                     stop_px = min(stop_px, c[i + 1] + spec.atr_mult * a_i)
                     if (not spec.only_trailing) and vote[i + 1] >= 0:
-                        exit_px = c[i + 1]
+                        exit_px = float(c[i + 1])
                         raw_r = (entry_px - exit_px) / risk
-                        fee_r = (FEE_BPS_ROUND_TRIP / 10000.0) / (risk / entry_px)
+                        fee_r = (fee_bps / 10000.0) / (risk / entry_px)
                         all_trades.append({
                             "symbol": sym, "side": "SHORT", "entry_ts": entry_ts, "exit_ts": ts_next,
-                            "weight": wt, "net_r": raw_r - fee_r, "weighted_r": (raw_r - fee_r) * wt,
+                            "weight": wt, "usd_vol": entry_vol, "net_r": raw_r - fee_r, "weighted_r": (raw_r - fee_r) * wt,
                         })
                         in_pos = 0
                         continue
@@ -252,6 +264,7 @@ def simulate_variant_trades(bars_map: dict[str, pd.DataFrame], spec: VariantSpec
                 next_open = float(o[i + 1])
                 if not math.isfinite(next_open) or next_open <= 0:
                     continue
+                vol_i = float(usd_vol[i]) if math.isfinite(usd_vol[i]) else 0.0
                 if vote[i] >= 0.34 and c[i] > ema[i] and (btc_bull or spec.counter_btc_weight > 0):
                     in_pos = 1
                     entry_px = next_open
@@ -259,6 +272,7 @@ def simulate_variant_trades(bars_map: dict[str, pd.DataFrame], spec: VariantSpec
                     stop_px = entry_px - risk
                     wt = 1.0 if btc_bull else spec.counter_btc_weight
                     entry_ts = ts_next
+                    entry_vol = vol_i
                 elif vote[i] <= -0.34 and c[i] < ema[i] and ((not btc_bull) or spec.counter_btc_weight > 0):
                     in_pos = -1
                     entry_px = next_open
@@ -266,18 +280,27 @@ def simulate_variant_trades(bars_map: dict[str, pd.DataFrame], spec: VariantSpec
                     stop_px = entry_px + risk
                     wt = 1.0 if (not btc_bull) else spec.counter_btc_weight
                     entry_ts = ts_next
+                    entry_vol = vol_i
 
     return sorted(all_trades, key=lambda t: (t["exit_ts"], t["symbol"]))
 
 
-def portfolio_capped_filter(trades: list[dict[str, Any]], *, max_open: int = 6, max_heat_units: float = 4.0) -> list[dict[str, Any]]:
-    """Enforce realistic concurrency & portfolio heat cap chronologically."""
+def portfolio_capped_filter(
+    trades: list[dict[str, Any]],
+    *,
+    max_open: int = 6,
+    max_heat_pct: float = 3.0,
+    risk_per_unit_pct: float = 0.5,
+) -> list[dict[str, Any]]:
+    """Enforce concurrency & unambiguous % equity heat cap, breaking ties by 30d USD volume (desc)."""
     active: list[dict[str, Any]] = []
     accepted: list[dict[str, Any]] = []
-    for t in sorted(trades, key=lambda x: (x["entry_ts"], x["symbol"])):
+    ordered = sorted(trades, key=lambda x: (x["entry_ts"], -float(x.get("usd_vol", 0.0)), x["symbol"]))
+    for t in ordered:
         active = [a for a in active if a["exit_ts"] > t["entry_ts"]]
-        used_heat = sum(a["weight"] for a in active)
-        if len(active) < max_open and (used_heat + t["weight"]) <= max_heat_units + 1e-9:
+        used_heat_pct = sum(a["weight"] * risk_per_unit_pct for a in active)
+        add_heat_pct = float(t["weight"]) * risk_per_unit_pct
+        if len(active) < max_open and (used_heat_pct + add_heat_pct) <= max_heat_pct + 1e-9:
             active.append(t)
             accepted.append(t)
     return sorted(accepted, key=lambda x: (x["exit_ts"], x["symbol"]))
@@ -337,9 +360,156 @@ def daily_return_series(trades: list[dict[str, Any]], cal_days: pd.DatetimeIndex
     return s
 
 
+def dsr_multi_trial_and_mintrl(
+    candidate_daily: np.ndarray,
+    trial_sharpes: Sequence[float],
+    n_trial_counts: Sequence[int] = (10, 50, 100, 120),
+    *,
+    periods_per_year: float = 365.25,
+    confidence: float = 0.95,
+) -> dict[str, Any]:
+    """Compute MinTRL (daily observations) and DSR across N_trials sensitivity levels."""
+    arr = np.asarray(candidate_daily, dtype=float)
+    arr = arr[np.isfinite(arr)]
+    n_obs = len(arr)
+    mean_d = float(np.mean(arr))
+    std_d = float(np.std(arr, ddof=1))
+    sr_unann = mean_d / std_d if std_d > 0 else 0.0
+    sr_ann = sr_unann * math.sqrt(periods_per_year)
+    skew = float(stats.skew(arr, bias=False)) if n_obs > 2 else 0.0
+    kurt_p = float(stats.kurtosis(arr, fisher=False, bias=False)) if n_obs > 3 else 3.0
+    non_norm = max(1e-9, 1.0 - skew * sr_unann + ((kurt_p - 1.0) / 4.0) * (sr_unann ** 2))
+    sr_se_ann = math.sqrt(non_norm / max(n_obs, 1)) * math.sqrt(periods_per_year)
+    z_conf = float(stats.norm.ppf(confidence))
+    min_trl_days = 1.0 + non_norm * ((z_conf / sr_unann) ** 2) if sr_unann > 0 else float("inf")
+
+    t_arr = np.asarray([x for x in trial_sharpes if math.isfinite(x)], dtype=float)
+    t_std = float(np.std(t_arr, ddof=1)) if len(t_arr) > 1 else 0.0
+    gamma = 0.5772156649015329
+    dsr_by_n: dict[str, Any] = {}
+    for n_tr in n_trial_counts:
+        p1 = 1.0 - 1.0 / n_tr
+        p2 = 1.0 - 1.0 / (n_tr * math.e)
+        ez = (1.0 - gamma) * float(stats.norm.ppf(p1)) + gamma * float(stats.norm.ppf(p2))
+        null_max = t_std * ez
+        z = (sr_ann - null_max) / sr_se_ann if sr_se_ann > 0 else 0.0
+        dsr = float(stats.norm.cdf(z))
+        dsr_by_n[f"N={n_tr}"] = {
+            "expected_null_max_sharpe": round(null_max, 4),
+            "dsr_z": round(z, 3),
+            "dsr_prob": round(dsr, 4),
+            "passes_0_95": bool(dsr >= 0.95),
+        }
+    return {
+        "daily_sharpe": round(sr_ann, 4),
+        "sr_se_ann": round(sr_se_ann, 4),
+        "skew": round(skew, 3),
+        "kurtosis_pearson": round(kurt_p, 2),
+        "min_trl_days_vs_0": round(min_trl_days, 1) if math.isfinite(min_trl_days) else None,
+        "min_trl_years_vs_0": round(min_trl_days / periods_per_year, 2) if math.isfinite(min_trl_days) else None,
+        "dsr_by_trial_count": dsr_by_n,
+    }
+
+
+def block_bootstrap_ci(
+    daily_series: pd.Series,
+    trades: list[dict[str, Any]],
+    *,
+    block_days: int = 5,
+    n_boot: int = 2000,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """5-day block bootstrap CI for daily Sharpe and exit-day cluster bootstrap CI for mean R."""
+    rng = np.random.default_rng(seed)
+    vals = daily_series.values.astype(float)
+    n = len(vals)
+    n_blocks = max(1, math.ceil(n / block_days))
+    max_start = max(1, n - block_days + 1)
+    boot_sharpes = []
+    for _ in range(n_boot):
+        starts = rng.integers(0, max_start, size=n_blocks)
+        sample = np.concatenate([vals[s:s + block_days] for s in starts])[:n]
+        sd = float(np.std(sample, ddof=1))
+        boot_sharpes.append((float(np.mean(sample)) / sd * math.sqrt(365.25)) if sd > 0 else 0.0)
+
+    # Exit-day cluster bootstrap for mean_r
+    day_groups: list[list[float]] = []
+    tmp: dict[str, list[float]] = {}
+    for t in trades:
+        tmp.setdefault(t["exit_ts"].strftime("%Y-%m-%d"), []).append(float(t["weighted_r"]))
+    day_groups = list(tmp.values())
+    boot_means = []
+    if day_groups:
+        sums = np.array([sum(g) for g in day_groups], dtype=float)
+        cnts = np.array([len(g) for g in day_groups], dtype=float)
+        m_days = len(day_groups)
+        for _ in range(n_boot):
+            idx_b = rng.integers(0, m_days, size=m_days)
+            tot_cnt = float(np.sum(cnts[idx_b]))
+            boot_means.append(float(np.sum(sums[idx_b]) / tot_cnt) if tot_cnt > 0 else 0.0)
+
+    return {
+        "daily_sharpe_ci95": [round(float(np.percentile(boot_sharpes, 2.5)), 3), round(float(np.percentile(boot_sharpes, 97.5)), 3)],
+        "mean_r_cluster_ci95": [round(float(np.percentile(boot_means, 2.5)), 3), round(float(np.percentile(boot_means, 97.5)), 3)] if boot_means else None,
+        "prob_sharpe_gt_0": round(float(np.mean(np.array(boot_sharpes) > 0.0)), 3),
+        "prob_mean_r_gt_0": round(float(np.mean(np.array(boot_means) > 0.0)), 3) if boot_means else None,
+    }
+
+
+def tie_break_monte_carlo(
+    trades: list[dict[str, Any]],
+    *,
+    max_open: int = 6,
+    max_heat_pct: float = 3.0,
+    risk_per_unit_pct: float = 0.5,
+    n_draws: int = 1000,
+    seed: int = 12345,
+) -> dict[str, Any]:
+    """Permute concurrent entry tie-breaks to measure slot-allocation luck."""
+    if not trades or n_draws <= 0:
+        return {}
+    rng = np.random.default_rng(seed)
+    by_entry: dict[Any, list[dict[str, Any]]] = {}
+    for t in trades:
+        by_entry.setdefault(t["entry_ts"], []).append(t)
+    sorted_keys = sorted(by_entry.keys())
+    means, pfs, dds = [], [], []
+    for _ in range(n_draws):
+        ordered: list[dict[str, Any]] = []
+        for k in sorted_keys:
+            grp = list(by_entry[k])
+            if len(grp) > 1:
+                perm = rng.permutation(len(grp))
+                ordered.extend(grp[idx] for idx in perm)
+            else:
+                ordered.extend(grp)
+        active: list[dict[str, Any]] = []
+        acc: list[dict[str, Any]] = []
+        for t in ordered:
+            active = [a for a in active if a["exit_ts"] > t["entry_ts"]]
+            used_heat = sum(a["weight"] * risk_per_unit_pct for a in active)
+            add_heat = float(t["weight"]) * risk_per_unit_pct
+            if len(active) < max_open and (used_heat + add_heat) <= max_heat_pct + 1e-9:
+                active.append(t)
+                acc.append(t)
+        sm = summarize_trades(sorted(acc, key=lambda x: (x["exit_ts"], x["symbol"])), risk_per_unit=risk_per_unit_pct / 100.0)
+        means.append(sm.get("mean_r", 0.0))
+        pfs.append(sm.get("pf", 0.0))
+        dds.append(sm.get("max_dd_pct", 0.0))
+    return {
+        "n_draws": int(n_draws),
+        "mean_r_p5": round(float(np.percentile(means, 5)), 3),
+        "mean_r_median": round(float(np.median(means)), 3),
+        "mean_r_p95": round(float(np.percentile(means, 95)), 3),
+        "pf_median": round(float(np.median(pfs)), 2),
+        "max_dd_median": round(float(np.median(dds)), 2),
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--include-live-mainnet", action="store_true")
+    parser.add_argument("--tie-break-mc", type=int, default=1000)
     parser.add_argument("--json-out", type=str, default="")
     args = parser.parse_args()
 
@@ -353,21 +523,23 @@ def main() -> int:
 
     trial_daily_cols: dict[str, pd.Series] = {}
     trial_trades: dict[str, list[dict[str, Any]]] = {}
+    trial_capped_trades: dict[str, list[dict[str, Any]]] = {}
     summary_rows: list[dict[str, Any]] = []
 
     for spec in ALL_VARIANTS:
         bmap = df_4h if spec.timeframe == "4H" else df_1d
-        trades_raw = simulate_variant_trades(bmap, spec)
-        trades_cap = portfolio_capped_filter(trades_raw, max_open=6, max_heat_units=4.0)
+        trades_raw = simulate_variant_trades(bmap, spec, fee_bps=FEE_BPS_ROUND_TRIP)
+        trades_cap = portfolio_capped_filter(trades_raw, max_open=6, max_heat_pct=3.0, risk_per_unit_pct=0.5)
         trial_trades[spec.name] = trades_raw
+        trial_capped_trades[spec.name] = trades_cap
         s_raw = summarize_trades(trades_raw, risk_per_unit=0.01)
         s_cap05 = summarize_trades(trades_cap, risk_per_unit=0.005)
         daily_s = daily_return_series(trades_raw, cal_days, risk_per_unit=0.01)
         trial_daily_cols[spec.name] = daily_s
         summary_rows.append({
             "variant": spec.name,
-            "uncapped_1pct": s_raw,
-            "capped_05pct_max6_heat4": s_cap05,
+            "uncapped_1pct_gap_aware": s_raw,
+            "capped_05pct_max6_3pct_heat_volranked": s_cap05,
             "daily_sharpe": round(sharpe_ratio(daily_s.values, periods_per_year=365.25), 3),
         })
 
@@ -375,27 +547,45 @@ def main() -> int:
     trial_sharpes = [sharpe_ratio(ret_df[c].values, periods_per_year=365.25) for c in ret_df.columns]
     pbo_res = probability_of_backtest_overfitting(ret_df, n_splits=8, purge_bars=5)
 
-    dsr_results = {}
+    dsr_and_bootstrap: dict[str, Any] = {}
     for target in ("1D_ENS_10_20_40_ALIGNED", "1D_ENS_10_20_40_COUNTER05", "1D_ENS_20_40_60_ALIGNED", "1D_ENS_20_40_60_COUNTER05"):
-        dsr_results[target] = deflated_sharpe_ratio(
-            ret_df[target].values,
-            trial_sharpes,
-            periods_per_year=365.25,
-            confidence=0.95,
-        )
+        dsr_and_bootstrap[target] = {
+            **dsr_multi_trial_and_mintrl(ret_df[target].values, trial_sharpes, n_trial_counts=(10, 50, 100, 120)),
+            "block_bootstrap_5d": block_bootstrap_ci(ret_df[target], trial_trades[target], block_days=5, n_boot=2000),
+            "capped_daily_sharpe": round(sharpe_ratio(daily_return_series(trial_capped_trades[target], cal_days, risk_per_unit=0.005).values, periods_per_year=365.25), 3),
+            "capped_bootstrap_5d": block_bootstrap_ci(
+                daily_return_series(trial_capped_trades[target], cal_days, risk_per_unit=0.005),
+                trial_capped_trades[target],
+                block_days=5,
+                n_boot=2000,
+            ),
+        }
 
-    # Per-year & archive last-180d breakdown for the two focal 1D candidates
+    # Cost sensitivity (21 vs 35 vs 50 bps) for top 1D candidates
+    cost_sensitivity: dict[str, Any] = {}
+    for cname in ("1D_ENS_10_20_40_COUNTER05", "1D_ENS_20_40_60_ALIGNED"):
+        spec = next(s for s in ALL_VARIANTS if s.name == cname)
+        cost_sensitivity[cname] = {}
+        for bps in (21.0, 35.0, 50.0):
+            tr_c = simulate_variant_trades(df_1d, spec, fee_bps=bps)
+            tr_cap = portfolio_capped_filter(tr_c, max_open=6, max_heat_pct=3.0, risk_per_unit_pct=0.5)
+            cost_sensitivity[cname][f"{int(bps)}bps"] = {
+                "uncapped_1pct": summarize_trades(tr_c, risk_per_unit=0.01),
+                "capped_05pct": summarize_trades(tr_cap, risk_per_unit=0.005),
+            }
+
+    # Per-year & archive last-180d breakdown for the focal 1D candidates
     focal_names = ("1D_ENS_10_20_40_COUNTER05", "1D_ENS_10_20_40_ALIGNED", "1D_ENS_20_40_60_ALIGNED")
     archive_end = df_1d["BTCUSDT"].index.max()
     archive_180_cutoff = archive_end - pd.Timedelta(days=180)
     per_year_and_180d: dict[str, Any] = {}
     for fname in focal_names:
         tr = trial_trades[fname]
+        tr_cap = trial_capped_trades[fname]
         by_year = {}
         for yr in (2023, 2024, 2025, 2026):
             by_year[str(yr)] = summarize_trades([t for t in tr if t["exit_ts"].year == yr], risk_per_unit=0.01)
         last180_uncapped = summarize_trades([t for t in tr if t["exit_ts"] >= archive_180_cutoff], risk_per_unit=0.01)
-        tr_cap = portfolio_capped_filter(tr, max_open=6, max_heat_units=4.0)
         last180_capped05 = summarize_trades([t for t in tr_cap if t["exit_ts"] >= archive_180_cutoff], risk_per_unit=0.005)
         per_year_and_180d[fname] = {
             "by_year_1pct": by_year,
@@ -405,23 +595,20 @@ def main() -> int:
 
     live_mainnet_180d: dict[str, Any] = {}
     if args.include_live_mainnet:
-        live_4h, live_1d = fetch_deribit_mainnet_maps(list(SYMBOLS), lookback_days=230)
+        _, live_1d = fetch_deribit_mainnet_maps(list(SYMBOLS), lookback_days=230)
         if live_1d:
             btc_k = next((k for k in live_1d if k.startswith("BTC")), None)
             if btc_k:
                 live_end = live_1d[btc_k].index.max()
-                live_cut = live_end - pd.Timedelta(days=180)
                 live_cut_20 = live_end - pd.Timedelta(days=20)
                 for spec in ALL_VARIANTS:
                     if spec.timeframe != "1D":
                         continue
-                    bmap = live_1d
-                    # min_age_days=0 on 230d live fetch to observe all liquid Mainnet symbols after 60d warmup
                     spec_live = VariantSpec(
                         spec.name, spec.timeframe, spec.lookbacks, spec.ema_len,
                         spec.atr_mult, spec.only_trailing, spec.counter_btc_weight, min_age_days=60.0,
                     )
-                    tr = simulate_variant_trades(bmap, spec_live)
+                    tr = simulate_variant_trades(live_1d, spec_live, fee_bps=FEE_BPS_ROUND_TRIP)
                     live_mainnet_180d[spec.name] = {
                         "all_fetched_gt60d": summarize_trades(tr, risk_per_unit=0.01),
                         "last_20d": summarize_trades([t for t in tr if t["exit_ts"] >= live_cut_20], risk_per_unit=0.01),
@@ -434,10 +621,17 @@ def main() -> int:
             "end": str(df_1d["BTCUSDT"].index.max().date()),
             "n_symbols": len(df_1d),
             "fee_bps_round_trip": FEE_BPS_ROUND_TRIP,
+            "gap_through_stop_modeled": True,
+            "funding_payments_modeled": False,
         },
         "variants_summary": summary_rows,
         "pbo_cscv_8splits_purge5": pbo_res,
-        "dsr_daily_365_25": dsr_results,
+        "dsr_mintrl_and_bootstrap": dsr_and_bootstrap,
+        "tie_break_monte_carlo_1d": {
+            cname: tie_break_monte_carlo(trial_trades[cname], n_draws=args.tie_break_mc)
+            for cname in ("1D_ENS_20_40_60_ALIGNED", "1D_ENS_10_20_40_ALIGNED", "1D_ENS_10_20_40_COUNTER05")
+        } if args.tie_break_mc > 0 else {},
+        "cost_sensitivity_1d": cost_sensitivity,
         "per_year_and_archive_180d": per_year_and_180d,
         "live_deribit_mainnet_recent": live_mainnet_180d,
     }

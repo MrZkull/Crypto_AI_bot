@@ -1,0 +1,95 @@
+{
+  "spec_id": "F10_DAILY_ZARATTINI_ENSEMBLE_SHADOW_AND_TESTNET",
+  "version": "1.0.0",
+  "status": "PRE_REGISTERED_PENDING_MENTOR_SIGN_OFF",
+  "date_utc": "2026-12-18",
+  "notes": "Role split: Deribit Testnet validates execution/sizing/stops/reconciliation ONLY; Mainnet 26-symbol shadow book (with funding accrued) provides edge evidence. Live candidate 1D_ENS_20_40_60_ALIGNED was selected after inspecting audit results and carries explicit selection-bias disclosure.",
+  "counts_toward_f09_strategy": false,
+  "selection_bias_disclosure": "Live candidate 1D_ENS_20_40_60_ALIGNED was chosen after inspecting multi-year bootstrap CIs on the 26-symbol archive; forward promotion requires out-of-sample DSR >= 0.95 at archive_honest_trial_count=120 and MinTRL completion.",
+  "timeframe": "1d",
+  "bar_hours": 24.0,
+  "ratchet_interval_hours": 4.0,
+  "shadow_variants": [
+    {
+      "variant_id": "1D_ENS_20_40_60_ALIGNED",
+      "lookbacks_days": [20, 40, 60],
+      "ema_days": 50,
+      "atr_period": 14,
+      "trailing_atr_mult": 3.0,
+      "counter_btc_weight": 0.0,
+      "min_listing_age_days": 90.0,
+      "role": "LIVE_AND_SHADOW"
+    },
+    {
+      "variant_id": "1D_ENS_10_20_40_ALIGNED",
+      "lookbacks_days": [10, 20, 40],
+      "ema_days": 50,
+      "atr_period": 14,
+      "trailing_atr_mult": 3.0,
+      "counter_btc_weight": 0.0,
+      "min_listing_age_days": 90.0,
+      "role": "SHADOW_ONLY"
+    },
+    {
+      "variant_id": "1D_ENS_10_20_40_COUNTER05",
+      "lookbacks_days": [10, 20, 40],
+      "ema_days": 50,
+      "atr_period": 14,
+      "trailing_atr_mult": 3.0,
+      "counter_btc_weight": 0.5,
+      "min_listing_age_days": 90.0,
+      "role": "SHADOW_ONLY"
+    }
+  ],
+  "live_variant_id": "1D_ENS_20_40_60_ALIGNED",
+  "signal_rule": {
+    "archetype": "ZARATTINI_MULTI_HORIZON_DONCHIAN_STATE_ENSEMBLE",
+    "tie_break": "ROLLING_30D_USD_VOLUME_DESC",
+    "catchup_rule": {
+      "enabled_in_shadow": true,
+      "enabled_in_live": false,
+      "max_bars_stale": 2,
+      "max_drift_atr": 0.5
+    }
+  },
+  "execution_and_risk_rule": {
+    "risk_per_trade_fraction": 0.005,
+    "counter_btc_risk_multiplier": 0.5,
+    "max_concurrent_positions": 6,
+    "max_portfolio_heat_fraction": 0.03,
+    "cost_model_bps": 21.0,
+    "allow_silent_min_lot_clipping": false,
+    "log_skipped_entries_as_counterfactual": true,
+    "halt_rule": {
+      "max_drawdown_r": 10.0,
+      "max_drawdown_equity_fraction": 0.05,
+      "require_manual_restart_after_halt": true,
+      "halt_on_protection_breach": true
+    }
+  },
+  "promotion_gate": {
+    "archive_honest_trial_count": 120,
+    "min_deflated_sharpe_ratio": 0.95,
+    "min_effective_trades_clustered": 60,
+    "require_full_mintrl_completion": true,
+    "require_live_funding_accrued_in_shadow": true,
+    "no_parameter_edits_during_study": true
+  },
+  "market_data_rule": {
+    "signal_data_source": "DERIBIT_MAINNET_PUBLIC",
+    "signal_base_url": "https://www.deribit.com/api/v2",
+    "execution_venue": "DERIBIT_TESTNET",
+    "execution_base_url": "https://test.deribit.com/api/v2",
+    "testnet_require_state_open": true,
+    "testnet_skip_reason_locked": "TESTNET_LOCKED",
+    "testnet_skip_reason_min_lot": "MIN_LOT_EXCEEDS_RISK_BUDGET"
+  },
+  "isolation_rule": {
+    "account_id": "deribit_testnet_f10",
+    "label_prefix": "f10_",
+    "stop_label_prefix": "f10s_",
+    "flatten_label_prefix": "emg_flat_f10_",
+    "dedicated_database": "f10db",
+    "dedicated_writer_role": "f10_writer"
+  }
+}
