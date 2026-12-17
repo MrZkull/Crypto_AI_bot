@@ -935,6 +935,43 @@ def execute_f10_cycle(
     return result
 
 
+def verify_f10_postgres_isolation(ledger: Any) -> dict[str, Any]:
+    """Fail closed if F10_NEON_DSN points to `neondb`, lacks F10 tables, or has excess DELETE/UPDATE privileges."""
+    if not _is_postgres(ledger):
+        return {"isolated": True, "backend": "sqlite"}
+    with ledger._connect() as conn:
+        row = conn.execute(
+            """
+            SELECT current_database() AS db_name,
+                   current_user AS db_user,
+                   has_table_privilege(current_user, 'public.order_intents', 'DELETE') AS can_delete_intents,
+                   has_table_privilege(current_user, 'public.order_events', 'UPDATE') AS can_update_events
+            """
+        ).fetchone()
+        tbl_rows = conn.execute(
+            """
+            SELECT table_name FROM information_schema.tables
+            WHERE table_schema = 'public'
+              AND table_name IN ('f10_forward_cycles', 'f10_shadow_positions', 'f10_shadow_decisions', 'f10_halt_state')
+            """
+        ).fetchall()
+    db_name = str((row or {}).get("db_name") or "")
+    if db_name == "neondb":
+        raise RuntimeError(
+            "F10_ISOLATION_PREFLIGHT_FAILED: F10_NEON_DSN points to 'neondb'; point it to isolated '/f10db' with role 'f10_app_writer'."
+        )
+    if (row or {}).get("can_delete_intents") or (row or {}).get("can_update_events"):
+        raise RuntimeError(
+            "F10_ISOLATION_PREFLIGHT_FAILED: writer role has DELETE on order_intents or UPDATE on order_events; use non-owner 'f10_app_writer'."
+        )
+    req_tables = {"f10_forward_cycles", "f10_shadow_positions", "f10_shadow_decisions", "f10_halt_state"}
+    present = {str(r["table_name"]) for r in tbl_rows}
+    missing = req_tables - present
+    if missing:
+        raise RuntimeError(f"F10_ISOLATION_PREFLIGHT_FAILED: Missing F10 tables in '{db_name}': {sorted(missing)}")
+    return {"isolated": True, "db_name": db_name, "db_user": str((row or {}).get("db_user") or "")}
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run isolated F10 Mainnet Shadow + Testnet Live lane.")
     parser.add_argument("--mode", choices=["shadow-only", "live-testnet"], default="shadow-only")
@@ -953,6 +990,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             require_writer_fence=True,
             initialize_schema=False,
         )
+        verify_f10_postgres_isolation(ledger)
     else:
         if args.mode == "live-testnet":
             raise RuntimeError("F10_NEON_DSN is required for live-testnet mode.")
