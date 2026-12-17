@@ -509,3 +509,101 @@ def test_f09_execution_gateway_snapshot_persist_and_risk_enhancements(tmp_path: 
     )
     assert res_alt["promoted"] is False
     assert res_alt["effective_trials"] >= ams.DEFAULT_PRE_REGISTERED_TRIAL_BUDGET
+
+
+def test_deribit_expansion_universe_sectors_and_dashboard_market_fallback(monkeypatch) -> None:
+    import config
+    import dashboard
+    import portfolio_risk
+    from deribit_client import SYMBOL_MAP
+
+    added = ("HYPEUSDT", "FETUSDT", "WLDUSDT", "RENDERUSDT", "ETCUSDT", "JUPUSDT")
+    for sym in added:
+        assert sym in SYMBOL_MAP
+        assert sym in config.DERIBIT_SYMBOLS
+        assert portfolio_risk.sector(sym) != "OTHER"
+        assert config.get_tier(sym) != "Unknown"
+
+    assert len(config.SYMBOLS) == 26
+    assert set(config.DERIBIT_SYMBOLS) == set(SYMBOL_MAP.keys())
+    assert len(config.DERIBIT_SYMBOLS) == 32
+
+    cfg = dashboard.get_live_config()
+    assert len(cfg["symbols"]) == 32
+    assert "deribit_expansion" in cfg["coin_tiers"]
+
+    class _FakeResp:
+        def __init__(self, payload):
+            self.ok = True
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    def _fake_get(url, *args, **kwargs):
+        if "binance.vision" in url:
+            return _FakeResp([
+                {"symbol": "BTCUSDT", "lastPrice": "44000", "priceChangePercent": "1.2", "quoteVolume": "1000000", "highPrice": "44500", "lowPrice": "43500", "count": 100},
+                {"symbol": "FETUSDT", "lastPrice": "0.80", "priceChangePercent": "2.5", "quoteVolume": "500000", "highPrice": "0.82", "lowPrice": "0.78", "count": 50},
+            ])
+        if "deribit.com/api/v2/public/get_book_summary_by_currency" in url:
+            return _FakeResp({
+                "result": [
+                    {
+                        "instrument_name": "HYPE_USDC-PERPETUAL",
+                        "last": 62.2,
+                        "mark_price": 62.2,
+                        "price_change": 0.54,
+                        "volume_usd": 8200000.0,
+                        "high": 65.2,
+                        "low": 60.6,
+                    }
+                ]
+            })
+        raise AssertionError(f"Unexpected HTTP call: {url}")
+
+    import base64
+    monkeypatch.setattr(dashboard.requests, "get", _fake_get)
+    monkeypatch.setattr(dashboard, "_dashboard_auth_settings", lambda: ("admin", "x" * 24, "http://localhost"))
+    auth_hdr = "Basic " + base64.b64encode(b"admin:" + b"x" * 24).decode("ascii")
+    with dashboard.app.test_client() as client:
+        resp = client.get("/api/market", headers={"Authorization": auth_hdr})
+        assert resp.status_code == 200
+        data = resp.get_json()
+        assert data["BTCUSDT"]["lastPrice"] == 44000.0
+        assert data["FETUSDT"]["lastPrice"] == 0.8
+        assert data["HYPEUSDT"]["lastPrice"] == 62.2
+        assert data["HYPEUSDT"]["quoteVolume"] == 8200000.0
+
+
+def test_x01_stop_clamp_and_mark_health_guard() -> None:
+    from scripts.run_x01_testnet_exercise import (
+        _book_is_healthy_for_mark,
+        _clamp_stop_trigger_to_mark,
+    )
+
+    class _MockClient:
+        def get_instrument_name(self, sym):
+            return "BTC_USDC-PERPETUAL"
+
+        def get_tick_size(self, sym):
+            return 0.5
+
+        def round_price(self, sym, px):
+            return round(px * 2.0) / 2.0
+
+        def _get(self, path, params):
+            return {"mark_price": 45000.0, "min_price": 42000.0, "max_price": 47500.0}
+
+    c = _MockClient()
+    # Thin Testnet ask near max_price / detached from mark must fail book check
+    assert _book_is_healthy_for_mark(c, "BTCUSDT", 47450.0, 47440.0, 47450.0, 0.0002) is False
+    # Tight book aligned with mark passes
+    assert _book_is_healthy_for_mark(c, "BTCUSDT", 45005.0, 45000.0, 45010.0, 0.00022) is True
+
+    # BUY entry filled high on Testnet -> raw stop 45050 > mark 45000 must clamp strictly < 45000
+    clamped_buy = _clamp_stop_trigger_to_mark(c, "BTCUSDT", "BUY", 45050.0)
+    assert clamped_buy < 45000.0
+    # SELL entry filled low on Testnet -> raw stop 44950 < mark 45000 must clamp strictly > 45000
+    clamped_sell = _clamp_stop_trigger_to_mark(c, "BTCUSDT", "SELL", 44950.0)
+    assert clamped_sell > 45000.0

@@ -1889,7 +1889,7 @@ function applyDashboardState(d) {
       if (el) el.textContent = acc;
     });
 
-    const pairs = d.status.total_monitored_pairs || 25;
+    const pairs = d.status.total_monitored_pairs || ALL_COINS.length || 32;
     document.getElementById('topMonitoredCount').textContent = pairs;
     document.getElementById('statPairsCount').textContent = `${pairs} pairs`;
     document.getElementById('statSigToday').textContent = d.status.today_signals || 0;
@@ -3036,11 +3036,11 @@ function getHistFiltered() {
 
 function getSymbolTier(symbol, explicitTier) {
   if (explicitTier && explicitTier.trim() !== '') {
-    return explicitTier.replace(/[👑⚡🏛🤖🧪]/g, '').trim();
+    return explicitTier.replace(/[👑🏆💎🏛🧪🚀⚡🤖]/g, '').trim();
   }
   for (const [k, tier] of Object.entries(COIN_TIERS_MAP)) {
     if (tier.coins && tier.coins.includes(symbol)) {
-      return (tier.label || k).replace(/[👑⚡🏛🤖🧪]/g, '').trim();
+      return (tier.label || k).replace(/[👑🏆💎🏛🧪🚀⚡🤖]/g, '').trim();
     }
   }
   return '—';

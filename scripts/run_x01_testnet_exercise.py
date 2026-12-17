@@ -540,6 +540,69 @@ def _get_ref_price(client: Any, sym: str) -> tuple[float, float, float, float]:
     return ref_price, best_bid, best_ask, spread_pct
 
 
+def _get_mark_and_bounds(client: Any, sym: str) -> tuple[float, float, float]:
+    """Best-effort read of live Deribit mark_price and [min_price, max_price] bounds."""
+    mark_px = 0.0
+    min_px = 0.0
+    max_px = 0.0
+    try:
+        if hasattr(client, "_get") and hasattr(client, "get_instrument_name"):
+            inst_name = client.get_instrument_name(sym)
+            tk = client._get("/public/ticker", {"instrument_name": inst_name})
+            if isinstance(tk, Mapping):
+                mark_px = float(tk.get("mark_price") or tk.get("index_price") or 0.0)
+                min_px = float(tk.get("min_price") or 0.0)
+                max_px = float(tk.get("max_price") or 0.0)
+    except Exception:
+        pass
+    if mark_px <= 0.0 and hasattr(client, "get_mark_price"):
+        try:
+            mark_px = float(client.get_mark_price(sym) or 0.0)
+        except Exception:
+            mark_px = 0.0
+    return mark_px, min_px, max_px
+
+
+def _book_is_healthy_for_mark(
+    client: Any, sym: str, ref_price: float, best_bid: float, best_ask: float, spread_pct: float
+) -> bool:
+    """Reject thin Testnet books that are wide, detached from mark, or near exchange price collars."""
+    if ref_price <= 0.0 or spread_pct < 0.0 or spread_pct > 0.0018:
+        return False
+    mark_px, min_px, max_px = _get_mark_and_bounds(client, sym)
+    if mark_px > 0.0:
+        if best_ask > 0.0 and abs(best_ask - mark_px) / mark_px > 0.008:
+            return False
+        if best_bid > 0.0 and abs(best_bid - mark_px) / mark_px > 0.008:
+            return False
+    if max_px > 0.0 and best_ask > 0.0 and best_ask * 1.003 >= max_px:
+        return False
+    if min_px > 0.0 and best_bid > 0.0 and best_bid * 0.997 <= min_px:
+        return False
+    return True
+
+
+def _clamp_stop_trigger_to_mark(client: Any, sym: str, side: str, candidate_stop: float) -> float:
+    """Keep protective stop_market trigger strictly on the valid side of live mark_price."""
+    mark_px, _, _ = _get_mark_and_bounds(client, sym)
+    px = float(candidate_stop)
+    if mark_px > 0.0:
+        tick = float(client.get_tick_size(sym)) if hasattr(client, "get_tick_size") else 0.5
+        buf = max(2.0 * tick, mark_px * 0.0015)
+        if str(side).upper() == "BUY":
+            px = min(px, mark_px - buf)
+        else:
+            px = max(px, mark_px + buf)
+    rounded = float(client.round_price(sym, px)) if hasattr(client, "round_price") else round(px, 4)
+    if mark_px > 0.0:
+        tick = float(client.get_tick_size(sym)) if hasattr(client, "get_tick_size") else 0.5
+        if str(side).upper() == "BUY" and rounded >= mark_px:
+            rounded = float(client.round_price(sym, mark_px - max(2.0 * tick, mark_px * 0.0015))) if hasattr(client, "round_price") else round(mark_px * 0.9985, 4)
+        elif str(side).upper() == "SELL" and rounded <= mark_px:
+            rounded = float(client.round_price(sym, mark_px + max(2.0 * tick, mark_px * 0.0015))) if hasattr(client, "round_price") else round(mark_px * 1.0015, 4)
+    return rounded
+
+
 class _DirectTestnetHelper:
     """Thin wrapper over an authenticated DeribitClient._post_direct for test-only cleanup and dual-leg steps."""
 
@@ -971,12 +1034,12 @@ def execute_x01_live_cycle(
             inst = client.get_instrument_name(sym) if hasattr(client, "get_instrument_name") else inst
 
     ref_price, best_bid, best_ask, spread_pct_val = _get_ref_price(client, sym)
-    if spread_pct_val > 0.0018:
-        for fallback_inst in ("BTC_USDC-PERPETUAL", "ETH_USDC-PERPETUAL", "SOL_USDC-PERPETUAL"):
+    if not _book_is_healthy_for_mark(client, sym, ref_price, best_bid, best_ask, spread_pct_val):
+        for fallback_inst in ("ETH_USDC-PERPETUAL", "SOL_USDC-PERPETUAL", "BTC_USDC-PERPETUAL"):
             fb_sym = _resolve_x01_symbol_map_key(fallback_inst)
             if fb_sym and fb_sym != sym:
                 fb_ref, fb_bid, fb_ask, fb_sp = _get_ref_price(client, fb_sym)
-                if 0.0 <= fb_sp <= 0.0018 and fb_ref > 0.0:
+                if _book_is_healthy_for_mark(client, fb_sym, fb_ref, fb_bid, fb_ask, fb_sp):
                     sym, inst = fb_sym, fallback_inst
                     ref_price, best_bid, best_ask, spread_pct_val = fb_ref, fb_bid, fb_ask, fb_sp
                     break
@@ -1259,12 +1322,40 @@ def execute_x01_live_cycle(
         else:
             stop_mult = 0.97 if side == "BUY" else 1.03
         raw_stop = anchor_price * stop_mult
-        safe_stop = float(client.round_price(sym, raw_stop)) if hasattr(client, "round_price") else round(raw_stop, 4)
+        safe_stop = _clamp_stop_trigger_to_mark(client, sym, side, raw_stop)
         if safe_stop == anchor_price:
             tick = float(client.get_tick_size(sym)) if hasattr(client, "get_tick_size") else 0.5
-            safe_stop = anchor_price - tick if side == "BUY" else anchor_price + tick
+            safe_stop = _clamp_stop_trigger_to_mark(
+                client, sym, side, anchor_price - tick if side == "BUY" else anchor_price + tick
+            )
 
-        sl_res = client.place_stop_loss(sym, exit_side, filled_qty, safe_stop, client_label=sl_label)
+        try:
+            sl_res = client.place_stop_loss(sym, exit_side, filled_qty, safe_stop, client_label=sl_label)
+        except Exception as sl_exc:
+            msg_low = str(sl_exc).lower()
+            if "10034" in msg_low or "trigger_price_too_high" in msg_low or "trigger_price_too_low" in msg_low:
+                retry_stop = _clamp_stop_trigger_to_mark(client, sym, side, safe_stop)
+                try:
+                    sl_res = client.place_stop_loss(
+                        sym, exit_side, filled_qty, retry_stop, client_label=f"{sl_label[:61]}_r1"
+                    )
+                    safe_stop = retry_stop
+                except Exception:
+                    try:
+                        _safe_reduce_only_exit(
+                            client, sym, inst, exit_side, filled_qty, client_label=exit_label, cycle_index=cycle_index
+                        )
+                    except Exception:
+                        pass
+                    raise
+            else:
+                try:
+                    _safe_reduce_only_exit(
+                        client, sym, inst, exit_side, filled_qty, client_label=exit_label, cycle_index=cycle_index
+                    )
+                except Exception:
+                    pass
+                raise
         sl_order = (sl_res or {}).get("order", sl_res) if isinstance(sl_res, dict) else {}
         sl_id = str((sl_order or {}).get("order_id") or "")
         executed_events.append({
@@ -1414,7 +1505,7 @@ def execute_x01_live_cycle(
                         cur_ref, _, _, _ = _get_ref_price(client, sym)
                         ref_p = float(cur_ref or anchor_price)
                         tight_px = ref_p * (1.002 if exit_side == "BUY" else 0.998)
-                        tight_stop = float(client.round_price(sym, tight_px)) if hasattr(client, "round_price") else round(tight_px, 4)
+                        tight_stop = _clamp_stop_trigger_to_mark(client, sym, side, tight_px)
                         if tight_stop != safe_stop:
                             client.edit_stop_loss_trigger(sl_id, tight_stop, sym, client_label=sl_label)
                             time.sleep(2.0)

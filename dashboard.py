@@ -326,8 +326,8 @@ def get_live_config():
         import config
         importlib.reload(config)
         return {
-            "symbols": getattr(config, "SYMBOLS", []),
-            "coin_tiers": getattr(config, "COIN_TIERS", {}),
+            "symbols": getattr(config, "DERIBIT_SYMBOLS", getattr(config, "SYMBOLS", [])),
+            "coin_tiers": getattr(config, "DERIBIT_COIN_TIERS", getattr(config, "COIN_TIERS", {})),
             "features": getattr(config, "FEATURES", []),
             "execution_mode": getattr(config, "EXECUTION_MODE", "PREDICT_ONLY"),
             "min_confidence": float(getattr(config, "MIN_CONFIDENCE", 45.0)),
@@ -1565,12 +1565,13 @@ def api_reject_proposal(proposal_id):
 @app.route("/api/market")
 def api_market():
     cfg = get_live_config()
+    sym_set = set(cfg["symbols"])
     prices = {}
     try:
         r = requests.get("https://data-api.binance.vision/api/v3/ticker/24hr", timeout=5)
         if r.ok:
             for item in r.json():
-                if item["symbol"] in cfg["symbols"]:
+                if item["symbol"] in sym_set:
                     prices[item["symbol"]] = {
                         "lastPrice": float(item.get("lastPrice", 0)),
                         "priceChangePercent": float(item.get("priceChangePercent", 0)),
@@ -1580,6 +1581,31 @@ def api_market():
                         "count": int(item.get("count", 0)),
                     }
     except Exception: pass
+    missing_syms = [s for s in cfg["symbols"] if s not in prices]
+    if missing_syms:
+        try:
+            from deribit_client import SYMBOL_MAP
+            inst_to_sym = {v["instrument"]: k for k, v in SYMBOL_MAP.items() if k in missing_syms}
+            dr = requests.get(
+                "https://www.deribit.com/api/v2/public/get_book_summary_by_currency",
+                params={"currency": "USDC", "kind": "future"},
+                timeout=6,
+            )
+            if dr.ok:
+                for row in (dr.json().get("result") or []):
+                    sym = inst_to_sym.get(str(row.get("instrument_name") or ""))
+                    if not sym:
+                        continue
+                    last_px = float(row.get("last") or row.get("mark_price") or 0.0)
+                    prices[sym] = {
+                        "lastPrice": last_px,
+                        "priceChangePercent": float(row.get("price_change") or 0.0),
+                        "quoteVolume": float(row.get("volume_usd") or row.get("volume_notional") or 0.0),
+                        "highPrice": float(row.get("high") or last_px),
+                        "lowPrice": float(row.get("low") or last_px),
+                        "count": 0,
+                    }
+        except Exception: pass
     return jsonify(prices)
 
 @app.route("/api/btc_atr")

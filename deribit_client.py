@@ -114,6 +114,12 @@ SYMBOL_MAP = {
     "HBARUSDT":  {"instrument": "HBAR_USDC-PERPETUAL",  "currency": "USDC", "min_amount": 1.0,    "max_amount": 500000, "tick_size": 0.00001},
     "CRVUSDT":   {"instrument": "CRV_USDC-PERPETUAL",   "currency": "USDC", "min_amount": 1.0,    "max_amount": 100000, "tick_size": 0.0001},
     "FILUSDT":   {"instrument": "FIL_USDC-PERPETUAL",   "currency": "USDC", "min_amount": 0.1,    "max_amount": 10000,  "tick_size": 0.001},
+    "HYPEUSDT":  {"instrument": "HYPE_USDC-PERPETUAL",  "currency": "USDC", "min_amount": 0.01,   "max_amount": 10000,  "tick_size": 0.001},
+    "FETUSDT":   {"instrument": "FET_USDC-PERPETUAL",   "currency": "USDC", "min_amount": 0.1,    "max_amount": 500000, "tick_size": 0.00001},
+    "WLDUSDT":   {"instrument": "WLD_USDC-PERPETUAL",   "currency": "USDC", "min_amount": 0.01,   "max_amount": 500000, "tick_size": 0.00005},
+    "RENDERUSDT":{"instrument": "RENDER_USDC-PERPETUAL","currency": "USDC", "min_amount": 0.1,    "max_amount": 100000, "tick_size": 0.0001},
+    "ETCUSDT":   {"instrument": "ETC_USDC-PERPETUAL",   "currency": "USDC", "min_amount": 0.01,   "max_amount": 50000,  "tick_size": 0.001},
+    "JUPUSDT":   {"instrument": "JUP_USDC-PERPETUAL",   "currency": "USDC", "min_amount": 0.1,    "max_amount": 500000, "tick_size": 0.00001},
 }
 
 TRADEABLE_SYMBOLS: list = []

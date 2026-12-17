@@ -72,8 +72,20 @@ TIER_NEW_VERIFIED = [
     # "PAXGUSDT",   # 🔒 Gold Peg
 ]
 
-# Active Universe (26 Pairs with High Liquidity + Sizing Fit)
+# Active Canonical Archive Universe (26 Pairs — kept aligned with data/historical/*.parquet)
 SYMBOLS = TIER_BIG3 + TIER_PROVEN + TIER_MICRO_GEMS + TIER_MAJORS_ALTS + TIER_NEW_VERIFIED
+
+# Deribit Mainnet + Testnet Open Expansion (HYPEUSDT >= 180d live-eligible now; others pre-tracked)
+TIER_DERIBIT_EXPANSION = [
+    "HYPEUSDT",   # Deribit Min Lot: 0.01 HYPE (187d+ Mainnet, Top-4 Vol, Testnet open)
+    "FETUSDT",    # Deribit Min Lot: 0.1 FET   (Mainnet + Testnet open; auto-unlocks at 180d)
+    "WLDUSDT",    # Deribit Min Lot: 0.01 WLD  (Mainnet + Testnet open; auto-unlocks at 180d)
+    "RENDERUSDT", # Deribit Min Lot: 0.1 RENDER(Mainnet + Testnet open; auto-unlocks at 180d)
+    "ETCUSDT",    # Deribit Min Lot: 0.01 ETC  (Mainnet + Testnet open; auto-unlocks at 180d)
+    "JUPUSDT",    # Deribit Min Lot: 0.1 JUP   (Mainnet + Testnet open; auto-unlocks at 180d)
+]
+
+DERIBIT_SYMBOLS = SYMBOLS + TIER_DERIBIT_EXPANSION
 
 COIN_TIERS = {
     "big3":         {"label": "👑 Majors",                  "coins": TIER_BIG3},
@@ -83,8 +95,13 @@ COIN_TIERS = {
     "new_verified": {"label": "🧪 Verified Regime Additions","coins": TIER_NEW_VERIFIED},
 }
 
+DERIBIT_COIN_TIERS = {
+    **COIN_TIERS,
+    "deribit_expansion": {"label": "🚀 Deribit Expansion", "coins": TIER_DERIBIT_EXPANSION},
+}
+
 def get_tier(symbol: str) -> str:
-    for t in COIN_TIERS.values():
+    for t in DERIBIT_COIN_TIERS.values():
         if symbol in t["coins"]:
             return t["label"]
     return "Unknown"
