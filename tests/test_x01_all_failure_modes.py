@@ -4,8 +4,12 @@ from __future__ import annotations
 import pytest
 
 from scripts.run_x01_testnet_exercise import (
+    _book_is_healthy_for_mark,
+    _clamp_stop_trigger_to_mark,
     _heal_stale_protected_parents_if_flat,
     _safe_reduce_only_exit,
+    execute_x01_live_cycle,
+    reconcile_and_flatten_x01_account,
 )
 
 
@@ -88,3 +92,150 @@ def test_heal_stale_protected_parents_is_fail_closed_and_x01_only() -> None:
     healed = _heal_stale_protected_parents_if_flat(StubClient(), None, StubLedger(), "deribit_testnet_x01", lane="X01")
     assert [h["intent_id"] for h in healed] == ["btc-stale"]
     assert len(marked) == 1
+
+
+def test_reconcile_and_flatten_falls_back_when_ioc_returns_empty_due_to_spread() -> None:
+    calls: list[tuple[str, str, str, float]] = []
+
+    class WideSpreadClient:
+        def __init__(self) -> None:
+            self.flat = False
+
+        def get_all_open_orders(self):
+            return []
+
+        def get_positions(self):
+            return [] if self.flat else [{"instrument_name": "XRP_USDC-PERPETUAL", "size": 20.0}]
+
+        def position_size_from_record(self, rec):
+            return float(rec.get("size") or 0.0)
+
+        def get_instrument_name(self, sym):
+            return "XRP_USDC-PERPETUAL"
+
+        def place_market_order(self, sym, side, qty, reduce_only=False, client_label=None):
+            calls.append(("ioc", sym, side, qty))
+            return {}
+
+        def _post_direct(self, method, body):
+            calls.append(("raw", body["instrument_name"], method, body["amount"]))
+            self.flat = True
+            return {"order": {"order_id": "raw_1", "order_state": "filled", "filled_amount": body["amount"]}}
+
+    out = reconcile_and_flatten_x01_account(WideSpreadClient(), cycle_index=123)
+    assert out["cleanup_used_raw_fallback"] is True
+    assert out["testnet_positions_count"] == 0
+    assert calls[0][0] == "ioc"
+    assert calls[1][0] == "raw"
+
+
+def test_safe_reduce_only_exit_prefers_ioc_on_full_client_before_market_order() -> None:
+    called: list[str] = []
+
+    class FullClient:
+        def get_positions(self):
+            return [{"instrument_name": "ETH_USDC-PERPETUAL", "size": 0.01}]
+
+        def get_order_book_spread(self, sym):
+            return {"best_bid": 2000.0, "best_ask": 2001.0, "spread_pct": 0.0005}
+
+        def place_market_order(self, sym, side, qty, reduce_only=False, client_label=None):
+            called.append("ioc")
+            return {"order": {"order_id": "ioc_1", "order_state": "filled", "filled_amount": qty}}
+
+        def place_reduce_only_market_order(self, *args, **kwargs):
+            called.append("mkt")
+            raise AssertionError("Should not invoke raw market order when IOC exit fills cleanly")
+
+    res = _safe_reduce_only_exit(
+        FullClient(), "ETH", "ETH_USDC-PERPETUAL", "SELL", 0.01, client_label="x01_ex", cycle_index=4
+    )
+    assert called == ["ioc"]
+    assert res["order"]["order_id"] == "ioc_1"
+
+
+def test_clamp_stop_trigger_widen_on_retry_and_collar_margin() -> None:
+    class BandClient:
+        def get_instrument_name(self, sym):
+            return "BTC_USDC-PERPETUAL"
+
+        def get_tick_size(self, sym):
+            return 0.5
+
+        def round_price(self, sym, px):
+            return round(px * 2.0) / 2.0
+
+        def _get(self, path, params):
+            return {"mark_price": 45000.0, "min_price": 42000.0, "max_price": 47500.0}
+
+    c = BandClient()
+    # Within 1% of max_price (47500 * 0.99 = 47025) must be rejected to prevent 10007 price_too_high
+    assert _book_is_healthy_for_mark(c, "BTCUSDT", 45100.0, 45090.0, 47100.0, 0.001) is False
+    tight = _clamp_stop_trigger_to_mark(c, "BTCUSDT", "BUY", 45050.0, buffer_pct=0.0015)
+    wider = _clamp_stop_trigger_to_mark(c, "BTCUSDT", "BUY", 45050.0, buffer_pct=0.020)
+    assert wider < tight < 45000.0
+
+
+def test_execute_x01_live_cycle_widens_stop_on_10034_retry() -> None:
+    attempts: list[float] = []
+
+    class Retry10034Client:
+        def get_positions(self):
+            return []
+
+        def get_all_open_orders(self):
+            return []
+
+        def get_instrument_info(self, sym):
+            return {"is_active": True}
+
+        def get_instrument_name(self, sym):
+            return "ETH_USDC-PERPETUAL"
+
+        def get_order_book_spread(self, sym):
+            return {"best_bid": 1999.5, "best_ask": 2000.5, "spread_pct": 0.0005}
+
+        def _get(self, path, params):
+            return {"mark_price": 2000.0, "min_price": 1500.0, "max_price": 2500.0}
+
+        def get_min_trade_amount(self, sym):
+            return 0.001
+
+        def get_tick_size(self, sym):
+            return 0.05
+
+        def round_price(self, sym, px):
+            return round(float(px), 2)
+
+        def place_market_order(self, sym, side, qty, reduce_only=False, client_label=None):
+            return {"order": {"order_id": f"m_{side}", "order_state": "filled", "filled_amount": qty, "average_price": 2000.0}}
+
+        def place_stop_loss(self, sym, side, qty, stop_price, client_label=None):
+            attempts.append(float(stop_price))
+            if len(attempts) == 1:
+                raise RuntimeError("Deribit RPC private/sell failed (code=10034): trigger_price_too_high")
+            return {"order": {"order_id": "sl_r1", "order_state": "untriggered", "trigger_price": stop_price}}
+
+        def get_order(self, oid):
+            return {"order_id": oid, "order_state": "untriggered"}
+
+        def cancel_order(self, oid):
+            return {"result": "cancelled"}
+
+    res = execute_x01_live_cycle(
+        Retry10034Client(),
+        [{
+            "action_type": "ENTRY_BRACKET",
+            "client_order_id": "x01_77_retry",
+            "instrument_name": "ETH_USDC-PERPETUAL",
+            "side": "BUY",
+            "max_notional_usdc": "25",
+        }],
+        chaos_mode="NONE",
+        cycle_index=77,
+        exercise_path="NATIVE_STOP_TRIGGER",
+        native_wait_seconds=1,
+    )
+    assert len(attempts) == 2
+    assert attempts[1] < attempts[0]
+    assert res["stop_breaches"] == []

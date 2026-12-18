@@ -888,13 +888,26 @@ def execute_f10_cycle(
                 except Exception as exc:
                     # Emergency flatten on unprotected fill using gateway-recognized emg_flat_f10_ prefix
                     flat_lbl = f"emg_flat_f10_{short_sym}_{uid_tag}"[:64]
-                    if hasattr(client, "place_reduce_only_market_order"):
-                        client.place_reduce_only_market_order(cand.symbol, close_side, filled_qty, client_label=flat_lbl)
-                    else:
-                        client.place_market_order(cand.symbol, close_side, filled_qty, reduce_only=True, client_label=flat_lbl)
-                    _set_halt_row(ledger, reason=f"UNPROTECTED_FILL_EMERGENCY_FLATTEN:{type(exc).__name__}", drawdown_r=dd_r, drawdown_pct=dd_pct, now_ts=now_ts)
+                    _set_halt_row(
+                        ledger,
+                        reason=f"UNPROTECTED_FILL_EMERGENCY_FLATTEN:{type(exc).__name__}",
+                        drawdown_r=dd_r,
+                        drawdown_pct=dd_pct,
+                        now_ts=now_ts,
+                    )
                     halted = True
                     halt_reason = f"UNPROTECTED_FILL_EMERGENCY_FLATTEN:{type(exc).__name__}"
+                    try:
+                        if hasattr(client, "place_reduce_only_market_order"):
+                            client.place_reduce_only_market_order(cand.symbol, close_side, filled_qty, client_label=flat_lbl)
+                        else:
+                            client.place_market_order(cand.symbol, close_side, filled_qty, reduce_only=True, client_label=flat_lbl)
+                    except Exception:
+                        if hasattr(client, "place_market_order"):
+                            try:
+                                client.place_market_order(cand.symbol, close_side, filled_qty, reduce_only=True, client_label=f"{flat_lbl[:59]}_ioc")
+                            except Exception:
+                                pass
                     live_actions.append({"symbol": cand.symbol, "status": "EMERGENCY_FLATTENED_AND_HALTED"})
                     break
 
@@ -1007,19 +1020,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         client = None
         if args.mode == "live-testnet":
             creds = validate_deribit_testnet_mutation_environment()
-            gateway = create_deribit_execution_gateway(
-                ledger,
-                CircuitBreaker(),
-                account_id=F10_ACCOUNT_ID,
-                owner_id=owner_id,
-                close_ledger=False,
-            )
             client = DeribitClient(
                 creds.client_id,
                 creds.client_secret,
                 testnet=True,
                 auth_scope="trade:read_write account:read",
                 allow_mutations=True,
+            )
+            gateway = create_deribit_execution_gateway(
+                ledger,
+                client._get_order_breaker(),
+                account_id=F10_ACCOUNT_ID,
+                owner_id=owner_id,
+                close_ledger=False,
             )
             client.bind_execution_gateway(gateway)
 
