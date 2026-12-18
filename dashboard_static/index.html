@@ -2304,20 +2304,136 @@ async function fetchF10Telemetry() {
     ).join('') : 'No F10 shadow positions yet.';
   }
 
+function buildF10OpenTradeCard(t, isShadow) {
+  const isBuy = String(t.signal || 'BUY').toUpperCase() === 'BUY';
+  const entry = parseFloat(t.entry || 0);
+  const live = parseFloat(t.live_price || entry || 0);
+  const sl = parseFloat(t.stop || 0);
+  const initSl = parseFloat(t.initial_stop || sl || 0);
+  const tp1 = parseFloat(t.tp1 || 0);
+  const tp2 = parseFloat(t.tp2 || 0);
+  const dec = (Math.max(entry, live, 1)) < 10 ? 4 : 2;
+  const fmtPx = (v) => (v != null && isFinite(v) && v > 0) ? ('$' + Number(v).toFixed(dec)) : '—';
+
+  const pnlPct = parseFloat(t.pnl_pct ?? (entry > 0 ? ((isBuy ? (live - entry) : (entry - live)) / entry * 100) : 0));
+  const pnlR = isShadow ? parseFloat(t.unrealised_r ?? t.unrealised ?? 0) : parseFloat(t.unrealised ?? 0);
+  const isPos = pnlR >= 0;
+  const pnlCol = isPos ? 'var(--green)' : 'var(--red)';
+  const sigCol = isBuy ? 'var(--green)' : 'var(--red)';
+
+  const norm = v => isBuy ? v : (2 * entry - v);
+  let barHtml = '';
+  if (entry > 0 && sl > 0) {
+    const nEntry = norm(entry);
+    const nSl = norm(sl);
+    const nLive = norm(live);
+    const refTp1 = tp1 > 0 ? norm(tp1) : (nEntry + Math.abs(nEntry - nSl));
+    const refTp2 = tp2 > 0 ? norm(tp2) : (nEntry + 2 * Math.abs(nEntry - nSl));
+    const slTrailedInProfit = isBuy ? (sl >= entry) : (sl <= entry);
+    const beyondSl = isBuy ? (live < sl) : (live > sl);
+    const inProfit = isBuy ? (live >= entry) : (live <= entry);
+    const dotColor = beyondSl ? 'var(--red)' : inProfit ? 'var(--green)' : 'var(--amber)';
+
+    const riskDist = Math.max(entry * 0.002, Math.abs(nEntry - nSl));
+    const rewardDist = Math.max(riskDist, Math.abs(refTp2 - nEntry));
+    const displayLow = Math.min(nEntry - Math.max(riskDist, rewardDist * 0.3), nLive, nSl);
+    const displayHigh = Math.max(refTp2 + rewardDist * 0.15, nLive);
+    const displayRange = Math.max(0.0001, displayHigh - displayLow);
+    const toPct = v => Math.min(98, Math.max(2, (v - displayLow) / displayRange * 100));
+
+    const slPct = toPct(nSl);
+    const entryPct = toPct(nEntry);
+    const tp1Pct = toPct(refTp1);
+    const tp2Pct = toPct(refTp2);
+    const dotPct = toPct(nLive);
+    const rewardWidth = Math.max(0, tp1Pct - entryPct);
+    const targetWidth = Math.max(0, tp2Pct - tp1Pct);
+    const distSlPct = live > 0 ? (Math.abs(live - sl) / live * 100) : 0;
+    const pctStr = (pnlPct >= 0 ? '+' : '') + pnlPct.toFixed(2) + '%';
+    const rBadge = isShadow ? ` · ${pnlR >= 0 ? '+' : ''}${pnlR.toFixed(2)}R` : '';
+    const stageLabel = !t.has_live_quote
+      ? '⏳ Using stored entry/candle mark (awaiting live quote)'
+      : slTrailedInProfit
+        ? `🔒 Profit Locked (Trailing SL beyond Entry · ${pctStr}${rBadge})`
+        : beyondSl
+          ? `🛑 Beyond Trailing SL (${pctStr}${rBadge})`
+          : inProfit
+            ? `▲ In profit (${pctStr}${rBadge}) · SL ${distSlPct.toFixed(2)}% away`
+            : `▼ Drawdown (${pctStr}${rBadge}) · SL ${distSlPct.toFixed(2)}% away`;
+
+    barHtml = `
+      <div style="font-size:10px;color:var(--text3);margin-bottom:8px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;">
+        <span style="color:${dotColor};font-weight:700">${paperEsc(stageLabel)}</span>
+        <span style="font-family:var(--mono);color:var(--cyan);font-weight:600">Live: ${fmtPx(live)}</span>
+      </div>
+      <div style="position:relative;height:8px;border-radius:4px;background:var(--bg4);margin-bottom:4px;overflow:visible">
+        <div style="position:absolute;left:0%;top:0;height:100%;width:${entryPct.toFixed(2)}%;background:rgba(244,63,94,0.2);border-radius:4px 0 0 4px"></div>
+        <div style="position:absolute;left:${entryPct.toFixed(2)}%;top:0;height:100%;width:${rewardWidth.toFixed(2)}%;background:rgba(59,130,246,0.25)"></div>
+        <div style="position:absolute;left:${tp1Pct.toFixed(2)}%;top:0;height:100%;width:${targetWidth.toFixed(2)}%;background:rgba(16,185,129,0.25);border-radius:0 4px 4px 0"></div>
+        <div style="position:absolute;left:${slPct.toFixed(2)}%;top:-4px;bottom:-4px;width:2px;background:${slTrailedInProfit ? 'var(--green)' : 'var(--red)'};border-radius:1px;z-index:3"></div>
+        <div style="position:absolute;left:${entryPct.toFixed(2)}%;top:-4px;bottom:-4px;width:2px;background:var(--text3);border-radius:1px;z-index:2"></div>
+        <div style="position:absolute;left:${tp1Pct.toFixed(2)}%;top:-4px;bottom:-4px;width:2px;background:var(--blue);border-radius:1px;z-index:2"></div>
+        <div style="position:absolute;left:${tp2Pct.toFixed(2)}%;top:-4px;bottom:-4px;width:2px;background:var(--green);border-radius:1px;z-index:2"></div>
+        <div style="position:absolute;top:50%;left:${dotPct.toFixed(2)}%;transform:translate(-50%,-50%);width:12px;height:12px;border-radius:50%;background:${dotColor};border:2px solid var(--bg2);box-shadow:0 0 8px ${dotColor};z-index:10;transition:left 0.5s ease;"></div>
+      </div>
+      <div style="position:relative;height:22px;margin-top:4px;font-family:var(--mono);overflow:visible">
+        <span style="position:absolute;left:${slPct.toFixed(2)}%;transform:translateX(-50%);top:0;font-size:9px;color:${slTrailedInProfit ? 'var(--green)' : 'var(--red)'};white-space:nowrap;font-weight:700">${slTrailedInProfit ? 'Trail SL🔒' : 'Trail SL'}</span>
+        <span style="position:absolute;left:${entryPct.toFixed(2)}%;transform:translateX(-50%);top:11px;font-size:9px;color:var(--text3);white-space:nowrap">Entry</span>
+        <span style="position:absolute;left:${tp1Pct.toFixed(2)}%;transform:translateX(-50%);top:0;font-size:9px;color:var(--blue);white-space:nowrap;font-weight:700">+1R</span>
+        <span style="position:absolute;left:${tp2Pct.toFixed(2)}%;transform:translateX(-50%);top:11px;font-size:9px;color:var(--green);white-space:nowrap;font-weight:700">+2R</span>
+      </div>`;
+  } else {
+    barHtml = `<div style="font-size:10px;color:var(--text3);padding:4px 0;">Entry: ${fmtPx(entry)} · Live: ${fmtPx(live)} · Protection: ${paperEsc(t.protection_state || 'ATR Trailing SL')}</div>`;
+  }
+
+  const pnlRight = isShadow
+    ? `<div style="font-size:14px;letter-spacing:-0.3px;">${pnlR >= 0 ? '+' : ''}${pnlR.toFixed(3)} R</div><div style="font-size:10px;opacity:0.85;">(${pnlPct >= 0 ? '+' : ''}${pnlPct.toFixed(2)}% · fund ${(t.accrued_funding_r || 0) >= 0 ? '+' : ''}${Number(t.accrued_funding_r || 0).toFixed(3)}R)</div>`
+    : `<div style="font-size:14px;letter-spacing:-0.3px;">${pnlR >= 0 ? '+' : ''}$${Math.abs(pnlR).toFixed(4)}</div><div style="font-size:10px;opacity:0.85;">(${pnlPct >= 0 ? '+' : ''}${pnlPct.toFixed(2)}%)</div>`;
+
+  return `
+  <div class="trade-card ${isBuy ? 'buy' : 'sell'}" style="margin-bottom:10px;">
+    <div class="tc-top">
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+        <span class="tc-sym">${paperEsc(String(t.symbol || '').replace('USDT', ''))}<span style="font-size:11px;color:var(--text3)">/USDT</span></span>
+        <span class="dir-tag ${isBuy ? 'buy' : 'sell'}">${paperEsc(t.signal)}</span>
+        <span class="tag" style="background:rgba(16,185,129,0.16);color:#6ee7b7;border:1px solid rgba(16,185,129,0.35);">OPEN</span>
+        <span style="font-size:10px;color:var(--text3);font-family:var(--mono);">${paperEsc(t.lane_badge || t.client_label || '')}</span>
+      </div>
+      <div style="text-align:right;font-family:var(--mono);font-weight:bold;color:${pnlCol};">
+        ${pnlRight}
+      </div>
+    </div>
+    <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(95px, 1fr));gap:8px;margin:10px 0 8px;">
+      <div class="price-box"><div class="price-lbl">Entry</div><div class="price-val entry">${fmtPx(entry)}</div></div>
+      <div class="price-box"><div class="price-lbl">Live Price</div><div class="price-val live" style="color:${pnlCol}">${fmtPx(live)}</div></div>
+      <div class="price-box"><div class="price-lbl">Trailing SL</div><div class="price-val sl">${fmtPx(sl)}</div></div>
+      <div class="price-box"><div class="price-lbl">${isShadow ? '+1R Ref (Trail)' : 'Protection'}</div><div class="price-val tp">${isShadow ? fmtPx(tp1) : paperEsc(t.protection_state || '—')}</div></div>
+      <div class="price-box"><div class="price-lbl">${isShadow ? 'Weight' : 'Qty'}</div><div class="price-val">${paperEsc(t.qty ?? 1)}</div></div>
+    </div>
+    <div style="margin:8px 0 6px;">${barHtml}</div>
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-top:6px;font-size:10px;color:var(--text3);font-family:var(--mono);">
+      <span>Opened: ${paperEsc(t.opened_at || '—')}${initSl > 0 && sl !== initSl ? ` · Init SL: ${fmtPx(initSl)}` : ''}</span>
+      <span>${isShadow ? 'Exit Rule: ATR 3.0× Trail (No fixed TP)' : `Order: ${paperEsc(t.protective_order_id || t.client_label || '—')}`}</span>
+    </div>
+  </div>`;
+}
+
   const lt = document.getElementById('f10LiveTradesTable');
   if (lt) {
-    const allLive = lo.map(x => ({ ...x, _status: 'OPEN' })).concat(lh.map(x => ({ ...x, _status: x.close_reason || 'CLOSED' })));
-    lt.innerHTML = allLive.length ? allLive.slice(0, 30).map(t =>
-      `<div style="padding:6px 0;border-bottom:1px solid var(--border);"><b>${paperEsc(t._status)}</b> · ${paperEsc(t.symbol)} ${paperEsc(t.signal)} qty=${paperEsc(t.qty)} entry=${paperEsc(t.entry)} · label=${paperEsc(t.client_label)} · ${paperEsc(t.opened_at)}</div>`
-    ).join('') : 'No F10 live Testnet trades yet.';
+    const liveOpenHtml = lo.map(t => buildF10OpenTradeCard(t, false)).join('');
+    const liveHistHtml = lh.length ? `<div style="margin-top:8px;">${lh.slice(0, 30).map(t =>
+      `<div style="padding:6px 0;border-bottom:1px solid var(--border);"><span class="tag" style="background:rgba(16,185,129,0.16);color:#6ee7b7;">CLOSED · ${paperEsc(t.close_reason || 'SETTLED')}</span> · <b>${paperEsc(t.symbol)}</b> ${paperEsc(t.signal)} qty=${paperEsc(t.qty)} entry=${paperEsc(t.entry)} close=${paperEsc(t.close_price ?? t.close)} · ${paperEsc(t.closed_at || t.opened_at)}</div>`
+    ).join('')}</div>` : '';
+    lt.innerHTML = (liveOpenHtml + liveHistHtml) || 'No F10 live Testnet trades yet.';
   }
 
   const st = document.getElementById('f10ShadowPositionsTable');
   if (st) {
-    const allSh = so.map(x => ({ ...x, _kind: 'OPEN' })).concat(sh.slice(0, 20).map(x => ({ ...x, _kind: 'CLOSED' })));
-    st.innerHTML = allSh.length ? allSh.map(p =>
-      `<div style="padding:6px 0;border-bottom:1px solid var(--border);"><b>${paperEsc(p._kind)}</b> · ${paperEsc(p.lane_badge)} · ${paperEsc(p.symbol)} ${paperEsc(p.signal)} entry=${paperEsc(p.entry)} · pnl_R=${paperEsc(p._kind === 'OPEN' ? p.unrealised : p.pnl)} · ${paperEsc(p.opened_at)}</div>`
-    ).join('') : 'No F10 shadow positions logged yet.';
+    const shOpenHtml = so.map(p => buildF10OpenTradeCard(p, true)).join('');
+    const shHistHtml = sh.length ? `<div style="margin-top:10px;"><div style="font-size:10px;color:var(--text3);font-weight:700;margin-bottom:4px;">CLOSED SHADOW HISTORY (${sh.length})</div>${sh.slice(0, 20).map(p =>
+      `<div style="padding:6px 0;border-bottom:1px solid var(--border);"><span class="tag" style="background:rgba(16,185,129,0.16);color:#6ee7b7;">CLOSED</span> · ${paperEsc(p.lane_badge)} · <b>${paperEsc(p.symbol)}</b> ${paperEsc(p.signal)} entry=${paperEsc(p.entry)} close=${paperEsc(p.close_price ?? p.close)} · pnl_R=${paperEsc(p.pnl)} · ${paperEsc(p.closed_at || p.opened_at)}</div>`
+    ).join('')}</div>` : '';
+    st.innerHTML = (shOpenHtml + shHistHtml) || 'No F10 shadow positions logged yet.';
   }
 
   const cft = document.getElementById('f10CounterfactualsTable');
@@ -2374,7 +2490,11 @@ async function fetchOpenTrades() {
   const badge = document.getElementById('openBadge');
   if (badge) badge.textContent = count + ' active';
 
-  const html = tradesArray.length ? tradesArray.map(t => renderTradeCard(t)).join('') :
+  const html = tradesArray.length ? tradesArray.map(t =>
+    String(t.lane || '').startsWith('F10_')
+      ? buildF10OpenTradeCard(t, String(t.lane) === 'F10_SHADOW_BOOK')
+      : renderTradeCard(t)
+  ).join('') :
     '<div class="empty" style="text-align:center;padding:40px;color:var(--text3);"><div style="font-size:36px;margin-bottom:10px;">📭</div><div>No open trades.<br><small>Bot scans every 15 min.</small></div></div>';
 
   ['openTradesBody','openTradesFullBody'].forEach(id => {
@@ -4107,6 +4227,54 @@ window.renderWatchtowerTree = function() {
   const sortOrder = (document.getElementById('wt-sort-order')?.value || 'DESC').toUpperCase();
   const q = (document.getElementById('wt-search')?.value || '').trim().toLowerCase();
 
+  const trackerMap = {};
+  if (Array.isArray(window._wtState.trackedIssues)) {
+    for (const item of window._wtState.trackedIssues) {
+      if (item && item.issue_key) trackerMap[item.issue_key] = item;
+    }
+  }
+  if (window._wtState.latestEye && window._wtState.latestEye.issue_tracker && typeof window._wtState.latestEye.issue_tracker === 'object') {
+    for (const [k, v] of Object.entries(window._wtState.latestEye.issue_tracker)) {
+      if (v && typeof v === 'object') trackerMap[k] = v;
+    }
+  }
+
+  const resolveIssueEntry = (issText, sItem) => {
+    if (sItem && sItem.issue_key && trackerMap[sItem.issue_key]) {
+      return trackerMap[sItem.issue_key];
+    }
+    const low = String(issText || '').toLowerCase();
+    for (const [k, tItem] of Object.entries(trackerMap)) {
+      const keyTail = k.split(':').slice(-1)[0].trim().toLowerCase();
+      if (keyTail && keyTail.length >= 6 && low.includes(keyTail)) {
+        return tItem;
+      }
+    }
+    return null;
+  };
+
+  const evaluateRunStatus = (r) => {
+    const issList = Array.isArray(r.issues) ? r.issues : [];
+    const sList = Array.isArray(r.structured_issues) ? r.structured_issues : [];
+    if (!issList.length && !sList.length) return 'RESOLVED';
+    let matchedAny = false;
+    for (let i = 0; i < issList.length; i++) {
+      const tr = resolveIssueEntry(issList[i], sList[i]);
+      if (tr) {
+        matchedAny = true;
+        if (String(tr.status || '').toUpperCase() !== 'RESOLVED') return 'OPEN';
+      }
+    }
+    for (const s of sList) {
+      if (s && s.issue_key && trackerMap[s.issue_key]) {
+        matchedAny = true;
+        if (String(trackerMap[s.issue_key].status || '').toUpperCase() !== 'RESOLVED') return 'OPEN';
+      }
+    }
+    if (matchedAny) return 'RESOLVED';
+    return String(r.severity || 'OK').toUpperCase() === 'OK' ? 'RESOLVED' : 'OPEN';
+  };
+
   let runs = Array.isArray(window._wtState.runs) ? [...window._wtState.runs] : [];
   if (!runs.length && window._wtState.latestEye && window._wtState.latestEye.verdict) {
     const v = window._wtState.latestEye.verdict;
@@ -4116,6 +4284,7 @@ window.renderWatchtowerTree = function() {
       severity: v.severity || 'PENDING',
       summary: v.summary || '',
       issues: v.issues || [],
+      structured_issues: v.structured_issues || [],
       recommended_action: v.recommended_action || '',
       judge_mode: v.judge_mode || 'n/a',
       agent_a_ledger: t.agent_a_ledger || {},
@@ -4126,6 +4295,8 @@ window.renderWatchtowerTree = function() {
 
   runs = runs.filter(r => {
     const sev = String(r.severity || 'OK').toUpperCase();
+    const runSt = evaluateRunStatus(r);
+    if (statusFilter !== 'ALL' && runSt !== statusFilter) return false;
     if (sevFilter !== 'ALL' && sev !== sevFilter) return false;
     if (q) {
       const hay = JSON.stringify(r).toLowerCase();
@@ -4153,18 +4324,6 @@ window.renderWatchtowerTree = function() {
   const aut = window._wtState.autopsy || {};
   const res = window._wtState.research || {};
   let html = '';
-
-  const trackerMap = {};
-  if (Array.isArray(window._wtState.trackedIssues)) {
-    for (const item of window._wtState.trackedIssues) {
-      if (item && item.issue_key) trackerMap[item.issue_key] = item;
-    }
-  }
-  if (window._wtState.latestEye && window._wtState.latestEye.issue_tracker && typeof window._wtState.latestEye.issue_tracker === 'object') {
-    for (const [k, v] of Object.entries(window._wtState.latestEye.issue_tracker)) {
-      if (v && typeof v === 'object') trackerMap[k] = v;
-    }
-  }
   const rawTracked = Object.values(trackerMap).sort((a, b) => {
     const ao = String(a.status || '').toUpperCase() === 'OPEN' ? 0 : 1;
     const bo = String(b.status || '').toUpperCase() === 'OPEN' ? 0 : 1;
@@ -4266,13 +4425,11 @@ window.renderWatchtowerTree = function() {
 
   let dateIdx = 0;
   for (const [dateKey, dayRuns] of groups.entries()) {
-    const critCount = dayRuns.filter(x => String(x.severity).toUpperCase() === 'CRITICAL').length;
-    const warnCount = dayRuns.filter(x => String(x.severity).toUpperCase() === 'WARN').length;
-    const dayBadge = critCount > 0
-      ? `<span class="wt-pill" style="${window._sevStyle('CRITICAL')}">${critCount} CRITICAL</span>`
-      : (warnCount > 0
-        ? `<span class="wt-pill" style="${window._sevStyle('WARN')}">${warnCount} WARN</span>`
-        : `<span class="wt-pill" style="${window._sevStyle('OK')}">ALL OK</span>`);
+    const openDayRuns = dayRuns.filter(x => evaluateRunStatus(x) === 'OPEN').length;
+    const resolvedDayRuns = dayRuns.length - openDayRuns;
+    const dayBadge = openDayRuns > 0
+      ? `<span class="wt-pill" style="${window._sevStyle('CRITICAL')}">${openDayRuns} OPEN</span>${resolvedDayRuns > 0 ? `<span class="wt-pill" style="background:rgba(16,185,129,0.16);color:#6ee7b7;border:1px solid rgba(16,185,129,0.35);margin-left:6px;">${resolvedDayRuns} RESOLVED</span>` : ''}`
+      : `<span class="wt-pill" style="background:rgba(16,185,129,0.16);color:#6ee7b7;border:1px solid rgba(16,185,129,0.35);">ALL RESOLVED (${dayRuns.length})</span>`;
 
     html += `<details ${dateIdx === 0 ? 'open' : ''}>
       <summary>
@@ -4285,6 +4442,10 @@ window.renderWatchtowerTree = function() {
     dayRuns.forEach((run, rIdx) => {
       const { full } = window._fmtIstParts(run.timestamp_utc);
       const sev = String(run.severity || 'OK').toUpperCase();
+      const runSt = evaluateRunStatus(run);
+      const runStBadge = runSt === 'RESOLVED'
+        ? `<span class="wt-pill" style="background:rgba(16,185,129,0.16);color:#6ee7b7;border:1px solid rgba(16,185,129,0.35);">RESOLVED</span>`
+        : `<span class="wt-pill" style="background:rgba(239,68,68,0.2);color:#fca5a5;border:1px solid rgba(248,113,113,0.45);">OPEN</span>`;
       const issues = Array.isArray(run.issues) ? run.issues : [];
       const l = run.agent_a_ledger || {};
       const w = run.agent_b_workflows || {};
@@ -4298,6 +4459,7 @@ window.renderWatchtowerTree = function() {
         <summary>
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
             <span class="wt-caret">&#9654;</span>
+            ${runStBadge}
             <span class="wt-pill" style="${window._sevStyle(sev)}">${window._esc(sev)}</span>
             <b>${window._esc(full)}</b>
             <span style="color:#94a3b8;">&mdash; ${window._esc((run.summary || '').slice(0, 110))}${(run.summary || '').length > 110 ? '...' : ''}</span>
@@ -4310,13 +4472,12 @@ window.renderWatchtowerTree = function() {
             <div style="margin-top:4px;"><b>&#127919; Recommended Action:</b> <code style="color:#38bdf8;">${window._esc(run.recommended_action || 'None required.')}</code></div>
           </div>
 
-          ${issues.length ? `<div style="margin-bottom:10px;padding:8px 10px;border-radius:6px;background:rgba(127,29,29,0.22);border:1px solid rgba(248,113,113,0.3);">
-            <div style="font-weight:700;color:#fca5a5;margin-bottom:4px;">Flagged Issues (${issues.length}):</div>
+          ${issues.length ? `<div style="margin-bottom:10px;padding:8px 10px;border-radius:6px;background:${runSt === 'RESOLVED' ? 'rgba(16,185,129,0.08)' : 'rgba(127,29,29,0.22)'};border:1px solid ${runSt === 'RESOLVED' ? 'rgba(16,185,129,0.25)' : 'rgba(248,113,113,0.3)'};">
+            <div style="font-weight:700;color:${runSt === 'RESOLVED' ? '#6ee7b7' : '#fca5a5'};margin-bottom:4px;">Flagged Issues (${issues.length}):</div>
             <ul style="margin:0;padding-left:18px;line-height:1.65;">${issues.map((iss, iIdx) => {
               const sList = Array.isArray(run.structured_issues) ? run.structured_issues : [];
-              const k = sList[iIdx]?.issue_key;
-              const tracked = k ? trackerMap[k] : null;
-              const isResolved = tracked && String(tracked.status || '').toUpperCase() === 'RESOLVED';
+              const tracked = resolveIssueEntry(iss, sList[iIdx]);
+              const isResolved = tracked ? (String(tracked.status || '').toUpperCase() === 'RESOLVED') : (runSt === 'RESOLVED');
               const badge = isResolved
                 ? '<span class="wt-pill" style="background:rgba(16,185,129,0.16);color:#6ee7b7;border:1px solid rgba(16,185,129,0.35);margin-right:6px;">RESOLVED</span>'
                 : '<span class="wt-pill" style="background:rgba(239,68,68,0.2);color:#fca5a5;border:1px solid rgba(248,113,113,0.45);margin-right:6px;">OPEN</span>';
