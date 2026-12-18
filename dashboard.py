@@ -2367,6 +2367,57 @@ def _query_f09_neon_telemetry() -> dict:
 
 
 
+def _fetch_f10_live_prices(symbols: set[str] | list[str]) -> dict[str, float]:
+    """Best-effort 20s-cached live mark/last prices for open F10 instruments (read-only)."""
+    clean_syms = {str(s or "").strip().upper() for s in symbols if str(s or "").strip()}
+    if not clean_syms:
+        return {}
+    now = time.time()
+    cached = _cache.get("f10_live_prices")
+    if isinstance(cached, dict) and (now - _cache_ts.get("f10_live_prices", 0.0)) < 20.0:
+        if clean_syms.issubset(cached.keys()):
+            return {s: cached[s] for s in clean_syms if cached.get(s, 0.0) > 0.0}
+
+    prices: dict[str, float] = {}
+    try:
+        from deribit_client import SYMBOL_MAP
+        inst_to_sym = {v["instrument"]: k for k, v in SYMBOL_MAP.items() if k in clean_syms}
+        if inst_to_sym:
+            dr = requests.get(
+                "https://www.deribit.com/api/v2/public/get_book_summary_by_currency",
+                params={"currency": "USDC", "kind": "future"},
+                timeout=4,
+            )
+            if dr.ok:
+                for row in (dr.json().get("result") or []):
+                    sym = inst_to_sym.get(str(row.get("instrument_name") or ""))
+                    if sym:
+                        px = float(row.get("mark_price") or row.get("last") or 0.0)
+                        if math.isfinite(px) and px > 0.0:
+                            prices[sym] = px
+    except Exception:
+        pass
+
+    missing = clean_syms - set(prices.keys())
+    if missing:
+        try:
+            r = requests.get("https://data-api.binance.vision/api/v3/ticker/price", timeout=4)
+            if r.ok:
+                for item in (r.json() or []):
+                    sym = str(item.get("symbol") or "").upper()
+                    if sym in missing:
+                        px = float(item.get("price") or 0.0)
+                        if math.isfinite(px) and px > 0.0:
+                            prices[sym] = px
+        except Exception:
+            pass
+
+    if prices:
+        _cache["f10_live_prices"] = prices
+        _cache_ts["f10_live_prices"] = now
+    return prices
+
+
 def _query_f10_readonly() -> dict:
     """Read-only view of the isolated `f10db` ledger, 3-variant shadow book, and halt state."""
     now_iso = datetime.now(timezone.utc).isoformat()
@@ -2420,33 +2471,85 @@ def _query_f10_readonly() -> dict:
 
                 cur.execute(
                     """
-                    SELECT intent_id, client_order_id, instrument_id, side, quantity, filled_quantity,
-                           average_fill_price, state, protection_state, created_at, updated_at
-                    FROM order_intents
-                    WHERE account_id = 'deribit_testnet_f10' AND reduce_only = FALSE
-                      AND CAST(filled_quantity AS NUMERIC) > 0
-                    ORDER BY updated_at DESC LIMIT 100
+                    SELECT oi.intent_id, oi.client_order_id, oi.instrument_id, oi.side, oi.quantity, oi.filled_quantity,
+                           oi.average_fill_price, oi.state, oi.protection_state, oi.created_at, oi.updated_at,
+                           sl_ref.protective_order_id, sl_ref.stop_payload_json
+                    FROM order_intents oi
+                    LEFT JOIN LATERAL (
+                      SELECT sl.exchange_order_id AS protective_order_id, sl.payload_json AS stop_payload_json
+                      FROM execution_protection_links epl
+                      JOIN order_intents sl ON sl.intent_id = epl.protective_intent_id
+                      WHERE epl.parent_intent_id = oi.intent_id AND epl.active = TRUE
+                      ORDER BY epl.updated_at DESC
+                      LIMIT 1
+                    ) sl_ref ON TRUE
+                    WHERE oi.account_id = 'deribit_testnet_f10' AND oi.reduce_only = FALSE
+                      AND CAST(oi.filled_quantity AS NUMERIC) > 0
+                    ORDER BY oi.updated_at DESC LIMIT 100
                     """
                 )
-                for r in cur.fetchall():
+                raw_live_rows = [dict(r) for r in cur.fetchall()]
+
+                cur.execute(
+                    """
+                    SELECT shadow_id, variant_id, symbol, side, entry_day_ms, entry_price, initial_stop_price,
+                           current_stop_price, risk_distance, weight, state, accrued_funding_r,
+                           exit_ts_ms, exit_price, exit_reason, net_r, weighted_r, created_at, updated_at
+                    FROM f10_shadow_positions
+                    ORDER BY updated_at DESC LIMIT 300
+                    """
+                )
+                raw_shadow_rows = [dict(r) for r in cur.fetchall()]
+
+                live_syms: set[str] = set()
+                for r in raw_live_rows:
+                    if str(r.get("protection_state") or "") not in {"FLAT_VERIFIED", "FLAT_UNEXPLAINED"}:
+                        inst = str(r.get("instrument_id") or "")
+                        live_syms.add(inst.split("_")[0] + "USDT" if "_" in inst else inst)
+                for r in raw_shadow_rows:
+                    if str(r.get("state") or "") == "OPEN":
+                        live_syms.add(str(r.get("symbol") or "").upper())
+                live_px_map = _fetch_f10_live_prices(live_syms)
+
+                for r in raw_live_rows:
                     inst = str(r.get("instrument_id") or "")
                     sym = inst.split("_")[0] + "USDT" if "_" in inst else inst
                     pstate = str(r.get("protection_state") or "")
+                    side_up = str(r.get("side") or "BUY").upper()
+                    entry_px = float(r.get("average_fill_price") or 0.0)
+                    cur_px = float(live_px_map.get(sym.upper()) or entry_px)
+                    qty_val = abs(float(r.get("filled_quantity") or r.get("quantity") or 0.0))
+                    signed_move = (cur_px - entry_px) if side_up == "BUY" else (entry_px - cur_px)
+                    pnl_pct = round((signed_move / entry_px) * 100.0, 2) if entry_px > 0 else 0.0
+                    unrl_usdc = round(signed_move * qty_val, 4) if entry_px > 0 else 0.0
                     ts_open = datetime.fromtimestamp(float(r["created_at"]), tz=timezone.utc).isoformat()
                     ts_upd = datetime.fromtimestamp(float(r["updated_at"]), tz=timezone.utc).isoformat()
+                    stop_px = 0.0
+                    raw_spj = r.get("stop_payload_json")
+                    if raw_spj:
+                        try:
+                            spj = json.loads(raw_spj) if isinstance(raw_spj, str) else raw_spj
+                            stop_px = float((spj or {}).get("trigger_price") or (spj or {}).get("stop_price") or 0.0)
+                        except Exception:
+                            stop_px = 0.0
                     item = {
                         "lane": "F10_LIVE_TESTNET",
                         "lane_badge": "F10 LIVE TESTNET · f10_",
                         "symbol": sym,
                         "instrument_name": inst,
-                        "signal": str(r.get("side") or "BUY").upper(),
-                        "entry": float(r.get("average_fill_price") or 0.0),
-                        "live_price": float(r.get("average_fill_price") or 0.0),
-                        "close": float(r.get("average_fill_price") or 0.0),
-                        "qty": abs(float(r.get("filled_quantity") or r.get("quantity") or 0.0)),
-                        "unrealised": 0.0,
-                        "pnl": 0.0,
+                        "signal": side_up,
+                        "entry": entry_px,
+                        "live_price": cur_px,
+                        "has_live_quote": sym.upper() in live_px_map,
+                        "stop": stop_px,
+                        "close": cur_px,
+                        "close_price": cur_px,
+                        "qty": qty_val,
+                        "unrealised": unrl_usdc,
+                        "pnl_pct": pnl_pct,
+                        "pnl": unrl_usdc,
                         "protection_state": pstate,
+                        "protective_order_id": str(r.get("protective_order_id") or ""),
                         "close_reason": pstate,
                         "client_label": str(r.get("client_order_id") or ""),
                         "opened_at": ts_open,
@@ -2457,33 +2560,47 @@ def _query_f10_readonly() -> dict:
                     else:
                         out["live_open_trades"].append(item)
 
-                cur.execute(
-                    """
-                    SELECT shadow_id, variant_id, symbol, side, entry_day_ms, entry_price, current_stop_price,
-                           weight, state, accrued_funding_r, exit_ts_ms, exit_price, exit_reason, net_r, weighted_r, created_at, updated_at
-                    FROM f10_shadow_positions
-                    ORDER BY updated_at DESC LIMIT 300
-                    """
-                )
                 vstats: dict[str, dict[str, Any]] = {}
-                for r in cur.fetchall():
+                for r in raw_shadow_rows:
                     vid = str(r["variant_id"])
                     st = vstats.setdefault(vid, {"variant_id": vid, "open": 0, "closed": 0, "wins": 0, "sum_weighted_r": 0.0, "sum_funding_r": 0.0})
                     fund_r = float(r.get("accrued_funding_r") or 0.0)
                     st["sum_funding_r"] += fund_r
                     open_iso = datetime.fromtimestamp(float(r["entry_day_ms"]) / 1000.0, tz=timezone.utc).isoformat()
+                    side_up = str(r["side"]).upper()
+                    entry_px = float(r["entry_price"])
+                    init_sl = float(r.get("initial_stop_price") or r["current_stop_price"])
+                    cur_sl = float(r["current_stop_price"])
+                    risk_dist = abs(float(r.get("risk_distance") or abs(entry_px - init_sl)))
+                    wt = float(r.get("weight") or 1.0)
                     if str(r["state"]) == "OPEN":
                         st["open"] += 1
+                        cur_px = float(live_px_map.get(str(r["symbol"]).upper()) or entry_px)
+                        signed_move = (cur_px - entry_px) if side_up == "BUY" else (entry_px - cur_px)
+                        pnl_pct = round((signed_move / entry_px) * 100.0, 2) if entry_px > 0 else 0.0
+                        price_r = (signed_move / risk_dist) if risk_dist > 0 else 0.0
+                        total_unrl_r = round((price_r + fund_r) * wt, 4)
+                        tp1_ref = (entry_px + risk_dist) if side_up == "BUY" else max(0.0, entry_px - risk_dist)
+                        tp2_ref = (entry_px + 2.0 * risk_dist) if side_up == "BUY" else max(0.0, entry_px - 2.0 * risk_dist)
                         out["shadow_open_trades"].append({
                             "lane": "F10_SHADOW_BOOK",
                             "lane_badge": f"F10 SHADOW · {vid}",
+                            "variant_id": vid,
                             "symbol": r["symbol"],
-                            "signal": str(r["side"]).upper(),
-                            "entry": float(r["entry_price"]),
-                            "live_price": float(r["entry_price"]),
-                            "stop": float(r["current_stop_price"]),
-                            "qty": float(r.get("weight") or 1.0),
-                            "unrealised": round(fund_r, 4),
+                            "signal": side_up,
+                            "entry": entry_px,
+                            "live_price": cur_px,
+                            "has_live_quote": str(r["symbol"]).upper() in live_px_map,
+                            "initial_stop": init_sl,
+                            "stop": cur_sl,
+                            "tp1": round(tp1_ref, 6),
+                            "tp2": round(tp2_ref, 6),
+                            "risk_distance": risk_dist,
+                            "qty": wt,
+                            "accrued_funding_r": round(fund_r, 4),
+                            "unrealised": total_unrl_r,
+                            "unrealised_r": total_unrl_r,
+                            "pnl_pct": pnl_pct,
                             "client_label": vid,
                             "opened_at": open_iso,
                         })
@@ -2493,14 +2610,17 @@ def _query_f10_readonly() -> dict:
                         st["sum_weighted_r"] += wr_val
                         if wr_val > 0:
                             st["wins"] += 1
+                        exit_px = float(r.get("exit_price") or entry_px)
                         close_iso = datetime.fromtimestamp(float(r["exit_ts_ms"] or r["updated_at"] * 1000.0) / 1000.0, tz=timezone.utc).isoformat()
                         out["shadow_history"].append({
                             "lane": "F10_SHADOW_BOOK",
                             "lane_badge": f"F10 SHADOW · {vid}",
+                            "variant_id": vid,
                             "symbol": r["symbol"],
-                            "signal": str(r["side"]).upper(),
-                            "entry": float(r["entry_price"]),
-                            "close": float(r.get("exit_price") or r["entry_price"]),
+                            "signal": side_up,
+                            "entry": entry_px,
+                            "close": exit_px,
+                            "close_price": exit_px,
                             "pnl": round(wr_val, 4),
                             "accrued_funding_r": round(fund_r, 4),
                             "close_reason": f"{vid} · {r.get('exit_reason') or 'CLOSED'}",
@@ -2672,6 +2792,7 @@ def _query_all_lanes_readonly() -> dict:
                                     "signal": str(ex.get("side") or "BUY").upper(),
                                     "entry": float(ex.get("entry_price") or ex.get("fill_price") or 0.0),
                                     "close": float(ex.get("exit_price") or ex.get("fill_price") or 0.0),
+                                    "close_price": float(ex.get("exit_price") or ex.get("fill_price") or 0.0),
                                     "pnl": float(ex.get("realized_pnl_usdc") or 0.0),
                                     "close_reason": ex.get("status") or "F09_TESTNET_EXEC",
                                     "opened_at": ts_c,

@@ -654,6 +654,37 @@ def ratchet_live_f10_stops(
     return updates
 
 
+def _read_testnet_equity_usdc(client: Any) -> float:
+    """Read verified USDC equity across supported DeribitClient and stub interfaces."""
+    if hasattr(client, "get_risk_capital_snapshot"):
+        try:
+            snap = client.get_risk_capital_snapshot()
+            if isinstance(snap, Mapping):
+                eq = float(snap.get("risk_equity") or 0.0)
+                if math.isfinite(eq) and eq > 0.0:
+                    return eq
+        except Exception:
+            pass
+    if hasattr(client, "get_account_summary"):
+        try:
+            summ = client.get_account_summary("USDC")
+            if isinstance(summ, Mapping):
+                for key in ("equity", "margin_balance", "balance"):
+                    val = float(summ.get(key) or 0.0)
+                    if math.isfinite(val) and val > 0.0:
+                        return val
+        except Exception:
+            pass
+    if hasattr(client, "get_account_balance"):
+        try:
+            bal = float(client.get_account_balance() or 0.0)
+            if math.isfinite(bal) and bal > 0.0:
+                return bal
+        except Exception:
+            pass
+    return 0.0
+
+
 def execute_f10_cycle(
     *,
     ledger: Any,
@@ -760,7 +791,7 @@ def execute_f10_cycle(
 
     # Admit new Testnet entries ONLY if live-testnet, not halted, and daily risk passes
     if allow_live and not halted and gateway is not None and client is not None:
-        summary_eq = float(client.get_account_balance()) if hasattr(client, "get_account_balance") else 0.0
+        summary_eq = _read_testnet_equity_usdc(client)
         if summary_eq > 0:
             dr = evaluate_daily_risk_guard(
                 client,
@@ -768,7 +799,12 @@ def execute_f10_cycle(
                 max_daily_loss_fraction=Decimal("0.02"),
                 now=now_dt,
             )
-            daily_risk_status = {"allowed": bool(dr.allowed), "reason": dr.reason, "utc_day": dr.utc_day}
+            daily_risk_status = {
+                "allowed": bool(dr.allowed),
+                "reason": dr.reason,
+                "utc_day": dr.utc_day,
+                "equity_usdc": round(summary_eq, 4),
+            }
         else:
             daily_risk_status = {"allowed": False, "reason": "ZERO_OR_UNREADABLE_EQUITY"}
 

@@ -463,3 +463,19 @@ def test_run_f10_main_live_testnet_shares_order_breaker_with_client(tmp_path: Pa
     rc = mod.main(["--mode", "live-testnet"])
     assert rc == 0
     assert seen == {"mode": "live-testnet", "bound": True, "same_breaker": True}
+
+
+def test_f10_reads_equity_from_deribit_snapshot_and_summary() -> None:
+    from scripts.run_f10_testnet_live import _read_testnet_equity_usdc
+
+    class _SnapClient:
+        def get_risk_capital_snapshot(self):
+            return {"risk_equity": 10000.0, "available_funds": 10000.0}
+
+    class _SummaryClient:
+        def get_account_summary(self, currency):
+            assert currency == "USDC"
+            return {"equity": 9985.25}
+
+    assert _read_testnet_equity_usdc(_SnapClient()) == pytest.approx(10000.0)
+    assert _read_testnet_equity_usdc(_SummaryClient()) == pytest.approx(9985.25)
