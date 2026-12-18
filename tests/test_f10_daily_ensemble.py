@@ -432,3 +432,34 @@ def test_setup_f10_neon_db_grants_readonly_execution_ledger_schema() -> None:
     assert '"execution_ledger_schema"' in src
     assert "REVOKE INSERT, UPDATE, DELETE ON TABLE public.{}" in src
     assert "has_table_privilege(%s, 'public.execution_ledger_schema', 'SELECT')" in src
+
+
+def test_run_f10_main_live_testnet_shares_order_breaker_with_client(tmp_path: Path, monkeypatch) -> None:
+    from exchange_reliability import ExecutionLedger
+    import scripts.run_f10_testnet_live as mod
+
+    seen: dict[str, Any] = {}
+    sqlite_file = tmp_path / "f10_wire.sqlite3"
+    real_ledger = ExecutionLedger(str(sqlite_file), require_writer_fence=True)
+
+    monkeypatch.setenv("F10_NEON_DSN", "postgresql://f10_app_writer:pw@localhost/f10db")
+    monkeypatch.setenv("DERIBIT_ENVIRONMENT", "testnet")
+    monkeypatch.setenv("DERIBIT_BASE_URL", "https://test.deribit.com/api/v2")
+    monkeypatch.setenv("DERIBIT_TESTNET_MUTATIONS_ENABLED", "true")
+    monkeypatch.setenv("DERIBIT_TESTNET_MUTATION_ACK", "I_ACKNOWLEDGE_DERIBIT_TESTNET_ONLY")
+    monkeypatch.setenv("DERIBIT_TESTNET_CLIENT_ID", "f10_cid")
+    monkeypatch.setenv("DERIBIT_TESTNET_CLIENT_SECRET", "f10_sec")
+    monkeypatch.setattr(mod, "PostgresExecutionLedger", lambda *a, **kw: real_ledger)
+    monkeypatch.setattr(mod, "verify_f10_postgres_isolation", lambda l: {"isolated": True})
+    monkeypatch.setattr(mod.requests.Session, "get", lambda *a, **kw: None)
+
+    def _fake_cycle(*, ledger, gateway, client, mode):
+        seen["mode"] = mode
+        seen["bound"] = client.execution_gateway is gateway
+        seen["same_breaker"] = gateway.coordinator.breaker is client._get_order_breaker()
+        return {"ok": True, "mode": mode}
+
+    monkeypatch.setattr(mod, "execute_f10_cycle", _fake_cycle)
+    rc = mod.main(["--mode", "live-testnet"])
+    assert rc == 0
+    assert seen == {"mode": "live-testnet", "bound": True, "same_breaker": True}

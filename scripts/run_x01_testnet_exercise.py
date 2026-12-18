@@ -575,20 +575,23 @@ def _book_is_healthy_for_mark(
             return False
         if best_bid > 0.0 and abs(best_bid - mark_px) / mark_px > 0.008:
             return False
-    if max_px > 0.0 and best_ask > 0.0 and best_ask * 1.003 >= max_px:
+    if max_px > 0.0 and best_ask > 0.0 and best_ask * 1.010 >= max_px:
         return False
-    if min_px > 0.0 and best_bid > 0.0 and best_bid * 0.997 <= min_px:
+    if min_px > 0.0 and best_bid > 0.0 and best_bid * 0.990 <= min_px:
         return False
     return True
 
 
-def _clamp_stop_trigger_to_mark(client: Any, sym: str, side: str, candidate_stop: float) -> float:
+def _clamp_stop_trigger_to_mark(
+    client: Any, sym: str, side: str, candidate_stop: float, *, buffer_pct: float = 0.0015
+) -> float:
     """Keep protective stop_market trigger strictly on the valid side of live mark_price."""
     mark_px, _, _ = _get_mark_and_bounds(client, sym)
     px = float(candidate_stop)
+    buf_frac = max(0.0005, float(buffer_pct))
     if mark_px > 0.0:
         tick = float(client.get_tick_size(sym)) if hasattr(client, "get_tick_size") else 0.5
-        buf = max(2.0 * tick, mark_px * 0.0015)
+        buf = max(2.0 * tick, mark_px * buf_frac)
         if str(side).upper() == "BUY":
             px = min(px, mark_px - buf)
         else:
@@ -596,10 +599,11 @@ def _clamp_stop_trigger_to_mark(client: Any, sym: str, side: str, candidate_stop
     rounded = float(client.round_price(sym, px)) if hasattr(client, "round_price") else round(px, 4)
     if mark_px > 0.0:
         tick = float(client.get_tick_size(sym)) if hasattr(client, "get_tick_size") else 0.5
+        buf = max(2.0 * tick, mark_px * buf_frac)
         if str(side).upper() == "BUY" and rounded >= mark_px:
-            rounded = float(client.round_price(sym, mark_px - max(2.0 * tick, mark_px * 0.0015))) if hasattr(client, "round_price") else round(mark_px * 0.9985, 4)
+            rounded = float(client.round_price(sym, mark_px - buf)) if hasattr(client, "round_price") else round(mark_px * (1.0 - buf_frac), 4)
         elif str(side).upper() == "SELL" and rounded <= mark_px:
-            rounded = float(client.round_price(sym, mark_px + max(2.0 * tick, mark_px * 0.0015))) if hasattr(client, "round_price") else round(mark_px * 1.0015, 4)
+            rounded = float(client.round_price(sym, mark_px + buf)) if hasattr(client, "round_price") else round(mark_px * (1.0 + buf_frac), 4)
     return rounded
 
 
@@ -776,6 +780,21 @@ def _safe_reduce_only_exit(
     send_qty = min(abs(live_sz), float(qty)) if (live_sz is not None and abs(live_sz) > 0.0) else float(qty)
 
     def _submit(c: Any, lbl: str) -> Any:
+        # Full DeribitClient exposes get_order_book_spread + place_market_order (IOC limit),
+        # which always settles terminally ("filled"/"cancelled") and avoids thin-book market orders lingering "open".
+        if hasattr(c, "place_market_order") and hasattr(c, "get_order_book_spread"):
+            ioc_res = c.place_market_order(sym, exit_side, send_qty, reduce_only=True, client_label=lbl)
+            ioc_ord = (ioc_res or {}).get("order", ioc_res) if isinstance(ioc_res, Mapping) else {}
+            ioc_filled = float((ioc_ord or {}).get("filled_amount") or 0.0)
+            if isinstance(ioc_res, Mapping) and ioc_ord.get("order_id") and ioc_filled >= send_qty - 1e-9:
+                return ioc_res
+            rem_sz = _live_instrument_position_size(c, inst)
+            if rem_sz is not None and abs(rem_sz) <= 1e-12:
+                return {"already_flat": True, "order": ioc_ord if isinstance(ioc_ord, dict) else {}}
+            if hasattr(c, "place_reduce_only_market_order"):
+                rem_qty = min(abs(rem_sz), send_qty) if (rem_sz is not None and abs(rem_sz) > 0.0) else send_qty
+                return c.place_reduce_only_market_order(sym, exit_side, rem_qty, client_label=f"{lbl[:60]}_m1")
+            return ioc_res if isinstance(ioc_res, dict) else {"order": {}}
         if hasattr(c, "place_reduce_only_market_order"):
             return c.place_reduce_only_market_order(sym, exit_side, send_qty, client_label=lbl)
         return c.place_market_order(sym, exit_side, send_qty, reduce_only=True, client_label=lbl)
@@ -942,11 +961,19 @@ def reconcile_and_flatten_x01_account(client: Any, *, cycle_index: int = 0) -> d
                 close_side = "BUY" if signed < 0 else "SELL"
                 flat_lbl = f"x01_flatten_{cycle_index}_{uuid.uuid4().hex[:8]}"[:64]
                 try:
-                    client.place_market_order(sym, close_side, abs(signed), reduce_only=True, client_label=flat_lbl)
+                    flat_res = client.place_market_order(sym, close_side, abs(signed), reduce_only=True, client_label=flat_lbl)
+                    flat_ord = (flat_res or {}).get("order", flat_res) if isinstance(flat_res, Mapping) else {}
+                    flat_filled = float((flat_ord or {}).get("filled_amount") or 0.0)
+                    if not flat_ord.get("order_id") or flat_filled < abs(signed) - 1e-9:
+                        rem_sz = _live_instrument_position_size(client, inst)
+                        if rem_sz is None or abs(rem_sz) > 1e-12:
+                            used_raw_fallback = True
+                            rem_qty = abs(rem_sz) if (rem_sz is not None and abs(rem_sz) > 0.0) else abs(signed)
+                            raw_c.place_market_order(sym, close_side, rem_qty, reduce_only=True, client_label=f"{flat_lbl[:59]}_raw")
                 except Exception:
                     used_raw_fallback = True
                     try:
-                        raw_c.place_market_order(sym, close_side, abs(signed), reduce_only=True, client_label=flat_lbl)
+                        raw_c.place_market_order(sym, close_side, abs(signed), reduce_only=True, client_label=f"{flat_lbl[:59]}_raw")
                     except Exception:
                         pass
                 flattened_positions.append({"instrument_name": inst, "closed_signed_qty": signed, "label": flat_lbl})
@@ -1124,6 +1151,7 @@ def execute_x01_live_cycle(
                     cov_now = summarize_x01_scenario_coverage(Path(locals().get("telemetry_file") or "artifacts/x01_telemetry.jsonl"), dsn=dsn_cov, account_id=str(locals().get("account_id") or os.getenv("X01_EXECUTION_ACCOUNT_ID") or "deribit_testnet_x01"))
                     if cov_now.get("coverage_source") == "neon":
                         native_map = cov_now.get("native_counts") or {}
+                        attempt_map = cov_now.get("native_attempt_counts") or {}
                         sim_map = cov_now.get("simulated_counts") or {}
                         scored = []
                         for idx_r, cand in enumerate(rotation):
@@ -1133,11 +1161,14 @@ def execute_x01_live_cycle(
                             kind, bkey = mapped
                             src_map = native_map if kind == "native" else sim_map
                             cnt = int(src_map.get(bkey, 0) or 0)
-                            scored.append((cnt, (idx_r - int(cycle_index)) % len(rotation), cand))
+                            attempts = int(attempt_map.get(bkey, cnt) or 0) if kind == "native" else cnt
+                            scored.append((1 if cnt > 0 else 0, attempts, cnt, (idx_r - int(cycle_index)) % len(rotation), cand))
                         if scored:
                             scored.sort()
-                            path_choice = scored[0][2]
-                            selection_reason = f"coverage_aware_least_covered:{path_choice}(count={scored[0][0]})"
+                            path_choice = scored[0][4]
+                            selection_reason = (
+                                f"coverage_aware_least_covered:{path_choice}(count={scored[0][2]},attempts={scored[0][1]})"
+                            )
             except Exception as sel_exc:
                 selection_reason = f"fallback_after_error:{type(sel_exc).__name__}:{path_choice}"
             print(f"[X01 AUTO SELECT] {selection_reason}", file=sys.stderr)
@@ -1334,20 +1365,38 @@ def execute_x01_live_cycle(
         except Exception as sl_exc:
             msg_low = str(sl_exc).lower()
             if "10034" in msg_low or "trigger_price_too_high" in msg_low or "trigger_price_too_low" in msg_low:
-                retry_stop = _clamp_stop_trigger_to_mark(client, sym, side, safe_stop)
-                try:
-                    sl_res = client.place_stop_loss(
-                        sym, exit_side, filled_qty, retry_stop, client_label=f"{sl_label[:61]}_r1"
-                    )
-                    safe_stop = retry_stop
-                except Exception:
+                placed_retry = False
+                prev_stop = safe_stop
+                for r_idx, buf_pct in enumerate((0.006, 0.020), start=1):
+                    alt_stop = prev_stop * ((1.0 - buf_pct) if side == "BUY" else (1.0 + buf_pct))
+                    retry_stop = _clamp_stop_trigger_to_mark(client, sym, side, alt_stop, buffer_pct=buf_pct)
+                    prev_stop = retry_stop
+                    try:
+                        sl_res = client.place_stop_loss(
+                            sym, exit_side, filled_qty, retry_stop, client_label=f"{sl_label[:61]}_r{r_idx}"
+                        )
+                        safe_stop = retry_stop
+                        placed_retry = True
+                        break
+                    except Exception as r_exc:
+                        r_low = str(r_exc).lower()
+                        if "10034" in r_low or "trigger_price_too_high" in r_low or "trigger_price_too_low" in r_low:
+                            continue
+                        try:
+                            _safe_reduce_only_exit(
+                                client, sym, inst, exit_side, filled_qty, client_label=exit_label, cycle_index=cycle_index
+                            )
+                        except Exception:
+                            pass
+                        raise
+                if not placed_retry:
                     try:
                         _safe_reduce_only_exit(
                             client, sym, inst, exit_side, filled_qty, client_label=exit_label, cycle_index=cycle_index
                         )
                     except Exception:
                         pass
-                    raise
+                    raise sl_exc
             else:
                 try:
                     _safe_reduce_only_exit(
