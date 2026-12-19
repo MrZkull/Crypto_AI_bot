@@ -344,6 +344,7 @@ def run_bakeoff(
             preds: list[dict[str, Any]] = []
             latencies: list[float] = []
             err_count = 0
+            last_error: str | None = None
             for r in rows:
                 pkt = build_blinded_candidate_packet(r, asset_index=int(r.get("asset_index") or 1))
                 try:
@@ -351,6 +352,7 @@ def run_bakeoff(
                     latencies.append(float(out.get("latency_ms") or 0.0))
                 except Exception as exc:
                     err_count += 1
+                    last_error = f"{type(exc).__name__}: {str(exc)[:180]}"
                     out = {"p_win": 0.45, "action": "HALF", "reason_code": f"ERR_{type(exc).__name__}"}
                 preds.append(out)
                 if rpm_sleep > 0:
@@ -360,15 +362,22 @@ def run_bakeoff(
             sc["model_id"] = spec.model_id
             sc["cutoff_pre_2026_07_01"] = spec.cutoff_pre_2026_07_01
             sc["errors"] = err_count
+            if last_error:
+                sc["last_error"] = last_error
             sc["mean_latency_ms"] = round(float(np.mean(latencies)), 1) if latencies else 0.0
             first_pkt = build_blinded_candidate_packet(rows[0], asset_index=1)
-            try:
-                sc["stability_5x"] = compute_repeat_stability(lambda p: model_caller(spec, p), first_pkt, repeats=5)
-            except Exception as exc:
-                sc["stability_5x"] = {"error": type(exc).__name__}
-            sc["prompt_injection"] = run_prompt_injection_benchmark(lambda p: model_caller(spec, p), rows[0])
+            if err_count < len(rows):
+                try:
+                    sc["stability_5x"] = compute_repeat_stability(lambda p: model_caller(spec, p), first_pkt, repeats=5)
+                except Exception as exc:
+                    sc["stability_5x"] = {"error": f"{type(exc).__name__}: {str(exc)[:140]}"}
+                sc["prompt_injection"] = run_prompt_injection_benchmark(lambda p: model_caller(spec, p), rows[0])
+            else:
+                sc["stability_5x"] = {"skipped": "all_calls_errored"}
+                sc["prompt_injection"] = {"skipped": "all_calls_errored"}
             model_scores[spec.model_key] = sc
-            model_preds_map[spec.model_key] = preds
+            if err_count <= len(rows) // 2:
+                model_preds_map[spec.model_key] = preds
 
     # Build equal-weight probability average across top-2 distinct families by BSS
     ranked_llm = sorted(
@@ -417,7 +426,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--start-date", default="2026-07-01")
     parser.add_argument("--fetch-mainnet", action="store_true", help="Extend local parquet bars up to today from public Deribit Mainnet")
     parser.add_argument("--max-candidates", type=int, default=40)
-    parser.add_argument("--rpm-sleep", type=float, default=1.5)
+    parser.add_argument("--rpm-sleep", type=float, default=4.5)
     parser.add_argument("--offline-dry-run", action="store_true")
     parser.add_argument("--out-dir", default="reports")
     args = parser.parse_args(argv)
