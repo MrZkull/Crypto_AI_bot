@@ -6,8 +6,8 @@
   "prompt_hash": "11adb747656ebff8d7d57c8c899626b37272d5b9be0c8a29b8450b3f9a605604",
   "exclude_routers": true,
   "primary_hypothesis_arm": {
-    "arm_id": "ENSEMBLE_2FAM_GEMINI_FLASH_PLUS_GROQ_GPT_OSS",
-    "members": ["gemini_flash", "groq_gpt_oss"],
+    "arm_id": "ENSEMBLE_2FAM_GEMINI_35_FLASH_LITE_PLUS_GROQ_GPT_OSS",
+    "members": ["gemini_flash_lite", "groq_gpt_oss"],
     "combination_rule": "equal_weight_mean_p_win",
     "failure_fallback_rule": "substitute_PASS_p_win_0_50_weight_1_0_per_failed_member_after_max_retries_1",
     "action_thresholds": {
@@ -16,7 +16,7 @@
       "pass_gte": 0.50
     },
     "exploratory_only_models": [
-      "gemini_flash_lite",
+      "gemini_flash",
       "groq_qwen3",
       "openrouter_nemotron_free",
       "openrouter_glm_free",
@@ -51,22 +51,22 @@
     {
       "model_key": "gemini_flash",
       "provider": "gemini",
-      "model_id": "gemini-2.5-flash",
+      "model_id": "gemini-3.5-flash",
       "family": "google_gemini",
-      "role": "PRIMARY_MEMBER",
-      "cutoff_pre_2026_07_01": true,
-      "forward_only": false,
-      "vendor_cutoff_doc": "Google Gemini 2.5 GA mid-2025 (< 2026-07-01)"
+      "role": "EXPLORATORY_ONLY",
+      "cutoff_pre_2026_07_01": false,
+      "forward_only": true,
+      "vendor_cutoff_doc": "Google Gemini 3.5 Flash replacement for retired 2.5-flash -> forward-only"
     },
     {
       "model_key": "gemini_flash_lite",
       "provider": "gemini",
       "model_id": "gemini-3.5-flash-lite",
       "family": "google_gemini",
-      "role": "EXPLORATORY_ONLY",
+      "role": "PRIMARY_MEMBER",
       "cutoff_pre_2026_07_01": false,
       "forward_only": true,
-      "vendor_cutoff_doc": "Unverified pre-2026-07-01 cutoff -> forward-only"
+      "vendor_cutoff_doc": "Verified live OK (427-455ms, $0); forward-only"
     },
     {
       "model_key": "groq_qwen3",
@@ -147,7 +147,7 @@
     "model_retirement_policy": {
       "pinned_dated_models": true,
       "on_primary_member_retirement_or_swap": "RESTART_CLOCK_AND_LOG_PUBLICLY_NO_SILENT_SWAP",
-      "vendor_deprecation_check": "gemini-2.5-flash (GA Jun 2025) & openai/gpt-oss-120b (Aug 2025); daily returned_model canary"
+      "vendor_deprecation_check": "gemini-3.5-flash-lite & openai/gpt-oss-120b verified OK in CI job 155966695149 (gemini-2.5-flash deprecated 404 before first candidate); daily returned_model canary"
     },
     "operating_blinding_policy": {
       "hide_efficacy_until_effective_clusters": 125,

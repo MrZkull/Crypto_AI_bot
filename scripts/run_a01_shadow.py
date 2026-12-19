@@ -529,24 +529,24 @@ def run_a01_shadow_cycle(
                 )
             preds.append((spec.model_key, spec.family, spec.cutoff_pre_2026_07_01, out))
 
-        # Primary Hypothesis Arm: equal-weight 2-family ensemble (gemini_flash + groq_gpt_oss)
+        # Primary Hypothesis Arm: equal-weight 2-family ensemble (gemini_flash_lite + groq_gpt_oss)
         by_mk = {mk: p for mk, _, _, p in preds}
-        if "gemini_flash" in by_mk and "groq_gpt_oss" in by_mk:
-            p_gem = 0.50 if by_mk["gemini_flash"].get("parse_failed") else float(by_mk["gemini_flash"]["p_win"])
+        if "gemini_flash_lite" in by_mk and "groq_gpt_oss" in by_mk:
+            p_gem = 0.50 if by_mk["gemini_flash_lite"].get("parse_failed") else float(by_mk["gemini_flash_lite"]["p_win"])
             p_groq = 0.50 if by_mk["groq_gpt_oss"].get("parse_failed") else float(by_mk["groq_gpt_oss"]["p_win"])
             p_ens = round(0.5 * (p_gem + p_groq), 4)
             ens_act = "VETO" if p_ens < 0.42 else ("HALF" if p_ens < 0.50 else "PASS")
             preds.append((
                 "ensemble_primary_v1",
                 "primary_2fam_ensemble",
-                True,
+                False,
                 {
                     "p_win": p_ens,
                     "action": ens_act,
                     "reason_code": "PRIMARY_2FAM_EQUAL_AVG",
-                    "returned_model": f"{by_mk['gemini_flash'].get('returned_model','')}+{by_mk['groq_gpt_oss'].get('returned_model','')}",
+                    "returned_model": f"{by_mk['gemini_flash_lite'].get('returned_model','')}+{by_mk['groq_gpt_oss'].get('returned_model','')}",
                     "cost_usd": 0.0,
-                    "latency_ms": round(float(by_mk["gemini_flash"].get("latency_ms") or 0.0) + float(by_mk["groq_gpt_oss"].get("latency_ms") or 0.0), 1),
+                    "latency_ms": round(float(by_mk["gemini_flash_lite"].get("latency_ms") or 0.0) + float(by_mk["groq_gpt_oss"].get("latency_ms") or 0.0), 1),
                 },
             ))
 

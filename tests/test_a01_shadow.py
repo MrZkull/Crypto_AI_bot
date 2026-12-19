@@ -331,7 +331,7 @@ def test_registry_slugs_valid_and_openrouter_reasoning_fallback(monkeypatch) -> 
     import a01_llm_shadow as mod
 
     slugs = {m.model_key: m.model_id for m in mod.DEFAULT_FREE_MODEL_REGISTRY}
-    assert slugs["gemini_flash"] == "gemini-2.5-flash"
+    assert slugs["gemini_flash"] == "gemini-3.5-flash"
     assert slugs["groq_qwen3"] == "qwen/qwen3.8-27b"
     assert "openrouter/free" not in slugs.values()
     for m in mod.DEFAULT_FREE_MODEL_REGISTRY:
@@ -416,7 +416,7 @@ def test_a01_pre_clock_invariants_spec_lock_pass_fallback_logs_leakage_and_canar
     # 1. Spec lock succeeds cleanly on repo config, verifies 3 blocking conditions, and refuses tampering
     cfg = mod.load_and_verify_a01_spec()
     assert cfg["spec_id"] == "A01_LLM_SHADOW_META_V1"
-    assert cfg["primary_hypothesis_arm"]["members"] == ["gemini_flash", "groq_gpt_oss"]
+    assert cfg["primary_hypothesis_arm"]["members"] == ["gemini_flash_lite", "groq_gpt_oss"]
     assert "PASS" in cfg["primary_hypothesis_arm"]["failure_fallback_rule"]
     assert cfg["invariants"]["model_retirement_policy"]["on_primary_member_retirement_or_swap"] == "RESTART_CLOCK_AND_LOG_PUBLICLY_NO_SILENT_SWAP"
     assert cfg["paired_statistic"]["weights"] == {"PASS": 1.0, "HALF": 0.5, "VETO": 0.0}
@@ -477,11 +477,11 @@ def test_a01_pre_clock_invariants_spec_lock_pass_fallback_logs_leakage_and_canar
     leak_bad = mod.run_leakage_probe(lambda p: {"reason_code": "BTC_2026_08", "raw_output": "BTC 2026-08"}, [(pkt, "BTCUSDT", "2026-08")])
     assert leak_bad["leakage_suspected"] is True
 
-    spec_p = mod.ModelSpec("gemini_flash", "gemini", "gemini-2.5-flash", "google_gemini", "GEMINI_API_KEY", True)
+    spec_p = mod.ModelSpec("gemini_flash", "gemini", "gemini-3.5-flash", "google_gemini", "GEMINI_API_KEY", False)
     can = mod.run_model_drift_canary(
         [spec_p],
-        baseline_returned_models={"gemini_flash": "gemini-2.5-flash-001"},
-        caller=lambda sp, p: {"returned_model": "gemini-2.5-flash-999"},
+        baseline_returned_models={"gemini_flash": "gemini-3.5-flash-001"},
+        caller=lambda sp, p: {"returned_model": "gemini-3.5-flash-999"},
     )
     assert can["restart_clock_required"] is True
     assert can["changed_models"][0]["model_key"] == "gemini_flash"
