@@ -1215,6 +1215,8 @@ def api_balance():
 @app.route("/api/trades/open")
 def api_open_trades():
     lane = str(request.args.get("lane") or "F09_LIVE_TESTNET").strip().upper()
+    if lane == "A01_SHADOW":
+        return jsonify(_query_a01_readonly().get("open_shadow_trades") or [])
     overview = _query_all_lanes_readonly()
     lanes = overview.get("lanes") or {}
     if lane in lanes:
@@ -1321,6 +1323,30 @@ def api_trades_heal():
 @app.route("/api/trades/history")
 def api_trade_history():
     lane = str(request.args.get("lane") or "F09_LIVE_TESTNET").strip().upper()
+    if lane == "A01_SHADOW":
+        rep = _query_a01_readonly()
+        hist_rows = []
+        for item in rep.get("resolved_history") or []:
+            entry_px = float(item.get("entry") or 0.0)
+            r_val = float(item.get("realized_r") or 0.0)
+            atr_val = float(item.get("atr") or 0.0)
+            side_up = str(item.get("signal") or "BUY").upper()
+            close_px = entry_px + (r_val * 2.0 * atr_val if side_up == "BUY" else -r_val * 2.0 * atr_val) if atr_val > 0 else entry_px
+            p_pct = int(round(float(item.get("p_win") or 0.0) * 100.0))
+            hist_rows.append({
+                "symbol": item.get("symbol"),
+                "tier": f"A01 · {item.get('model_key')}",
+                "signal": side_up,
+                "entry": round(entry_px, 6),
+                "close_price": round(max(0.0, close_px), 6),
+                "pnl": round(r_val, 4),
+                "pnl_unit": "R",
+                "close_reason": f"{item.get('action', 'HALF')} ({p_pct}%) · {item.get('resolved_reason') or 'RESOLVED'}",
+                "opened_at": item.get("opened_at"),
+                "closed_at": item.get("resolved_at") or item.get("opened_at"),
+                "lane": "A01_SHADOW",
+            })
+        return jsonify(hist_rows)
     overview = _query_all_lanes_readonly()
     lanes = overview.get("lanes") or {}
     if lane == "LEGACY_SCANNER_ARCHIVED":
@@ -2935,6 +2961,12 @@ def _query_a01_readonly() -> dict:
                     if db_name in {"neondb", "f10db"}:
                         out["reason"] = f"ISOLATION_REFUSED:{db_name}"
                         return out
+                    cur.execute("SELECT to_regclass('public.a01_shadow_cycles') AS reg")
+                    if not (cur.fetchone() or {}).get("reg"):
+                        out["ok"] = True
+                        out["source"] = "A01_NEON_POSTGRES (AWAITING_FIRST_RUN)"
+                        out["reason"] = "AWAITING_FIRST_A01_RUN"
+                        return out
                     cur.execute("SELECT * FROM a01_shadow_cycles ORDER BY created_at DESC LIMIT 20")
                     cycles = [dict(r) for r in cur.fetchall()]
                     cur.execute("SELECT * FROM a01_shadow_decisions ORDER BY created_at DESC LIMIT 250")
@@ -3003,10 +3035,13 @@ def _query_a01_readonly() -> dict:
         pnl_pct = round((signed_move / entry_px) * 100.0, 2) if entry_px > 0 else 0.0
         ts_open = datetime.fromtimestamp(float(r.get("bar_ts_ms") or 0) / 1000.0, tz=timezone.utc).isoformat()
 
+        res_ts = r.get("resolved_at")
+        res_ts_iso = res_ts.isoformat() if hasattr(res_ts, "isoformat") else (str(res_ts) if res_ts else None)
         item = {
             "decision_id": r.get("decision_id"),
             "symbol": sym,
             "signal": side_up,
+            "lane": "A01_SHADOW",
             "timeframe": r.get("timeframe"),
             "model_key": mkey,
             "family": r.get("family"),
@@ -3015,7 +3050,10 @@ def _query_a01_readonly() -> dict:
             "action": act,
             "reason_code": r.get("reason_code"),
             "entry": entry_px,
+            "atr": atr_val,
             "live_price": cur_px,
+            "has_live_quote": sym in px_map,
+            "accrued_funding_r": 0.0,
             "initial_stop": round(sl_px, 6),
             "stop": round(sl_px, 6),
             "tp1": round(tp1_px, 6),
@@ -3026,6 +3064,7 @@ def _query_a01_readonly() -> dict:
             "y_win": r.get("y_win"),
             "realized_r": r.get("realized_r"),
             "resolved_reason": r.get("resolved_reason"),
+            "resolved_at": res_ts_iso,
             "opened_at": ts_open,
         }
         out["decisions"].append(item)
@@ -3430,6 +3469,7 @@ def api_analytics_live():
         filtered = max(0, cand - ex)
         gate_bars.append({
             "time": ts,
+            "candidates": cand,
             "executed": ex,
             "filtered": filtered,
             "locked": locked,
@@ -3440,6 +3480,9 @@ def api_analytics_live():
         "ok": bool(f09.get("ok")),
         "source": "NEON_F09",
         "cycles_count": len(cycles),
+        "official_cycles": int(f09.get("official_cycles") or 0),
+        "total_candidates": sum(b["candidates"] for b in gate_bars),
+        "total_executed": sum(b["executed"] for b in gate_bars),
         "latest_equity_usdc": equity_curve[-1]["equity"] if equity_curve else None,
         "peak_equity_usdc": round(peak, 2) if peak else None,
         "max_drawdown_usdc": max_dd_usd,

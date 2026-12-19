@@ -919,6 +919,7 @@ nav {
   <button class="fbtn" id="laneBtn-F09_SHADOW_GATES" onclick="selectTradeLane('F09_SHADOW_GATES')">🔵 F09 Shadow &amp; Gates</button>
   <button class="fbtn" id="laneBtn-F10_LIVE_TESTNET" onclick="selectTradeLane('F10_LIVE_TESTNET')" style="border-color:var(--amber);color:var(--amber);font-weight:700;">🟧 F10 Live Testnet (f10_)</button>
   <button class="fbtn" id="laneBtn-F10_SHADOW_BOOK" onclick="selectTradeLane('F10_SHADOW_BOOK')">🟡 F10 3-Variant Shadow</button>
+  <button class="fbtn" id="laneBtn-A01_SHADOW" onclick="selectTradeLane('A01_SHADOW')" style="border-color:var(--cyan);color:var(--cyan);">🤖 A01 AI Shadow</button>
   <button class="fbtn" id="laneBtn-X01_PLUMBING_MONITOR" onclick="selectTradeLane('X01_PLUMBING_MONITOR')">🟣 X01 Plumbing (x01_)</button>
   <button class="fbtn" id="laneBtn-LEGACY_SCANNER_ARCHIVED" onclick="selectTradeLane('LEGACY_SCANNER_ARCHIVED')">⚪ Legacy 15m Scanner (Archived)</button>
   <span id="laneFreshnessBadge" style="margin-left:auto;font-family:var(--mono);font-size:10px;color:var(--text3);">Freshness: —</span>
@@ -1060,6 +1061,7 @@ nav {
         <button class="fbtn" id="histLaneBtn-F09_SHADOW_GATES" onclick="selectTradeLane('F09_SHADOW_GATES')">🔵 F09 Shadow</button>
         <button class="fbtn" id="histLaneBtn-F10_LIVE_TESTNET" onclick="selectTradeLane('F10_LIVE_TESTNET')" style="border-color:var(--amber);color:var(--amber);font-weight:700;">🟧 F10 Live Testnet (f10_)</button>
         <button class="fbtn" id="histLaneBtn-F10_SHADOW_BOOK" onclick="selectTradeLane('F10_SHADOW_BOOK')">🟡 F10 Shadow Book (1D + Funding)</button>
+        <button class="fbtn" id="histLaneBtn-A01_SHADOW" onclick="selectTradeLane('A01_SHADOW')" style="border-color:var(--cyan);color:var(--cyan);font-weight:700;">🤖 A01 AI Shadow</button>
         <button class="fbtn" id="histLaneBtn-LEGACY_SCANNER_ARCHIVED" onclick="selectTradeLane('LEGACY_SCANNER_ARCHIVED')">⚪ Legacy Scanner</button>
       </div>
 
@@ -1841,6 +1843,38 @@ function toggleTheme() {
   if (allDailyPnlPoints.length) renderDailyPnlChart(allDailyPnlPoints);
 }
 
+const TAB_GUIDES = {
+  dashboard: { t: 'Overview Dashboard', d: 'High-level status of live F09 testnet balance, open positions, recent signals, and system health.', s: 'Deribit Testnet (f09_) + Signals cache', m: 'Live Monitoring' },
+  signals: { t: 'Scanner Signals', d: 'Latest 15m/4H technical & ML scan candidates scored for trend alignment and liquidity.', s: 'signals.json / live market scan', m: 'Read-only Feed' },
+  market: { t: 'Market Screener', d: 'Live 24h gainers/losers and volatility overview across the monitored crypto perpetual universe.', s: 'Deribit / Mainnet public tickers', m: 'Market Data' },
+  trades: { t: 'Open Trades (Lane-Isolated)', d: 'Active positions strictly separated by lane (F09, F10, A01 Shadow, X01, Legacy) — never pooled together.', s: 'Neon Postgres (neondb, f10db, a01db)', m: 'Live + Shadow Switcher' },
+  paper: { t: 'Paper Trading Sandbox', d: 'Simulated paper portfolio for manual/automated sandbox testing without touching testnet/mainnet orders.', s: 'Render / repo paper state JSON', m: 'Simulated Paper' },
+  history: { t: 'Trade History & Attribution', d: 'Closed trade & resolved shadow history with filters by lane (including A01 AI Shadow), symbol, direction, and reason.', s: 'Neon Postgres / lane-specific ledger', m: 'Audited History' },
+  performance: { t: 'Performance Breakdown', d: 'Win/loss distribution, coin-by-coin PnL cards, best/worst trade, and realized equity progression.', s: 'Active History Lane selection', m: 'Post-Trade Stats' },
+  f10: { t: 'F10 1D Zarattini Ensemble', d: 'Daily (1D) breakout study: 20_40_60_ALIGNED live on deribit_testnet_f10 plus 3 Mainnet shadow books with real funding.', s: 'Neon f10db (readonly) + Mainnet quotes', m: 'Pre-Registered Live + Shadow' },
+  a01: { t: 'A01 AI Shadow Meta-Filter', d: 'Multi-family $0 free-tier LLM probability filter (Gemini, Groq, OpenRouter) grading blinded breakout packets with zero orders.', s: 'Neon a01db (readonly) + Mainnet prices', m: 'Shadow Only (0 Orders)' },
+  x01: { t: 'X01 Plumbing & Chaos Harness', d: 'Daily exchange mechanics & fault-injection probe (stops, partial fills, orphan cancels, lease fencing) validating Deribit reliability.', s: 'Neon neondb (x01_ account)', m: 'Testnet Plumbing Canary' },
+  quant: { t: 'F09 Shadow & Gates (Quant Analytics)', d: 'Live Neon F09 forward cycles, gate funnel decisions, equity/drawdown curves, and 3.6-year Mainnet baseline comparisons.', s: 'Neon neondb (f09_forward_cycles) or Legacy toggle', m: 'Forward Study & Gates' },
+  execution: { t: 'Execution Microstructure', d: 'Order slippage, fee drag, volume traded, and gross-vs-net attribution across executed trades.', s: 'Execution analytics JSON', m: 'Fill Quality' },
+  intel: { t: 'AI Intelligence & Autopsy', d: 'AI Watchtower alerts, post-trade forensic autopsy summaries, CUSUM drift tracking, and research findings.', s: 'eye_history / autopsy webhooks', m: 'System Intelligence' },
+  watchtower: { t: 'AI Watchtower Ledger', d: 'Grouped lifecycle issue tracker (Open vs Auto-Resolved) covering workflow failures, protection gaps, and ledger invariants.', s: 'Watchtower persistent JSON + Gist', m: 'Ops Diagnostics' },
+  modelhealth: { t: 'Model Health & Calibration', d: 'Calibration accuracy buckets and hurdle thresholds for legacy ML predictors.', s: '/api/model_health', m: 'Diagnostics' },
+  config: { t: 'Configuration & Guardrails', d: 'Read-only runtime strategy parameters, risk caps, and monitored coin universe settings.', s: 'Bot config state', m: 'Settings' },
+  monitor: { t: 'System Monitor', d: 'Real-time service latency, scheduler heartbeats, and API connectivity diagnostics.', s: '/api/monitor', m: 'Live Healthcheck' }
+};
+
+function injectTabGuides() {
+  Object.entries(TAB_GUIDES).forEach(([id, g]) => {
+    const pg = document.getElementById('page-' + id);
+    if (!pg || pg.querySelector('.tab-guide-box')) return;
+    const box = document.createElement('details');
+    box.className = 'tab-guide-box';
+    box.style.cssText = 'margin-bottom:12px;border:1px solid var(--border,#243044);border-radius:8px;background:rgba(15,23,42,0.55);padding:7px 12px;font-size:11px;color:var(--text3);';
+    box.innerHTML = `<summary style="cursor:pointer;list-style:none;display:flex;align-items:center;justify-content:space-between;gap:8px;color:var(--text2);font-weight:600;"><span>ℹ️ <b>${paperEsc(g.t)}</b> — ${paperEsc(g.d)}</span><span style="font-size:10px;color:var(--cyan);white-space:nowrap;">[${paperEsc(g.m)}] ▾</span></summary><div style="margin-top:6px;padding-top:6px;border-top:1px solid var(--border,#243044);line-height:1.5;"><div><b>Data Source:</b> ${paperEsc(g.s)} · <b>Scope:</b> ${paperEsc(g.m)}</div></div>`;
+    pg.insertBefore(box, pg.firstChild);
+  });
+}
+
 function showPage(id) {
   document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
   document.querySelectorAll('.nav-item').forEach(n => n.classList.remove('active'));
@@ -1851,7 +1885,7 @@ function showPage(id) {
   if (nv) nv.classList.add('active');
   document.getElementById('pageTitle').textContent = PAGES[id] || id;
 
-  if (id === 'quant') { fetchAnalytics(); fetchLanesOverview(); }
+  if (id === 'quant') { window.loadLiveQuantAnalytics(); fetchLanesOverview(); window.loadF09BacktestBaseline(); }
   if (id === 'f10') fetchF10Telemetry();
   if (id === 'a01') fetchA01Telemetry();
   if (id === 'x01') fetchLanesOverview();
@@ -2298,7 +2332,7 @@ let cachedLanesOverview = null;
 
 async function selectTradeLane(laneId) {
   activeTradeLane = laneId;
-  ['F09_LIVE_TESTNET', 'F09_SHADOW_GATES', 'F10_LIVE_TESTNET', 'F10_SHADOW_BOOK', 'X01_PLUMBING_MONITOR', 'LEGACY_SCANNER_ARCHIVED'].forEach(id => {
+  ['F09_LIVE_TESTNET', 'F09_SHADOW_GATES', 'F10_LIVE_TESTNET', 'F10_SHADOW_BOOK', 'A01_SHADOW', 'X01_PLUMBING_MONITOR', 'LEGACY_SCANNER_ARCHIVED'].forEach(id => {
     const btn = document.getElementById('laneBtn-' + id);
     if (btn) btn.classList.toggle('active', id === laneId);
     const hbtn = document.getElementById('histLaneBtn-' + id);
@@ -2343,11 +2377,29 @@ async function fetchA01Telemetry() {
 
   const rt = document.getElementById('a01ResolvedTable');
   if (rt) {
-    rt.innerHTML = resList.length
-      ? resList.slice(0, 40).map(r =>
-          `<div style="padding:5px 0;border-bottom:1px solid var(--border);"><b>${paperEsc(r.symbol)}</b> ${paperEsc(r.signal)} · <code>${paperEsc(r.model_key)}</code> · ${paperEsc(r.action)} (p=${Number(r.p_win || 0).toFixed(2)}) &rarr; <b>y=${paperEsc(r.y_win)}</b> (${r.realized_r != null ? Number(r.realized_r).toFixed(3) + 'R' : '—'}) · ${paperEsc(r.resolved_reason || '')}</div>`
-        ).join('')
-      : 'No resolved A01 evaluations yet.';
+    if (resList.length) {
+      rt.innerHTML = `<div style="overflow-x:auto;"><table class="htable"><thead><tr><th>#</th><th>Symbol</th><th>Model</th><th>Dir</th><th>Action</th><th>P(+1R)</th><th>Entry</th><th>Stop / +1R</th><th>Realized R</th><th>Result</th><th>Opened</th><th>Reason</th></tr></thead><tbody>${resList.slice(0, 60).map((r, i) => {
+        const dec = (Number(r.entry || 1) < 10) ? 4 : 2;
+        const win = Number(r.y_win || 0) > 0 || Number(r.realized_r || 0) > 0;
+        const rr = r.realized_r != null ? ((Number(r.realized_r) >= 0 ? '+' : '') + Number(r.realized_r).toFixed(3) + ' R') : '—';
+        return `<tr>
+          <td style="color:var(--text3);font-size:10px">${i + 1}</td>
+          <td style="color:var(--text);font-weight:700">${paperEsc(r.symbol)}</td>
+          <td style="color:var(--text3);font-size:10px">${paperEsc(r.model_key)}</td>
+          <td><span class="tag ${r.signal === 'BUY' ? 'buy' : 'sell'}">${paperEsc(r.signal)}</span></td>
+          <td style="font-weight:700">${paperEsc(r.action)}</td>
+          <td style="font-family:var(--mono);">${(Number(r.p_win || 0) * 100).toFixed(1)}%</td>
+          <td style="color:var(--blue)">${fp(r.entry, dec)}</td>
+          <td style="color:var(--text3);font-size:10px">${fp(r.stop, dec)} / ${fp(r.tp1, dec)}</td>
+          <td style="color:${win ? 'var(--green)' : 'var(--red)'};font-weight:700">${rr}</td>
+          <td><span class="tag ${win ? 'win' : 'loss'}">${win ? 'WIN' : 'LOSS'}</span></td>
+          <td style="color:var(--text3);font-size:10px">${r.opened_at ? new Date(r.opened_at).toLocaleDateString() : '—'}</td>
+          <td style="color:var(--text3);font-size:10px">${paperEsc(r.resolved_reason || '—')}</td>
+        </tr>`;
+      }).join('')}</tbody></table></div>`;
+    } else {
+      rt.innerHTML = 'No resolved A01 evaluations yet.';
+    }
   }
 }
 
@@ -2575,8 +2627,8 @@ async function fetchOpenTrades() {
   if (badge) badge.textContent = count + ' active';
 
   const html = tradesArray.length ? tradesArray.map(t =>
-    String(t.lane || '').startsWith('F10_')
-      ? buildF10OpenTradeCard(t, String(t.lane) === 'F10_SHADOW_BOOK')
+    (String(t.lane || '').startsWith('F10_') || String(t.lane || '') === 'A01_SHADOW')
+      ? buildF10OpenTradeCard(t, String(t.lane) === 'F10_SHADOW_BOOK' || String(t.lane) === 'A01_SHADOW')
       : renderTradeCard(t)
   ).join('') :
     '<div class="empty" style="text-align:center;padding:40px;color:var(--text3);"><div style="font-size:36px;margin-bottom:10px;">📭</div><div>No open trades.<br><small>Bot scans every 15 min.</small></div></div>';
@@ -3385,7 +3437,8 @@ function renderHistoryFiltered() {
   const el_wr= document.getElementById('h-wr');
   if(el_wr) { el_wr.textContent = wr ? (wr+'%') : '—'; el_wr.className = 'stat-value '+(parseFloat(wr)>=60?'green':parseFloat(wr)>=40?'amber':'red'); }
   const el_p = document.getElementById('h-pnl');
-  if(el_p) { el_p.textContent = (tpnl>0?'+':'')+tpnl.toFixed(4); el_p.style.color = tpnl>=0?'var(--green)':'var(--red)'; }
+  const isRUnit = real.length > 0 && real.every(t => t.pnl_unit === 'R');
+  if(el_p) { el_p.textContent = (tpnl>0?'+':'')+tpnl.toFixed(isRUnit?3:4)+(isRUnit?' R':''); el_p.style.color = tpnl>=0?'var(--green)':'var(--red)'; }
 
   const histBadge = document.getElementById('histBadge');
   if (histBadge) histBadge.textContent = total + ' trades';
@@ -3409,7 +3462,7 @@ function renderHistoryFiltered() {
       <td><span class="tag ${t.signal==='BUY'?'buy':'sell'}">${t.signal||'—'}</span></td>
       <td style="color:var(--blue)">${fp(t.entry,dec)}</td>
       <td>${fp(t.close_price,dec)}</td>
-      <td style="color:${win?'var(--green)':'var(--red)'};font-weight:700">${(parseFloat(t.pnl || 0)>0?'+':'')}${(parseFloat(t.pnl || 0)).toFixed(4)}</td>
+      <td style="color:${win?'var(--green)':'var(--red)'};font-weight:700">${(parseFloat(t.pnl || 0)>0?'+':'')}${(parseFloat(t.pnl || 0)).toFixed(t.pnl_unit==='R'?3:4)}${t.pnl_unit==='R'?' R':''}</td>
       <td><span class="tag ${win?'win':'loss'}">${win?'WIN':'LOSS'}</span></td>
       <td style="color:var(--text3)">${t.opened_at?new Date(t.opened_at).toLocaleDateString():' —'}</td>
       <td style="color:var(--text3)">${dur}</td>
@@ -3656,6 +3709,12 @@ async function fetchBtcAtr() {
 async function fetchAnalytics() {
   const d = await apiFetch('/api/analytics', null);
   if (!d || !d.ok) return;
+  window._legacyAnalyticsData = d;
+  window._legacyEqBackup = [...(d.equity_curve || [])];
+  window._legacyPnlBackup = [...(d.daily_pnl || [])];
+  if (window._quantState && window._quantState.source === 'NEON' && window._quantState.liveData && window._quantState.liveData.ok) {
+    return;
+  }
 
   document.getElementById('q-sharpe').textContent = d.sharpe_ratio != null ? d.sharpe_ratio : '—';
   document.getElementById('q-sortino').textContent = d.sortino_ratio != null ? d.sortino_ratio : '—';
@@ -3724,6 +3783,10 @@ function renderEquityChart(points) {
   const isLight = document.body.classList.contains('light-theme');
   const gridColor = isLight ? 'rgba(0,0,0,0.06)' : 'rgba(255,255,255,0.05)';
   const labelColor = isLight ? '#64748b' : '#94a3b8';
+  const eqVals = allEquityPoints.map(p => Number(p.equity || 0));
+  const minEq = eqVals.length ? Math.min(...eqVals) : 0;
+  const maxEq = eqVals.length ? Math.max(...eqVals) : 0;
+  const flatPad = (eqVals.length && minEq === maxEq) ? Math.max(10, Math.abs(minEq) * 0.01) : 0;
 
   equityChartInst = new Chart(ctx, {
     type: 'line',
@@ -3763,7 +3826,7 @@ function renderEquityChart(points) {
       },
       scales: {
         x: { grid: { color: gridColor }, ticks: { color: labelColor, font: { family: 'JetBrains Mono', size: 10 }, maxTicksLimit: 10 } },
-        y: { grid: { color: gridColor }, ticks: { color: '#10b981', font: { family: 'JetBrains Mono', size: 11 } } }
+        y: { grid: { color: gridColor }, suggestedMin: flatPad ? (minEq - flatPad) : undefined, suggestedMax: flatPad ? (maxEq + flatPad) : undefined, ticks: { color: '#10b981', font: { family: 'JetBrains Mono', size: 11 } } }
       }
     }
   });
@@ -3778,6 +3841,10 @@ function renderDailyPnlChart(dailyPoints) {
   const isLight = document.body.classList.contains('light-theme');
   const gridColor = isLight ? 'rgba(0,0,0,0.06)' : 'rgba(255,255,255,0.05)';
   const labelColor = isLight ? '#64748b' : '#94a3b8';
+  const eqVals = allEquityPoints.map(p => Number(p.equity || 0));
+  const minEq = eqVals.length ? Math.min(...eqVals) : 0;
+  const maxEq = eqVals.length ? Math.max(...eqVals) : 0;
+  const flatPad = (eqVals.length && minEq === maxEq) ? Math.max(10, Math.abs(minEq) * 0.01) : 0;
 
   dailyPnlChartInst = new Chart(ctx, {
     type: 'bar',
@@ -4715,6 +4782,18 @@ window.applyQuantSlider = function() {
   const lbl = document.getElementById('quant-range-label');
   const meta = document.getElementById('quant-source-meta');
   const live = window._quantState.liveData;
+  const setKpi = (id, labelTxt, valTxt, subTxt) => {
+    const valEl = document.getElementById(id);
+    if (!valEl) return;
+    valEl.textContent = valTxt;
+    const card = valEl.closest('.stat-card');
+    if (card) {
+      const l = card.querySelector('.stat-label');
+      const s = card.querySelector('.stat-sub');
+      if (l && labelTxt) l.textContent = labelTxt;
+      if (s && subTxt) s.textContent = subTxt;
+    }
+  };
 
   if (window._quantState.source === 'NEON' && live && live.ok && (live.equity_curve || []).length) {
     const pts = live.equity_curve;
@@ -4726,13 +4805,29 @@ window.applyQuantSlider = function() {
     }
     const n = slider ? Math.min(pts.length, Math.max(2, Number(slider.value))) : pts.length;
     if (lbl) lbl.textContent = (n >= pts.length) ? `All (${pts.length})` : `Last ${n}`;
-    if (meta) meta.textContent = `Live Neon F09 ? ${live.cycles_count} cycles ? Equity: $${live.latest_equity_usdc ?? '?'} USDC ? Max DD: ${live.max_drawdown_pct ?? 0}%`;
+    if (meta) meta.textContent = `Live Neon F09 · ${live.cycles_count} cycles · Equity: $${live.latest_equity_usdc ?? '?'} USDC · Max DD: ${live.max_drawdown_pct ?? 0}%`;
+    setKpi('q-sharpe', 'Live Equity (USDC)', `$${Number(live.latest_equity_usdc || 0).toFixed(2)}`, 'Deribit Testnet f09_');
+    setKpi('q-sortino', 'F09 Cycles', String(live.cycles_count || 0), `${live.official_cycles || 0} official post-clock`);
+    setKpi('q-pf', 'Gate Candidates', String(live.total_candidates || 0), 'across shown cycles');
+    setKpi('q-expect', 'Live F09 Executed', String(live.total_executed || 0), '0 real trades if regime blocks');
+    setKpi('q-maxdd', 'Neon Max DD', `-$${Number(live.max_drawdown_usdc || 0).toFixed(2)}`, `${live.max_drawdown_pct ?? 0}% peak to trough`);
     if (typeof renderEquityChart === 'function') renderEquityChart(pts.slice(-n));
     if (typeof renderDailyPnlChart === 'function') {
-      renderDailyPnlChart(dd.slice(-n).map(d => ({ date: d.time, pnl: d.dd_usd })));
+      const hasDd = dd.some(x => Math.abs(Number(x.dd_usd || 0)) > 0);
+      renderDailyPnlChart(hasDd
+        ? dd.slice(-n).map(d => ({ date: d.time, pnl: d.dd_usd }))
+        : bars.slice(-n).map(b => ({ date: b.time, pnl: Number(b.candidates || 0) })));
     }
     window.renderF09GateChart(bars.slice(-n));
   } else if (typeof allEquityPoints !== 'undefined') {
+    const leg = window._legacyAnalyticsData;
+    if (leg) {
+      setKpi('q-sharpe', 'Sharpe Ratio', leg.sharpe_ratio != null ? String(leg.sharpe_ratio) : '—', 'Annualized');
+      setKpi('q-sortino', 'Sortino Ratio', leg.sortino_ratio != null ? String(leg.sortino_ratio) : '—', 'Downside Risk');
+      setKpi('q-pf', 'Profit Factor', leg.profit_factor != null ? String(leg.profit_factor) : '—', 'Gross Win/Loss');
+      setKpi('q-expect', 'Expectancy (E)', leg.expectancy_usdt != null ? (leg.expectancy_usdt >= 0 ? '+$' : '-$') + Math.abs(leg.expectancy_usdt).toFixed(2) : '—', 'USDT/trade');
+      setKpi('q-maxdd', 'Max Drawdown', leg.max_drawdown_usdt != null ? '-$' + leg.max_drawdown_usdt.toFixed(2) : '—', 'Peak to Trough');
+    }
     const pts = window._legacyEqBackup || allEquityPoints || [];
     const pnl = window._legacyPnlBackup || allDailyPnlPoints || [];
     if (slider) slider.max = Math.max(5, pts.length);
@@ -4746,9 +4841,16 @@ window.applyQuantSlider = function() {
 
 window.loadLiveQuantAnalytics = async function() {
   try {
-    if (!window._legacyEqBackup && typeof allEquityPoints !== 'undefined' && allEquityPoints.length) {
-      window._legacyEqBackup = [...allEquityPoints];
-      window._legacyPnlBackup = [...(allDailyPnlPoints || [])];
+    if (!window._legacyAnalyticsData) {
+      const lr = await fetch('/api/analytics', { credentials: 'same-origin' });
+      if (lr.ok) {
+        const ld = await lr.json();
+        if (ld && ld.ok) {
+          window._legacyAnalyticsData = ld;
+          window._legacyEqBackup = [...(ld.equity_curve || [])];
+          window._legacyPnlBackup = [...(ld.daily_pnl || [])];
+        }
+      }
     }
     const r = await fetch('/api/analytics/live', { credentials: 'same-origin' });
     if (r.ok) {
@@ -4757,7 +4859,10 @@ window.loadLiveQuantAnalytics = async function() {
     }
   } catch (e) { console.warn('Live quant load error', e); }
 };
-document.addEventListener('DOMContentLoaded', () => { setTimeout(window.loadLiveQuantAnalytics, 1500); });
+document.addEventListener('DOMContentLoaded', () => {
+  injectTabGuides();
+  setTimeout(window.loadLiveQuantAnalytics, 400);
+});
 </script>
 <script>
 window.loadF09BacktestBaseline = async function() {
