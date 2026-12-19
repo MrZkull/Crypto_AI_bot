@@ -72,3 +72,29 @@ def test_autopsy_classifies_protection_anomaly_and_builds_report():
     msg = format_autopsy_telegram_html(rep)
     assert "POST-TRADE FORENSIC AUTOPSY" in msg
     assert "PROTECTION_ANOMALY" in msg
+
+
+def test_deterministic_judge_flags_stale_mutations_and_intents_over_30m():
+    verdict = deterministic_judge(
+        {
+            "agent_a_ledger": {
+                "status": "OK",
+                "admission_gate_blocking_intents": 0,
+                "unprotected_open_entries": 0,
+                "flat_unexplained_count": 0,
+                "cusum_drift": {"decay_alert": False},
+                "stale_unresolved_mutations_30m": [
+                    {"mutation_id": "mut-1234", "account_id": "deribit_testnet_f09", "operation": "EDIT", "resource_id": "ord-1", "state": "UNKNOWN", "age_min": 42.5}
+                ],
+                "stale_transient_intents_30m": [
+                    {"intent_id": "int-9999", "account_id": "deribit_testnet_f10", "instrument_id": "ETH_USDC-PERPETUAL", "state": "SUBMITTING", "age_min": 35.0}
+                ],
+            },
+            "agent_b_workflows": {"latest_workflow_runs": {}},
+            "agent_c_render": {"http_status": 200},
+        }
+    )
+    assert verdict["severity"] == "CRITICAL"
+    keys = {s["issue_key"] for s in verdict["structured_issues"]}
+    assert "ledger:stale_mutation_30m:mut-1234" in keys
+    assert "ledger:stale_intent_30m:int-9999" in keys

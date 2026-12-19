@@ -1,0 +1,51 @@
+# A01 Pre-Registration — Zero-Cost Multi-Family LLM Shadow Meta-Filter
+
+**Lane ID:** `a01_llm_shadow`  
+**Execution Status:** `SHADOW_ONLY` (0 Testnet orders, 0 Mainnet orders; no Testnet/Mainnet execution until forward + replay gates pass)  
+**Cost Ceiling:** `$0.00 / month` (Free-tier / no-credit-card API endpoints only)  
+**Budgeted Engineering Time-Box:** `<= 2 hours / week` (never starves F09 / F10 / X01 monitoring)  
+**Parent Contract Safety:** Does **not** modify `F09`, `F10`, or `EXECUTION_HASH_FILES` (`exec_code_hash` remains `5cc3e0a9ab514e03d0a2a375405c1e7b8964a8777cd0559a8a1bf2900d6a28fe`). Any `A01` failure is isolated and cannot fail `F09`, `F10`, or `X01`.
+
+---
+
+## 1. Registered Hypothesis
+
+- **H1 (Meta-Filter Value-Add):** On raw 4H and 1D Donchian breakout candidates across the 26-symbol Deribit Mainnet universe, an ensemble of **2 distinct LLM families** prompting strictly blinded, scale-normalized numeric packets predicts `P(reaches +1R before -1R)` with **positive Brier Skill Score (`BSS > 0`)** relative to a causal `LogisticRegression` base-rate baseline, and improves **paired `mean_r`** of accepted (`PASS`/`HALF`) vs. rejected (`VETO`) candidates.
+- **No Unconstrained Entries:** In Phase 1, `A01` operates strictly as a bounded classifier (`p_win in [0, 1]`, `action in {PASS, HALF, VETO}`), with **no external tools / web search** and **no autonomous order placement**.
+
+---
+
+## 2. Pinned Zero-Cost Candidate Models (Bake-Off Registry)
+
+Every model evaluated in replay or shadow counts toward the cumulative `A01` trial count (`N_a01`):
+
+| Registry Key | Provider | Pinned Model ID | Family | Tier / Cost | Notes & Cutoff Audit |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `logistic_baseline` | Local (`sklearn`) | `LogisticBaseRateBaseline_v1` | Statistical | `$0` local | Strict causal expanding window; Brier skill denominator |
+| `gemini_flash` | Google AI Studio (`GEMINI_API_KEY`) | `gemini-3.8-flash` | Google Gemini | `$0` Free Tier (no card) | Primary Google family candidate; check checkpoint cutoff pre-2026-07-01 before OOT credit |
+| `gemini_flash_lite` | Google AI Studio (`GEMINI_API_KEY`) | `gemini-3.5-flash-lite` | Google Gemini | `$0` Free Tier (no card) | Cheaper/faster Google tier |
+| `groq_qwen3` | Groq (`GROQ_API_KEY`) | `qwen/qwen3-32b` | Alibaba Qwen | `$0` Free Tier (no card) | Distinct open-weight family (`10 RPM / 100 RPD` free limits) |
+| `groq_gpt_oss` | Groq (`GROQ_API_KEY`) | `openai/gpt-oss-120b` | Open-Weight GPT-OSS | `$0` Free Tier (no card) | Distinct open-weight family (`10 RPM / 100 RPD` free limits) |
+| `openrouter_deepseek_free` | OpenRouter (`OPENROUTER_API_KEY`) | `deepseek/deepseek-r1-0528:free` | DeepSeek R1 | `$0` `:free` endpoint (no card) | Enforces `:free` suffix in code (`50 RPD` cap without top-up); pre-July-2026 release (`2025-05-28`) |
+| `openrouter_llama_free` | OpenRouter (`OPENROUTER_API_KEY`) | `meta-llama/llama-3.3-70b-instruct:free` | Meta Llama | `$0` `:free` endpoint (no card) | Enforces `:free` suffix in code; pre-July-2026 release (`2024-12`) |
+
+> **Important Cutoff Rule:** For the **July 1 – Dec 19, 2026** blinded replay, any model checkpoint published after `2026-07-01` (or with an unverified post-July-2026 cutoff) is explicitly tagged `CUTOFF_UNVERIFIED_FOR_OOT` and **cannot** claim uncontaminated out-of-time replay validity without subsequent forward-only shadow confirmation.
+
+---
+
+## 3. Prompt Integrity, Scoring Metrics & Promotion / Stop Rules
+
+- **Prompt Hash (`A01_PROMPT_HASH`):** Verified dynamically by `a01_llm_shadow.compute_a01_prompt_hash()` and logged on every replay & shadow decision row. Inputs are blinded (`ASSET_01..ASSET_26`, relative bar index `T-k..T0`, ATR-normalized price trajectories so absolute dollar levels never leak ticker/date).
+- **Mandatory Evaluation Metrics (Never Ranked by Win Rate):**
+  1. **Brier Score (`BS`)** and **Brier Skill Score (`BSS = 1 - BS_model / BS_logistic_baseline`)**.
+  2. **Expected Calibration Error (`ECE`)** across probability bins.
+  3. **Paired Mean R** (`PASS=1.0`, `HALF=0.5` weighted vs. `VETO` counterfactual outcomes via `scripts/f09_counterfactual_outcomes.py`).
+  4. **Veto Precision** (`P(outcome <= 0R | VETO)`).
+  5. **Repeat-Run Stability** (`stdev(p_win)` and action flip rate over `5` identical runs).
+  6. **Cost / Latency per Decision** (`$0.00` strict cap) and **Prompt-Injection Resistance** (adversarial benchmark pass rate).
+- **Ensemble Rule:** Default promotion candidate is an **equal-weight probability average of the top 2 distinct model families** by `BSS`, verified to beat or match the best single model.
+- **Minimum Sample & Hard Stop Rule:**
+  - **5-Month Replay Gate:** Must beat `LogisticBaseRateBaseline_v1` (`BSS > 0`), maintain `ECE <= 0.12`, and pass `100%` of prompt-injection checks before promoting an ensemble to forward tracking priority.
+  - **Forward Shadow Gate (Real Mainnet Prices/Funding/Spread):** Minimum **`N >= 60` cluster-adjusted forward breakout evaluations** (minimum 30 calendar days) with positive forward `BSS > 0` and positive paired `mean_r` spread (`accepted > vetoed`) before proposing an isolated Testnet plumbing lane (`deribit_testnet_a01` + `a01db`).
+  - **Stop Rule:** If forward `BSS <= 0`, `ECE > 0.12`, or `paired_mean_r(accepted) <= paired_mean_r(vetoed)` after `N >= 60` clustered evaluations, **archive/stop `A01`** without promoting to Testnet or Mainnet.
+- **UI Rule:** Weekly auto-generated Markdown report (`a01_weekly_report.md` artifact / log); **no dashboard tab** until forward shadow justifies UI investment.

@@ -2,6 +2,8 @@ name: CryptoBot AI - F10 Daily Risk Baseline
 
 on:
   schedule:
+    # Pre-midnight fallback before GitHub 00:00Z queue congestion + 00:03-00:18Z opening window
+    - cron: '45,55 23 * * *'
     - cron: '3,8,13,18 0 * * *'
   workflow_dispatch:
 

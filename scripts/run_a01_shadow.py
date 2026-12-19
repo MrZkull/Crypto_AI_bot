@@ -1,0 +1,436 @@
+#!/usr/bin/env python3
+"""Isolated A01 Forward Shadow Runner (Zero Orders, Separate DB & Workflow).
+
+- Evaluates latest closed 4H Donchian breakout candidates on live Deribit Mainnet bars
+  plus live Mainnet spread_bps and passive options-surface telemetry (DVOL / RR25 / slope).
+- Scores each blinded packet with LogisticBaseRateBaseline + free-tier LLMs ($0 cap).
+- Resolves prior open shadow decisions with true future Mainnet bar outcomes (+1R vs -1R
+  and F09 trailing R) and generates a weekly Markdown scorecard (no UI tab yet).
+- Fails closed against writing to `neondb` or `f10db`.
+"""
+from __future__ import annotations
+
+import argparse
+import gzip
+import json
+import math
+import os
+import sqlite3
+import sys
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+import pandas as pd
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from a01_llm_shadow import (
+    A01_PROMPT_HASH,
+    A01_PROMPT_VERSION,
+    LogisticBaseRateBaseline,
+    available_free_models,
+    build_blinded_candidate_packet,
+    call_free_llm_model,
+    compute_brier_score,
+    score_replay_predictions,
+)
+from config import SYMBOLS
+from scripts.archive_alt_data import extract_alt_data_features
+from scripts.f09_counterfactual_outcomes import simulate_trade
+from scripts.run_a01_replay_bakeoff import fetch_deribit_mainnet_4h_bars, first_hit_1r_label
+
+
+def verify_a01_postgres_isolation(conn: Any) -> dict[str, Any]:
+    row = conn.execute("SELECT current_database() AS db_name, current_user AS db_user").fetchone()
+    db_name = str((row[0] if isinstance(row, tuple) else row["db_name"]) or "").lower()
+    db_user = str((row[1] if isinstance(row, tuple) else row["db_user"]) or "")
+    if db_name in {"neondb", "f10db"}:
+        raise RuntimeError(
+            f"A01_ISOLATION_PREFLIGHT_FAILED: A01_NEON_DSN must not share F09/F10 database '{db_name}'; use dedicated '/a01db'."
+        )
+    return {"isolated": True, "db_name": db_name, "db_user": db_user}
+
+
+class A01ShadowStore:
+    def __init__(self, *, dsn: str = "", sqlite_path: str = "artifacts/a01_shadow.sqlite3") -> None:
+        self.is_pg = bool(dsn.strip())
+        self.dsn = dsn.strip()
+        if self.is_pg:
+            import psycopg
+            from psycopg.rows import dict_row
+
+            sslmode = os.getenv("EXECUTION_LEDGER_SSLMODE", "verify-full").strip().lower()
+            kwargs: dict[str, Any] = {"sslmode": sslmode, "row_factory": dict_row, "connect_timeout": 15}
+            if sslmode in {"verify-ca", "verify-full"} and "sslrootcert=" not in self.dsn.lower():
+                try:
+                    import certifi
+                    kwargs["sslrootcert"] = certifi.where()
+                except Exception:
+                    pass
+            self._conn = psycopg.connect(self.dsn, **kwargs)
+            verify_a01_postgres_isolation(self._conn)
+            ddl = (REPO_ROOT / "migrations" / "013_a01_shadow_tables.sql").read_text(encoding="utf-8")
+            self._conn.execute(ddl)
+            self._conn.commit()
+        else:
+            p = Path(sqlite_path)
+            if str(p) == ":memory:":
+                raise ValueError("Refusing :memory: store for A01 shadow")
+            p.parent.mkdir(parents=True, exist_ok=True)
+            self._conn = sqlite3.connect(str(p))
+            self._conn.row_factory = sqlite3.Row
+            self._conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS a01_shadow_cycles (
+                    cycle_id TEXT PRIMARY KEY,
+                    prompt_version TEXT NOT NULL,
+                    prompt_hash TEXT NOT NULL,
+                    models_json TEXT NOT NULL,
+                    candidates_scored INTEGER NOT NULL DEFAULT 0,
+                    outcomes_resolved INTEGER NOT NULL DEFAULT 0,
+                    payload_json TEXT NOT NULL,
+                    created_at REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS a01_shadow_decisions (
+                    decision_id TEXT PRIMARY KEY,
+                    cycle_id TEXT NOT NULL,
+                    candidate_id TEXT NOT NULL,
+                    symbol TEXT NOT NULL,
+                    timeframe TEXT NOT NULL,
+                    side TEXT NOT NULL,
+                    bar_ts_ms INTEGER NOT NULL,
+                    entry_price REAL NOT NULL,
+                    atr REAL NOT NULL,
+                    model_key TEXT NOT NULL,
+                    family TEXT NOT NULL,
+                    cutoff_pre_2026_07_01 INTEGER NOT NULL DEFAULT 1,
+                    p_win REAL NOT NULL,
+                    action TEXT NOT NULL,
+                    reason_code TEXT NOT NULL,
+                    cost_usd REAL NOT NULL DEFAULT 0.0,
+                    latency_ms REAL NOT NULL DEFAULT 0.0,
+                    features_json TEXT NOT NULL,
+                    resolved INTEGER NOT NULL DEFAULT 0,
+                    y_win INTEGER,
+                    realized_r REAL,
+                    resolved_reason TEXT,
+                    resolved_at REAL,
+                    created_at REAL NOT NULL,
+                    UNIQUE (candidate_id, model_key)
+                );
+                """
+            )
+            self._conn.commit()
+
+    def _q(self, query: str) -> str:
+        return query.replace("?", "%s") if self.is_pg else query
+
+    def fetchall(self, query: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
+        cur = self._conn.execute(self._q(query), params)
+        return [dict(r) for r in cur.fetchall()]
+
+    def execute(self, query: str, params: tuple[Any, ...] = ()) -> None:
+        self._conn.execute(self._q(query), params)
+        self._conn.commit()
+
+    def close(self) -> None:
+        self._conn.close()
+
+
+def _latest_archived_options_surface() -> dict[str, float]:
+    arch_dir = REPO_ROOT / "data" / "archives"
+    if not arch_dir.exists():
+        return {}
+    files = sorted(arch_dir.glob("*.json.gz"), reverse=True)
+    for p in files[:3]:
+        try:
+            with gzip.open(p, "rt", encoding="utf-8") as gz:
+                snap = json.load(gz)
+            return extract_alt_data_features(snap)
+        except Exception:
+            continue
+    return {}
+
+
+def resolve_open_a01_decisions(
+    store: A01ShadowStore,
+    bars_by_symbol: Mapping[str, pd.DataFrame],
+    *,
+    f09_spec: Mapping[str, Any],
+    now_ts: float,
+) -> int:
+    """Resolve previously logged A01 forward shadow decisions using strictly future Mainnet bars."""
+    unresolved = store.fetchall("SELECT * FROM a01_shadow_decisions WHERE resolved = ?", (False if store.is_pg else 0,))
+    if not unresolved:
+        return 0
+    stop_mult = float(f09_spec.get("exit_rule", {}).get("initial_stop_atr_mult", 2.0))
+    resolved_cnt = 0
+    for row in unresolved:
+        sym = str(row["symbol"])
+        df = bars_by_symbol.get(sym)
+        if df is None or df.empty:
+            continue
+        bar_ts = int(row["bar_ts_ms"])
+        fut = df[df["timestamp_ms"].astype("int64") > bar_ts].sort_values("timestamp_ms")
+        if fut.empty:
+            continue
+        fut_recs = fut[["open", "high", "low", "close"]].to_dict("records")
+        y_win, y_tag = first_hit_1r_label(
+            side=str(row["side"]),
+            entry=float(row["entry_price"]),
+            atr=float(row["atr"]),
+            bars=fut_recs,
+            stop_mult=stop_mult,
+            max_bars=120,
+            round_trip_cost_bps=21.0,
+        )
+        sim = simulate_trade(
+            side=str(row["side"]),
+            entry=float(row["entry_price"]),
+            atr=float(row["atr"]),
+            bars=fut_recs,
+            spec=f09_spec,
+            max_bars=120,
+            round_trip_cost_bps=21.0,
+        )
+        # Only mark resolved once a true terminal exit or 120-bar timeout occurred (never resolve while still open mid-trade!)
+        if y_tag in {"TP_1R_FIRST", "SL_FIRST"} and sim.get("reason") in {"STOP", "TIME_STOP_OPEN"} and (sim.get("reason") == "STOP" or len(fut_recs) >= 120):
+            store.execute(
+                """
+                UPDATE a01_shadow_decisions
+                SET resolved = ?, y_win = ?, realized_r = ?, resolved_reason = ?, resolved_at = ?
+                WHERE decision_id = ?
+                """,
+                (True if store.is_pg else 1, int(y_win), float(sim["r"]), str(sim["reason"]), float(now_ts), str(row["decision_id"])),
+            )
+            resolved_cnt += 1
+    return resolved_cnt
+
+
+def detect_latest_mainnet_breakouts(
+    bars_by_symbol: Mapping[str, pd.DataFrame],
+) -> list[dict[str, Any]]:
+    """Detect latest closed-bar raw 4H Donchian(40) breakouts across all 26 symbols."""
+    btc_df = bars_by_symbol.get("BTCUSDT")
+    btc_dist = 0.0
+    if btc_df is not None and len(btc_df) >= 50:
+        bc = btc_df["close"].astype(float)
+        bh = btc_df["high"].astype(float)
+        bl = btc_df["low"].astype(float)
+        b_atr = pd.concat([bh - bl, (bh - bc.shift(1)).abs(), (bl - bc.shift(1)).abs()], axis=1).max(axis=1).rolling(14).mean()
+        b_ema = bc.ewm(span=200, adjust=False).mean()
+        if float(b_atr.iloc[-1] or 0.0) > 0:
+            btc_dist = float((bc.iloc[-1] - b_ema.iloc[-1]) / b_atr.iloc[-1])
+
+    alt_feats = _latest_archived_options_surface()
+    cands: list[dict[str, Any]] = []
+    for idx_s, (sym, df) in enumerate(sorted(bars_by_symbol.items()), start=1):
+        if df is None or len(df) < 50:
+            continue
+        d = df.sort_values("timestamp_ms").drop_duplicates("timestamp_ms").reset_index(drop=True)
+        h = d["high"].astype(float)
+        l = d["low"].astype(float)
+        c = d["close"].astype(float)
+        v = d["volume"].astype(float)
+        atr = pd.concat([h - l, (h - c.shift(1)).abs(), (l - c.shift(1)).abs()], axis=1).max(axis=1).rolling(14).mean()
+        ema = c.ewm(span=200, adjust=False).mean()
+        dh40 = h.rolling(40).max().shift(1)
+        dl40 = l.rolling(40).min().shift(1)
+        vmed = v.rolling(30, min_periods=1).median()
+
+        close_i = float(c.iloc[-1])
+        atr_i = float(atr.iloc[-1]) if pd.notna(atr.iloc[-1]) else 0.0
+        dh_i = float(dh40.iloc[-1]) if pd.notna(dh40.iloc[-1]) else math.nan
+        dl_i = float(dl40.iloc[-1]) if pd.notna(dl40.iloc[-1]) else math.nan
+        if atr_i <= 0 or not math.isfinite(dh_i) or not math.isfinite(dl_i):
+            continue
+        if close_i > dh_i:
+            side = "BUY"
+            ex_atr = (close_i - dh_i) / atr_i
+        elif close_i < dl_i:
+            side = "SELL"
+            ex_atr = (dl_i - close_i) / atr_i
+        else:
+            continue
+
+        bar_ts_ms = int(d["timestamp_ms"].iloc[-1])
+        records = d[["open", "high", "low", "close", "volume"]].tail(12).to_dict("records")
+        cands.append({
+            "candidate_id": f"{sym}_{bar_ts_ms}_{side}",
+            "symbol": sym,
+            "asset_index": idx_s,
+            "timestamp_ms": bar_ts_ms,
+            "timeframe": "4H",
+            "side": side,
+            "entry_price": close_i,
+            "atr": atr_i,
+            "atr_pct": atr_i / max(close_i, 1e-9),
+            "breakout_exceedance_atr": ex_atr,
+            "dist_ema200_atr": float((close_i - ema.iloc[-1]) / atr_i),
+            "btc_dist_ema200_atr": btc_dist,
+            "funding_z72h": 0.0,
+            "vol_ratio_30d": float(v.iloc[-1] / max(float(vmed.iloc[-1]), 1e-9)),
+            "recent_bars": records,
+            "options_surface": {
+                k: alt_feats[k]
+                for k in ("btc_dvol", "btc_rr25_7d", "btc_iv_term_slope_7d_30d")
+                if k in alt_feats
+            },
+        })
+    return cands
+
+
+def generate_weekly_markdown_report(store: A01ShadowStore) -> str:
+    rows = store.fetchall("SELECT * FROM a01_shadow_decisions ORDER BY bar_ts_ms ASC")
+    by_model: dict[str, list[dict[str, Any]]] = {}
+    for r in rows:
+        by_model.setdefault(str(r["model_key"]), []).append(r)
+
+    lines = [
+        "# A01 Forward Shadow Weekly Summary (Zero Orders / Real Mainnet Telemetry)",
+        "",
+        f"- **Generated (UTC):** `{datetime.now(timezone.utc).isoformat()}`",
+        f"- **Prompt Hash:** `{A01_PROMPT_HASH}`",
+        f"- **Total Forward Decisions Logged:** `{len(rows)}`",
+        "",
+        "| Model | Family | Total | Resolved | Brier | BSS vs Logistic | ECE | Accepted R | Vetoed R | Delta R |",
+        "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    base_rows = [r for r in (by_model.get("logistic_baseline") or []) if r.get("resolved")]
+    base_bs = compute_brier_score([int(r["y_win"]) for r in base_rows], [float(r["p_win"]) for r in base_rows]) if base_rows else float("nan")
+    for mkey, mrows in sorted(by_model.items()):
+        res_rows = [r for r in mrows if r.get("resolved")]
+        if res_rows and math.isfinite(base_bs):
+            sc = score_replay_predictions(res_rows, res_rows, baseline_brier=base_bs)
+            lines.append(
+                f"| `{mkey}` | `{mrows[0]['family']}` | {len(mrows)} | {len(res_rows)} | "
+                f"{sc['brier_score']} | {sc['brier_skill_vs_logistic']} | {sc['ece']} | "
+                f"{sc['paired_accepted_mean_r']} | {sc['paired_vetoed_mean_r']} | {sc['paired_delta_mean_r']} |"
+            )
+        else:
+            lines.append(f"| `{mkey}` | `{mrows[0]['family']}` | {len(mrows)} | {len(res_rows)} | - | - | - | - | - | - |")
+    return "\n".join(lines) + "\n"
+
+
+def run_a01_shadow_cycle(
+    store: A01ShadowStore,
+    *,
+    bars_by_symbol: Mapping[str, pd.DataFrame] | None = None,
+    model_caller: Any = call_free_llm_model,
+    now_utc: datetime | None = None,
+    report_dir: Path | None = None,
+) -> dict[str, Any]:
+    now_dt = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    now_ts = now_dt.timestamp()
+    now_ms = int(now_ts * 1000)
+    f09_spec = json.loads((REPO_ROOT / "config" / "f09_spec_v1.json").read_text(encoding="utf-8"))
+
+    if bars_by_symbol is None:
+        start_ms = now_ms - 60 * 86_400_000
+        fetched: dict[str, pd.DataFrame] = {}
+        for sym in SYMBOLS:
+            try:
+                df = fetch_deribit_mainnet_4h_bars(sym, start_ms=start_ms, end_ms=now_ms)
+                if not df.empty:
+                    fetched[sym] = df
+            except Exception:
+                continue
+        bars_by_symbol = fetched
+
+    resolved_cnt = resolve_open_a01_decisions(store, bars_by_symbol, f09_spec=f09_spec, now_ts=now_ts)
+    candidates = detect_latest_mainnet_breakouts(bars_by_symbol)
+    models = available_free_models()
+    cycle_id = f"a01_{int(now_ts)}_{uuid.uuid4().hex[:8]}"
+    model_names = ["logistic_baseline"] + [m.model_key for m in models]
+
+    store.execute(
+        """
+        INSERT INTO a01_shadow_cycles
+        (cycle_id, prompt_version, prompt_hash, models_json, candidates_scored, outcomes_resolved, payload_json, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (cycle_id, A01_PROMPT_VERSION, A01_PROMPT_HASH, json.dumps(model_names), len(candidates), resolved_cnt, "{}", now_ts),
+    )
+
+    logged = 0
+    for cand in candidates:
+        pkt = build_blinded_candidate_packet(cand, asset_index=int(cand["asset_index"]))
+        base_pred = LogisticBaseRateBaseline(min_train_samples=15).predict_walk_forward([{**cand, "y_win": 0}])[0]
+        preds: list[tuple[str, str, bool, dict[str, Any]]] = [
+            ("logistic_baseline", "statistical", True, {**base_pred, "cost_usd": 0.0, "latency_ms": 0.0})
+        ]
+        for spec in models:
+            try:
+                out = model_caller(spec, pkt)
+                preds.append((spec.model_key, spec.family, spec.cutoff_pre_2026_07_01, out))
+            except Exception as exc:
+                preds.append((
+                    spec.model_key,
+                    spec.family,
+                    spec.cutoff_pre_2026_07_01,
+                    {"p_win": 0.45, "action": "HALF", "reason_code": f"ERR_{type(exc).__name__}", "cost_usd": 0.0, "latency_ms": 0.0},
+                ))
+
+        feats_json = json.dumps({"options_surface": cand.get("options_surface", {}), "btc_dist_ema200_atr": cand["btc_dist_ema200_atr"]})
+        for mkey, fam, pre_cut, pred in preds:
+            did = f"{cand['candidate_id']}__{mkey}"
+            existing = store.fetchall("SELECT 1 FROM a01_shadow_decisions WHERE candidate_id = ? AND model_key = ?", (cand["candidate_id"], mkey))
+            if existing:
+                continue
+            store.execute(
+                """
+                INSERT INTO a01_shadow_decisions
+                (decision_id, cycle_id, candidate_id, symbol, timeframe, side, bar_ts_ms, entry_price, atr,
+                 model_key, family, cutoff_pre_2026_07_01, p_win, action, reason_code, cost_usd, latency_ms,
+                 features_json, resolved, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    did, cycle_id, cand["candidate_id"], cand["symbol"], cand["timeframe"], cand["side"],
+                    int(cand["timestamp_ms"]), float(cand["entry_price"]), float(cand["atr"]),
+                    mkey, fam, (bool(pre_cut) if store.is_pg else int(bool(pre_cut))),
+                    float(pred["p_win"]), str(pred["action"]), str(pred["reason_code"]),
+                    float(pred.get("cost_usd") or 0.0), float(pred.get("latency_ms") or 0.0),
+                    feats_json, (False if store.is_pg else 0), now_ts,
+                ),
+            )
+            logged += 1
+
+    weekly_md = generate_weekly_markdown_report(store)
+    out_root = Path(report_dir) if report_dir is not None else (REPO_ROOT / "reports")
+    rep_path = out_root / "a01_weekly_report.md"
+    rep_path.parent.mkdir(parents=True, exist_ok=True)
+    rep_path.write_text(weekly_md, encoding="utf-8")
+
+    return {
+        "cycle_id": cycle_id,
+        "prompt_hash": A01_PROMPT_HASH,
+        "models": model_names,
+        "candidates_detected": len(candidates),
+        "decisions_logged": logged,
+        "outcomes_resolved": resolved_cnt,
+        "weekly_report_path": str(rep_path),
+    }
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Run isolated A01 shadow cycle (zero live/testnet orders).")
+    parser.add_argument("--sqlite-path", default="artifacts/a01_shadow.sqlite3")
+    args = parser.parse_args(argv)
+
+    dsn = (os.getenv("A01_NEON_DSN") or "").strip()
+    store = A01ShadowStore(dsn=dsn, sqlite_path=args.sqlite_path)
+    try:
+        res = run_a01_shadow_cycle(store)
+        print(json.dumps(res, indent=2))
+        return 0
+    finally:
+        store.close()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

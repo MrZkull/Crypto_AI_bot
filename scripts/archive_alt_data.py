@@ -374,6 +374,68 @@ def extract_alt_data_features(snapshot: dict[str, Any]) -> dict[str, float]:
     return feats
 
 
+def collect_deribit_mainnet_market_microstructure(max_depth_instruments: int = 40) -> dict[str, Any]:
+    """Capture live Deribit Mainnet USDC perp summaries (funding, OI, volume) + top-5 book depth/spread."""
+    out: dict[str, Any] = {"instruments": {}, "summary_count": 0, "depth_count": 0, "errors": []}
+    try:
+        resp = _fetch_json(
+            "https://www.deribit.com/api/v2/public/get_book_summary_by_currency?currency=USDC&kind=future"
+        )
+        rows = resp.get("result") or []
+    except Exception as exc:
+        out["errors"].append(f"book_summary:{type(exc).__name__}:{exc}")
+        return out
+
+    perp_names: list[str] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        inst = str(row.get("instrument_name") or "")
+        if not inst.endswith("_USDC-PERPETUAL"):
+            continue
+        bid = row.get("bid_price")
+        ask = row.get("ask_price")
+        mid = ((float(bid) + float(ask)) / 2.0) if (bid and ask and float(bid) > 0 and float(ask) > 0) else None
+        spread_bps = ((float(ask) - float(bid)) / mid * 10000.0) if (mid and mid > 0) else None
+        out["instruments"][inst] = {
+            "mark_price": float(row["mark_price"]) if row.get("mark_price") is not None else None,
+            "bid_price": float(bid) if bid is not None else None,
+            "ask_price": float(ask) if ask is not None else None,
+            "spread_bps": round(spread_bps, 3) if spread_bps is not None else None,
+            "open_interest": float(row["open_interest"]) if row.get("open_interest") is not None else None,
+            "volume_usd": float(row["volume_usd"]) if row.get("volume_usd") is not None else None,
+            "funding_8h": float(row["funding_8h"]) if row.get("funding_8h") is not None else None,
+            "current_funding": float(row["current_funding"]) if row.get("current_funding") is not None else None,
+        }
+        perp_names.append(inst)
+    out["summary_count"] = len(perp_names)
+
+    for inst in sorted(perp_names)[:max_depth_instruments]:
+        try:
+            ob_resp = _fetch_json(
+                f"https://www.deribit.com/api/v2/public/get_order_book?instrument_name={inst}&depth=5"
+            )
+            ob = ob_resp.get("result") or {}
+            bids = ob.get("bids") or []
+            asks = ob.get("asks") or []
+            best_bid = float(bids[0][0]) if bids else None
+            best_ask = float(asks[0][0]) if asks else None
+            top5_bid_usd = sum(float(px) * float(qty) for px, qty in bids[:5]) if bids else 0.0
+            top5_ask_usd = sum(float(px) * float(qty) for px, qty in asks[:5]) if asks else 0.0
+            rec = out["instruments"].setdefault(inst, {})
+            rec["top1_bid_usd"] = round(float(bids[0][0]) * float(bids[0][1]), 2) if bids else 0.0
+            rec["top1_ask_usd"] = round(float(asks[0][0]) * float(asks[0][1]), 2) if asks else 0.0
+            rec["top5_bid_usd"] = round(top5_bid_usd, 2)
+            rec["top5_ask_usd"] = round(top5_ask_usd, 2)
+            if best_bid and best_ask and best_bid > 0:
+                mid_ob = (best_bid + best_ask) / 2.0
+                rec["spread_bps"] = round((best_ask - best_bid) / mid_ob * 10000.0, 3)
+            out["depth_count"] += 1
+        except Exception as exc:
+            out["errors"].append(f"order_book:{inst}:{type(exc).__name__}")
+    return out
+
+
 def main() -> int:
     now = datetime.now(timezone.utc)
     now_ms = int(now.timestamp() * 1000)
@@ -384,6 +446,7 @@ def main() -> int:
         "sources": {
             "deribit_dvol": collect_deribit_dvol(),
             "deribit_options_surface": collect_deribit_options_surface(now_ms=now_ms),
+            "deribit_mainnet_microstructure": collect_deribit_mainnet_market_microstructure(),
             "hyperliquid_perps": collect_hyperliquid_positioning(),
             "polymarket_crypto": collect_polymarket_crypto_events(),
             "polymarket_macro": collect_polymarket_macro_events(),
