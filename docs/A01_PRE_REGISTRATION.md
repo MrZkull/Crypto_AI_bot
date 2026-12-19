@@ -22,12 +22,14 @@ Every model evaluated in replay or shadow counts toward the cumulative `A01` tri
 | Registry Key | Provider | Pinned Model ID | Family | Tier / Cost | Notes & Cutoff Audit |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `logistic_baseline` | Local (`sklearn`) | `LogisticBaseRateBaseline_v1` | Statistical | `$0` local | Strict causal expanding window; Brier skill denominator |
-| `gemini_flash` | Google AI Studio (`GEMINI_API_KEY`) | `gemini-3.8-flash` | Google Gemini | `$0` Free Tier (no card) | Primary Google family candidate; check checkpoint cutoff pre-2026-07-01 before OOT credit |
-| `gemini_flash_lite` | Google AI Studio (`GEMINI_API_KEY`) | `gemini-3.5-flash-lite` | Google Gemini | `$0` Free Tier (no card) | Cheaper/faster Google tier |
-| `groq_qwen3` | Groq (`GROQ_API_KEY`) | `qwen/qwen3-32b` | Alibaba Qwen | `$0` Free Tier (no card) | Distinct open-weight family (`10 RPM / 100 RPD` free limits) |
+| `gemini_flash` | Google AI Studio (`GEMINI_API_KEY`) | `gemini-2.5-flash` | Google Gemini | `$0` Free Tier (no card) | Primary Google family candidate; pre-July-2026 release |
+| `gemini_flash_lite` | Google AI Studio (`GEMINI_API_KEY`) | `gemini-3.5-flash-lite` | Google Gemini | `$0` Free Tier (no card) | Fast Google tier; tagged `CUTOFF_UNVERIFIED_FOR_OOT` (forward confirmation required) |
+| `groq_qwen3` | Groq (`GROQ_API_KEY`) | `qwen/qwen3.8-27b` | Alibaba Qwen | `$0` Free Tier (no card) | Distinct open-weight family (`10 RPM / 100 RPD` free limits) |
 | `groq_gpt_oss` | Groq (`GROQ_API_KEY`) | `openai/gpt-oss-120b` | Open-Weight GPT-OSS | `$0` Free Tier (no card) | Distinct open-weight family (`10 RPM / 100 RPD` free limits) |
-| `openrouter_deepseek_free` | OpenRouter (`OPENROUTER_API_KEY`) | `deepseek/deepseek-r1-0528:free` | DeepSeek R1 | `$0` `:free` endpoint (no card) | Enforces `:free` suffix in code (`50 RPD` cap without top-up); pre-July-2026 release (`2025-05-28`) |
-| `openrouter_llama_free` | OpenRouter (`OPENROUTER_API_KEY`) | `meta-llama/llama-3.3-70b-instruct:free` | Meta Llama | `$0` `:free` endpoint (no card) | Enforces `:free` suffix in code; pre-July-2026 release (`2024-12`) |
+| `openrouter_auto_free` | OpenRouter (`OPENROUTER_API_KEY`) | `openrouter/free` | OpenRouter Free Router | `$0` `:free` endpoint (no card) | Free-only router (`50 RPD` cap without top-up); cutoff unverified |
+| `openrouter_nemotron_free` | OpenRouter (`OPENROUTER_API_KEY`) | `nvidia/nemotron-3-ultra-550b-a55b:free` | NVIDIA Nemotron | `$0` `:free` endpoint (no card) | Enforces `:free` suffix in code |
+| `openrouter_glm_free` | OpenRouter (`OPENROUTER_API_KEY`) | `z-ai/glm-5.3:free` | Zhipu GLM | `$0` `:free` endpoint (no card) | Enforces `:free` suffix in code |
+| `openrouter_gemma_free` | OpenRouter (`OPENROUTER_API_KEY`) | `google/gemma-4-31b-it:free` | Google Gemma | `$0` `:free` endpoint (no card) | Enforces `:free` suffix in code |
 
 > **Important Cutoff Rule:** For the **July 1 – Dec 19, 2026** blinded replay, any model checkpoint published after `2026-07-01` (or with an unverified post-July-2026 cutoff) is explicitly tagged `CUTOFF_UNVERIFIED_FOR_OOT` and **cannot** claim uncontaminated out-of-time replay validity without subsequent forward-only shadow confirmation.
 

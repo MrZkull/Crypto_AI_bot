@@ -325,3 +325,109 @@ def test_parse_strips_think_tags_and_429_retries(monkeypatch) -> None:
     monkeypatch.setattr(mod.time, "sleep", lambda s: None)
     assert mod._post_with_free_retry("https://example.com?key=secret123", headers=None, body={}, timeout=5.0) == {"ok": True}
     assert attempts["n"] == 2
+
+
+def test_registry_slugs_valid_and_openrouter_reasoning_fallback(monkeypatch) -> None:
+    import a01_llm_shadow as mod
+
+    slugs = {m.model_key: m.model_id for m in mod.DEFAULT_FREE_MODEL_REGISTRY}
+    assert slugs["gemini_flash"] == "gemini-2.5-flash"
+    assert slugs["groq_qwen3"] == "qwen/qwen3.8-27b"
+    assert "deepseek/deepseek-r1-0528:free" not in slugs.values()
+    for m in mod.DEFAULT_FREE_MODEL_REGISTRY:
+        if m.provider == "openrouter":
+            assert m.model_id == "openrouter/free" or m.model_id.endswith(":free")
+
+    # Parser ignores earlier {prose} braces and finds the valid JSON object
+    mixed = 'Note {foo} ignored -> {"p_win": 0.67, "action": "PASS", "reason_code": "MOMENTUM_STRONG"}'
+    parsed = mod.parse_a01_llm_response(mixed)
+    assert parsed == {"p_win": 0.67, "action": "PASS", "reason_code": "MOMENTUM_STRONG"}
+
+    # OpenRouter empty content falls back cleanly to message.reasoning
+    def _fake_retry(*args, **kwargs):
+        return {
+            "choices": [{
+                "message": {
+                    "content": "",
+                    "reasoning": 'Step 1 {irrelevant} -> {"p_win": 0.54, "action": "HALF", "reason_code": "REASONING_JSON"}'
+                }
+            }]
+        }
+
+    monkeypatch.setattr(mod, "_post_with_free_retry", _fake_retry)
+    spec = mod.ModelSpec("openrouter_auto_free", "openrouter", "openrouter/free", "openrouter_free_router", "OPENROUTER_API_KEY", False)
+    res = mod.call_free_llm_model(spec, {"asset_alias": "ASSET_01"}, api_key="dummy")
+    assert res["action"] == "HALF"
+    assert res["p_win"] == 0.54
+    assert res["reason_code"] == "REASONING_JSON"
+
+
+def test_dashboard_a01_history_and_live_quant_endpoints(monkeypatch) -> None:
+    import dashboard as dmod
+
+    monkeypatch.setenv("DASHBOARD_AUTH_USERNAME", "admin")
+    monkeypatch.setenv("DASHBOARD_AUTH_PASSWORD", "super-secret-password-2026-ok")
+    monkeypatch.setenv("DASHBOARD_PUBLIC_ORIGIN", "https://crypto-ai-bot-v2-dnug.onrender.com")
+    with dmod._LOGIN_LOCK:
+        dmod._LOGIN_FAILURES.clear()
+        dmod._LOGIN_LOCKOUTS.clear()
+    dmod._cache.clear()
+    dmod._cache_ts.clear()
+
+    fake_a01 = {
+        "ok": True,
+        "source": "A01_NEON_POSTGRES (AWAITING_FIRST_RUN)",
+        "reason": "AWAITING_FIRST_A01_RUN",
+        "decisions": [],
+        "open_shadow_trades": [],
+        "resolved_history": [{
+            "symbol": "BTCUSDT",
+            "model_key": "groq_gpt_oss",
+            "signal": "BUY",
+            "entry": 90000.0,
+            "atr": 1000.0,
+            "p_win": 0.64,
+            "action": "PASS",
+            "realized_r": 1.0,
+            "resolved_reason": "TP1_FIRST",
+            "opened_at": "2026-12-19T12:00:00+00:00",
+            "resolved_at": "2026-12-19T20:00:00+00:00",
+        }],
+        "model_stats": [],
+        "cycles": [],
+    }
+    monkeypatch.setattr(dmod, "_query_a01_readonly", lambda: fake_a01)
+    monkeypatch.setattr(dmod, "_query_f09_neon_telemetry", lambda: {
+        "ok": True,
+        "official_cycles": 4,
+        "cycles": [{
+            "created_at_utc": "2026-12-19T20:00:00+00:00",
+            "risk_equity_usdc": 8019.98,
+            "candidates_count": 2,
+            "executed_count": 0,
+            "quarantined_locked_count": 10,
+            "open_positions_count": 0,
+        }],
+        "decisions": [],
+    })
+
+    with dmod.app.test_client() as tc:
+        r_login = tc.post(
+            "/api/login",
+            json={"username": "admin", "password": "super-secret-password-2026-ok"},
+            headers={"Origin": "https://crypto-ai-bot-v2-dnug.onrender.com"},
+        )
+        assert r_login.status_code == 200
+        r_hist = tc.get("/api/trades/history?lane=A01_SHADOW")
+        assert r_hist.status_code == 200
+        hdata = r_hist.get_json()
+        assert len(hdata) == 1
+        assert hdata[0]["pnl_unit"] == "R"
+        assert hdata[0]["tier"] == "A01 · groq_gpt_oss"
+
+        r_live = tc.get("/api/analytics/live")
+        assert r_live.status_code == 200
+        ldata = r_live.get_json()
+        assert ldata["official_cycles"] == 4
+        assert ldata["total_candidates"] == 2
+        assert ldata["total_executed"] == 0

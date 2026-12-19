@@ -65,10 +65,10 @@ DEFAULT_FREE_MODEL_REGISTRY: tuple[ModelSpec, ...] = (
     ModelSpec(
         model_key="gemini_flash",
         provider="gemini",
-        model_id="gemini-3.8-flash",
+        model_id="gemini-2.5-flash",
         family="google_gemini",
         env_key="GEMINI_API_KEY",
-        cutoff_pre_2026_07_01=False,
+        cutoff_pre_2026_07_01=True,
     ),
     ModelSpec(
         model_key="gemini_flash_lite",
@@ -81,7 +81,7 @@ DEFAULT_FREE_MODEL_REGISTRY: tuple[ModelSpec, ...] = (
     ModelSpec(
         model_key="groq_qwen3",
         provider="groq",
-        model_id="qwen/qwen3-32b",
+        model_id="qwen/qwen3.8-27b",
         family="alibaba_qwen",
         env_key="GROQ_API_KEY",
         cutoff_pre_2026_07_01=True,
@@ -100,23 +100,31 @@ DEFAULT_FREE_MODEL_REGISTRY: tuple[ModelSpec, ...] = (
         model_id="openrouter/free",
         family="openrouter_free_router",
         env_key="OPENROUTER_API_KEY",
-        cutoff_pre_2026_07_01=True,
+        cutoff_pre_2026_07_01=False,
     ),
     ModelSpec(
-        model_key="openrouter_deepseek_free",
+        model_key="openrouter_nemotron_free",
         provider="openrouter",
-        model_id="deepseek/deepseek-r1-0528:free",
-        family="deepseek",
+        model_id="nvidia/nemotron-3-ultra-550b-a55b:free",
+        family="nvidia_nemotron",
         env_key="OPENROUTER_API_KEY",
-        cutoff_pre_2026_07_01=True,
+        cutoff_pre_2026_07_01=False,
     ),
     ModelSpec(
-        model_key="openrouter_llama_free",
+        model_key="openrouter_glm_free",
         provider="openrouter",
-        model_id="meta-llama/llama-3.3-70b-instruct:free",
-        family="meta_llama",
+        model_id="z-ai/glm-5.3:free",
+        family="zai_glm",
         env_key="OPENROUTER_API_KEY",
-        cutoff_pre_2026_07_01=True,
+        cutoff_pre_2026_07_01=False,
+    ),
+    ModelSpec(
+        model_key="openrouter_gemma_free",
+        provider="openrouter",
+        model_id="google/gemma-4-31b-it:free",
+        family="google_gemma",
+        env_key="OPENROUTER_API_KEY",
+        cutoff_pre_2026_07_01=False,
     ),
 )
 
@@ -244,10 +252,21 @@ def parse_a01_llm_response(raw_text: str) -> dict[str, Any]:
             if cand.startswith("{"):
                 text = cand
                 break
-    m = re.search(r"\{.*\}", text, flags=re.DOTALL)
-    if m:
-        text = m.group(0)
-    data = json.loads(text)
+    data: Any = None
+    decoder = json.JSONDecoder()
+    for idx in reversed([m.start() for m in re.finditer(r"\{", text)]):
+        try:
+            obj, _ = decoder.raw_decode(text[idx:])
+            if isinstance(obj, Mapping) and ("p_win" in obj or "action" in obj):
+                data = obj
+                break
+        except Exception:
+            continue
+    if data is None:
+        m = re.search(r"\{.*\}", text, flags=re.DOTALL)
+        if m:
+            text = m.group(0)
+        data = json.loads(text)
     if not isinstance(data, Mapping):
         raise ValueError("LLM response JSON must be an object")
 
@@ -299,7 +318,7 @@ def call_free_llm_model(
     blinded_packet: Mapping[str, Any],
     *,
     api_key: str | None = None,
-    timeout: float = 25.0,
+    timeout: float = 30.0,
 ) -> dict[str, Any]:
     """Call a zero-cost tier LLM endpoint strictly respecting free-tier constraints."""
     key = (api_key or os.getenv(spec.env_key) or "").strip()
@@ -330,7 +349,12 @@ def call_free_llm_model(
             },
         }
         raw = _post_with_free_retry(url, headers=None, body=body, timeout=timeout)
-        raw_text = raw["candidates"][0]["content"]["parts"][0]["text"]
+        parts = ((raw.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []
+        raw_text = "\n".join(
+            str(p.get("text") or "") for p in parts if isinstance(p, Mapping) and not p.get("thought") and p.get("text")
+        ).strip()
+        if not raw_text and parts and isinstance(parts[0], Mapping):
+            raw_text = str(parts[0].get("text") or "").strip()
     elif spec.provider in {"groq", "openrouter"}:
         endpoint = (
             "https://api.groq.com/openai/v1/chat/completions"
@@ -343,14 +367,23 @@ def call_free_llm_model(
         body = {
             "model": spec.model_id,
             "temperature": 0.0,
-            "max_tokens": 1024,
+            "max_tokens": 1536,
             "messages": [
                 {"role": "system", "content": A01_SYSTEM_PROMPT},
                 {"role": "user", "content": user_content},
             ],
         }
-        raw = _post_with_free_retry(endpoint, headers=headers, body=body, timeout=timeout)
-        raw_text = raw["choices"][0]["message"]["content"]
+        raw_text = ""
+        for _or_attempt in range(2):
+            raw = _post_with_free_retry(endpoint, headers=headers, body=body, timeout=timeout)
+            msg = ((raw.get("choices") or [{}])[0].get("message") or {})
+            raw_text = (
+                str(msg.get("content") or "").strip()
+                or str(msg.get("reasoning") or "").strip()
+                or str(msg.get("reasoning_content") or "").strip()
+            )
+            if raw_text:
+                break
     else:
         raise ValueError(f"Unsupported provider: {spec.provider}")
 
