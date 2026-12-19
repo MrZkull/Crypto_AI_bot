@@ -18,6 +18,7 @@ import pandas as pd
 
 REPO_ROOT = Path(__file__).resolve().parent
 DEFAULT_F10_SPEC_PATH = REPO_ROOT / "config" / "f10_spec_v1.json"
+PINNED_F10_SPEC_HASH = "4c0d92f77c856946d20f0876b39f5a07b03462d9d22dc3ffd64acecee99bea92"
 
 DAY_MS = 86_400_000
 FOUR_HOURS_MS = 4 * 3_600_000
@@ -31,6 +32,22 @@ def load_f10_spec(spec_path: Path | None = None) -> dict[str, Any]:
 def compute_f10_spec_hash(spec: Mapping[str, Any]) -> str:
     canonical = json.dumps(spec, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def verify_f10_spec_freeze(
+    spec: Mapping[str, Any] | None = None,
+    *,
+    expected_hash: str = PINNED_F10_SPEC_HASH,
+) -> str:
+    """Fail closed if config/f10_spec_v1.json diverges from the pre-registered SHA-256 hash."""
+    cfg = load_f10_spec() if spec is None else spec
+    actual = compute_f10_spec_hash(cfg)
+    if actual != expected_hash:
+        raise RuntimeError(
+            f"F10_SPEC_FREEZE_VIOLATION: expected pinned spec_hash={expected_hash}, "
+            f"got {actual}. No parameter edits are permitted during the pre-registered F10 study."
+        )
+    return actual
 
 
 def resample_closed_4h_to_1d(

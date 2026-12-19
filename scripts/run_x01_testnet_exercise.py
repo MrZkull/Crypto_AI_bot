@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import random
@@ -683,7 +684,9 @@ def _breaker_snapshot(client, gateway=None) -> dict[str, Any]:
 
 
 def _release_x01_startup_breaker_if_verified(client, gateway, ledger, account_id: str) -> dict[str, Any]:
-    """Release HALTED latch on X01 startup reconcile ONLY when all latched intents resolved with zero exposure."""
+    """Release HALTED latch on X01 startup reconcile ONLY when all latched intents/mutations resolved with zero exposure."""
+    if "f09" in str(account_id or "").lower() or "f10" in str(account_id or "").lower():
+        raise PermissionError("_release_x01_startup_breaker_if_verified is strictly restricted to X01")
     snap_before = _breaker_snapshot(client, gateway)
     remaining = []
     if ledger is not None and hasattr(ledger, "unresolved_intents"):
@@ -699,6 +702,20 @@ def _release_x01_startup_breaker_if_verified(client, gateway, ledger, account_id
     ]
     if still_unknown:
         return {"released": False, "reason": "remaining_unknown_or_reconciling", "still_unknown": still_unknown, "before": snap_before}
+    if ledger is not None and hasattr(ledger, "unresolved_mutations"):
+        try:
+            rem_muts = ledger.unresolved_mutations(
+                exchange="DERIBIT", environment="testnet", account_id=account_id
+            )
+        except Exception as exc:
+            return {"released": False, "reason": f"unresolved_mutations_query_failed:{exc}", "before": snap_before}
+        if rem_muts:
+            return {
+                "released": False,
+                "reason": "remaining_unresolved_mutations",
+                "still_unresolved_mutations": [m.get("mutation_id") for m in rem_muts],
+                "before": snap_before,
+            }
     try:
         live_pos = [
             p for p in (client.get_positions() or [])
@@ -928,6 +945,170 @@ def _heal_stale_protected_parents_if_flat(client: Any, gateway: Any, ledger: Any
     return healed
 
 
+def _reconcile_x01_unresolved_mutations(
+    client: Any,
+    gateway: Any,
+    ledger: Any,
+    account_id: str,
+    *,
+    lane: str = "X01",
+) -> list[dict[str, Any]]:
+    """Verify and resolve stuck X01 SUBMITTING/UNKNOWN control mutations using read-only Deribit state."""
+    if str(lane or "").upper() != "X01" or "f09" in str(account_id or "").lower() or "f10" in str(account_id or "").lower():
+        raise PermissionError("_reconcile_x01_unresolved_mutations is strictly restricted to X01")
+    if ledger is None or not hasattr(ledger, "unresolved_mutations"):
+        return []
+    pending = list(
+        ledger.unresolved_mutations(
+            exchange="DERIBIT",
+            environment="testnet",
+            account_id=account_id,
+        )
+        or []
+    )
+    if not pending:
+        return []
+
+    # Fail closed if read-only open orders cannot be fetched cleanly.
+    open_orders = list(client.get_all_open_orders() or [])
+    open_by_id = {str(o.get("order_id") or ""): o for o in open_orders if o.get("order_id")}
+    lease_kw = gateway._lease_kwargs() if (gateway is not None and hasattr(gateway, "_lease_kwargs")) else {}
+    resolved: list[dict[str, Any]] = []
+
+    for mut in pending:
+        mutation_id = str(mut.get("mutation_id") or "")
+        cur_state = str(mut.get("state") or "").upper()
+        op = str(mut.get("operation") or "").upper()
+        res_id = str(mut.get("resource_id") or "")
+        payload_map = mut.get("payload") if isinstance(mut.get("payload"), Mapping) else {}
+        req_payload = payload_map.get("request") if isinstance(payload_map.get("request"), Mapping) else {}
+        if not mutation_id or not res_id:
+            continue
+
+        if gateway is not None and hasattr(gateway, "_renew"):
+            gateway._renew()
+
+        order_snap: Mapping[str, Any] | None = open_by_id.get(res_id)
+        verification_method = "deribit_readonly_get_all_open_orders"
+        not_found_observed = False
+        if order_snap is None and res_id != "ACCOUNT" and hasattr(client, "get_order"):
+            verification_method = "deribit_readonly_get_order_and_open_orders"
+            try:
+                raw_snap = client.get_order(res_id)
+                if isinstance(raw_snap, Mapping):
+                    order_snap = (
+                        raw_snap.get("order")
+                        if isinstance(raw_snap.get("order"), Mapping)
+                        else raw_snap
+                    )
+            except Exception as ord_exc:
+                err_txt = f"{getattr(ord_exc, 'code', '')} {ord_exc}".lower()
+                if any(tok in err_txt for tok in ("not_found", "-32602", "invalid params", "does not exist")):
+                    not_found_observed = True
+                else:
+                    raise
+
+        if isinstance(order_snap, Mapping):
+            ord_state = str(order_snap.get("order_state") or "").lower()
+            if ord_state == "not_found":
+                not_found_observed = True
+            elif gateway is not None and hasattr(gateway, "observe_order_state"):
+                try:
+                    gateway.observe_order_state(order_snap, client=client)
+                except Exception:
+                    pass
+
+        is_open_now = (
+            isinstance(order_snap, Mapping)
+            and str(order_snap.get("order_state") or "").lower() in {"open", "untriggered"}
+        )
+
+        if op == "EDIT":
+            if is_open_now and isinstance(order_snap, Mapping):
+                req_trig = req_payload.get("trigger_price")
+                obs_trig = order_snap.get("trigger_price")
+                try:
+                    matches_edit = (
+                        req_trig is not None
+                        and obs_trig is not None
+                        and math.isclose(float(obs_trig), float(req_trig), rel_tol=1e-6, abs_tol=1e-9)
+                    )
+                except (TypeError, ValueError):
+                    matches_edit = False
+                if matches_edit:
+                    target_state = "ACKNOWLEDGED"
+                    observed_status = f"open_trigger_matched:{obs_trig}"
+                else:
+                    target_state = "REJECTED"
+                    observed_status = f"open_trigger_unchanged:{obs_trig}"
+            else:
+                target_state = "ACKNOWLEDGED"
+                observed_status = "not_found_or_pruned" if not_found_observed else str((order_snap or {}).get("order_state") or "terminal")
+        elif op in {"CANCEL", "CANCEL_ALL"}:
+            if op == "CANCEL" and is_open_now:
+                target_state = "REJECTED"
+                observed_status = f"still_open:{str((order_snap or {}).get('order_state') or 'open')}"
+            elif op == "CANCEL_ALL" and any(str(o.get("label") or "").startswith("x01_") for o in open_orders):
+                target_state = "REJECTED"
+                observed_status = f"x01_open_orders_remain:{len(open_orders)}"
+            else:
+                target_state = "ACKNOWLEDGED"
+                observed_status = "not_found_or_pruned" if not_found_observed else str((order_snap or {}).get("order_state") or "no_open_orders")
+        else:
+            if is_open_now:
+                target_state = "REJECTED"
+                observed_status = f"still_open:{str((order_snap or {}).get('order_state') or 'open')}"
+            else:
+                target_state = "ACKNOWLEDGED"
+                observed_status = "not_found_or_pruned" if not_found_observed else str((order_snap or {}).get("order_state") or "terminal")
+
+        if cur_state == "SUBMITTING":
+            if not hasattr(ledger, "finish_mutation"):
+                raise RuntimeError(f"Ledger missing finish_mutation for stuck SUBMITTING mutation {mutation_id}")
+            ledger.finish_mutation(
+                mutation_id,
+                state="UNKNOWN",
+                payload={"promoted_from_submitting": True, "source": "x01_startup_mutation_reconcile"},
+                **lease_kw,
+            )
+
+        evidence = {
+            "verified": True,
+            "verification_method": verification_method,
+            "observed_status": observed_status,
+            "observed_at": datetime.now(timezone.utc).isoformat(),
+            "resource_id": res_id,
+            "operation": op,
+            "source": "x01_startup_mutation_reconcile",
+        }
+        if gateway is not None and hasattr(gateway, "resolve_control_mutation"):
+            gateway.resolve_control_mutation(
+                mutation_id,
+                state=target_state,
+                evidence=evidence,
+                resolved_by="x01_startup_mutation_reconcile",
+            )
+        else:
+            ledger.resolve_mutation(
+                mutation_id,
+                state=target_state,
+                evidence=evidence,
+                resolved_by="x01_startup_mutation_reconcile",
+                **lease_kw,
+            )
+        rec = {
+            "mutation_id": mutation_id,
+            "operation": op,
+            "resource_id": res_id,
+            "prior_state": cur_state,
+            "resolved_state": target_state,
+            "observed_status": observed_status,
+        }
+        resolved.append(rec)
+        print(f"[X01 AUDIT][MUTATION-HEAL] resolved {mutation_id} ({op} {res_id}) {cur_state}->{target_state} ({observed_status})", flush=True)
+    return resolved
+
+
 def reconcile_and_flatten_x01_account(client: Any, *, cycle_index: int = 0) -> dict[str, Any]:
     """Reconcile leftover x01_ orders/positions via bound gateway (x01_flatten_), logging any latched breaker anomaly."""
     reconciled_orders: list[str] = []
@@ -998,6 +1179,7 @@ def execute_x01_live_cycle(
     cycle_index: int = 0,
     exercise_path: str = "AUTO",
     native_wait_seconds: int = 15,
+    _partial_out: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Execute bounded x01_-prefixed exercise orders on open Testnet contracts, distinguishing NATIVE vs SIMULATED."""
     native_hits: list[str] = []
@@ -1006,7 +1188,20 @@ def execute_x01_live_cycle(
     stop_breaches: list[str] = []
     executed_events: list[dict[str, Any]] = []
 
+    def _sync_partial() -> None:
+        if _partial_out is not None:
+            combined_p = list(dict.fromkeys(native_hits + simulated_hits))
+            _partial_out.update({
+                "executed_events": list(executed_events),
+                "native_scenarios_hit": list(dict.fromkeys(native_hits)),
+                "native_scenarios_attempted": list(dict.fromkeys(native_attempts)),
+                "simulated_scenarios_hit": list(dict.fromkeys(simulated_hits)),
+                "scenarios_hit": combined_p,
+                "stop_breaches": list(stop_breaches),
+            })
+
     def _finish() -> dict[str, Any]:
+        _sync_partial()
         combined = list(dict.fromkeys(native_hits + simulated_hits))
         return {
             "executed_events": executed_events,
@@ -1018,6 +1213,41 @@ def execute_x01_live_cycle(
             "testnet_positions_count": len(client.get_positions() or []),
             "testnet_open_orders_count": len(client.get_all_open_orders() or []),
         }
+
+    try:
+        return _execute_x01_live_cycle_body(
+            client,
+            planned_actions,
+            chaos_mode=chaos_mode,
+            cycle_index=cycle_index,
+            exercise_path=exercise_path,
+            native_wait_seconds=native_wait_seconds,
+            native_hits=native_hits,
+            native_attempts=native_attempts,
+            simulated_hits=simulated_hits,
+            stop_breaches=stop_breaches,
+            executed_events=executed_events,
+            _finish=_finish,
+        )
+    finally:
+        _sync_partial()
+
+
+def _execute_x01_live_cycle_body(
+    client: Any,
+    planned_actions: Sequence[Mapping[str, Any]],
+    *,
+    chaos_mode: str,
+    cycle_index: int,
+    exercise_path: str,
+    native_wait_seconds: int,
+    native_hits: list[str],
+    native_attempts: list[str],
+    simulated_hits: list[str],
+    stop_breaches: list[str],
+    executed_events: list[dict[str, Any]],
+    _finish: Any,
+) -> dict[str, Any]:
 
     positions = client.get_positions() or []
     open_orders = client.get_all_open_orders() or []
@@ -1556,7 +1786,14 @@ def execute_x01_live_cycle(
                         tight_px = ref_p * (1.002 if exit_side == "BUY" else 0.998)
                         tight_stop = _clamp_stop_trigger_to_mark(client, sym, side, tight_px)
                         if tight_stop != safe_stop:
-                            client.edit_stop_loss_trigger(sl_id, tight_stop, sym, client_label=sl_label)
+                            client.edit_stop_loss_trigger(
+                                sym,
+                                sl_id,
+                                exit_side,
+                                tight_stop,
+                                client_label=sl_label,
+                                expected_current_stop_price=safe_stop,
+                            )
                             time.sleep(2.0)
                             if hasattr(client, "get_order"):
                                 sl_snap = client.get_order(sl_id)
@@ -1589,44 +1826,61 @@ def execute_x01_live_cycle(
             return _finish()
 
         if path_choice in {"LIVE_BRACKET", "TRAILING_EDIT"} and sl_id and hasattr(client, "edit_stop_loss_trigger"):
+            if path_choice == "TRAILING_EDIT":
+                native_attempts.append("trailing_edit")
             raw_trailed = anchor_price * (0.98 if side == "BUY" else 1.02)
-            trailed_stop = float(client.round_price(sym, raw_trailed)) if hasattr(client, "round_price") else round(raw_trailed, 4)
+            trailed_stop = _clamp_stop_trigger_to_mark(client, sym, side, raw_trailed)
+            if trailed_stop == safe_stop:
+                tick_t = float(client.get_tick_size(sym)) if hasattr(client, "get_tick_size") else 0.5
+                step_px = safe_stop - tick_t if side == "BUY" else safe_stop + tick_t
+                trailed_stop = _clamp_stop_trigger_to_mark(client, sym, side, step_px)
             if trailed_stop != safe_stop:
                 try:
-                    edit_res = client.edit_stop_loss_trigger(
-                        sym,
-                        sl_id,
-                        exit_side,
-                        trailed_stop,
-                        client_label=sl_label,
-                        expected_current_stop_price=safe_stop,
-                    )
-                except Exception as edit_exc:
-                    if "missing params" in str(edit_exc).lower() and hasattr(client, "_post"):
-                        edit_res = client._post(
-                            "/private/edit",
-                            {
-                                "order_id": sl_id,
-                                "amount": filled_qty,
-                                "trigger_price": trailed_stop,
-                                "reduce_only": True,
-                            },
+                    try:
+                        edit_res = client.edit_stop_loss_trigger(
+                            sym,
+                            sl_id,
+                            exit_side,
+                            trailed_stop,
+                            client_label=sl_label,
+                            expected_current_stop_price=safe_stop,
                         )
-                    else:
-                        raise
-                edited_order = (edit_res or {}).get("order", edit_res) if isinstance(edit_res, dict) else {}
-                gw = getattr(client, "execution_gateway", None)
-                if gw is not None and callable(getattr(gw, "reverify_protective_stop_after_edit", None)) and isinstance(edited_order, dict) and edited_order.get("order_id"):
-                    gw.reverify_protective_stop_after_edit(client, edited_order)
-                native_hits.append("trailing_edit")
-                executed_events.append({
-                    "stage": "TRAILING_STOP_EDIT",
-                    "label": sl_label,
-                    "instrument_name": inst,
-                    "order_id": sl_id,
-                    "old_trigger_price": safe_stop,
-                    "new_trigger_price": trailed_stop,
-                })
+                    except Exception as edit_exc:
+                        if "missing params" in str(edit_exc).lower() and hasattr(client, "_post"):
+                            edit_res = client._post(
+                                "/private/edit",
+                                {
+                                    "order_id": sl_id,
+                                    "amount": filled_qty,
+                                    "trigger_price": trailed_stop,
+                                    "reduce_only": True,
+                                },
+                            )
+                        else:
+                            raise
+                    edited_order = (edit_res or {}).get("order", edit_res) if isinstance(edit_res, dict) else {}
+                    gw = getattr(client, "execution_gateway", None)
+                    if gw is not None and callable(getattr(gw, "reverify_protective_stop_after_edit", None)) and isinstance(edited_order, dict) and edited_order.get("order_id"):
+                        gw.reverify_protective_stop_after_edit(client, edited_order)
+                    native_hits.append("trailing_edit")
+                    executed_events.append({
+                        "stage": "TRAILING_STOP_EDIT",
+                        "label": sl_label,
+                        "instrument_name": inst,
+                        "order_id": sl_id,
+                        "old_trigger_price": safe_stop,
+                        "new_trigger_price": trailed_stop,
+                    })
+                except Exception:
+                    try:
+                        _safe_reduce_only_exit(client, sym, inst, exit_side, filled_qty, client_label=exit_label, cycle_index=cycle_index)
+                    except Exception:
+                        pass
+                    try:
+                        client.cancel_order(sl_id)
+                    except Exception:
+                        pass
+                    raise
 
         if sl_id:
             client.cancel_order(sl_id)
@@ -1674,12 +1928,15 @@ def execute_x01_live_cycle(
             except Exception:
                 pass
     else:
-        native_hits.append("cancel_replace")
+        native_attempts.append("cancel_replace")
         if order_id:
             try:
                 client.cancel_order(order_id)
+                native_hits.append("cancel_replace")
             except Exception:
                 pass
+        else:
+            native_hits.append("cancel_replace")
 
     return _finish()
 
@@ -1843,6 +2100,9 @@ def main(argv: list[str] | None = None) -> int:
                     result["reconcile_only"] = True
                     if gateway is not None and hasattr(gateway, "reconcile_unresolved_intents"):
                         try:
+                            result["reconciled_mutations"] = _reconcile_x01_unresolved_mutations(
+                                client, gateway, ledger, account_id
+                            )
                             gateway.reconcile_unresolved_intents(client, lane="X01")
                             _heal_stale_protected_parents_if_flat(client, gateway, ledger, account_id)
                             if not result.get("startup_reconcile_error"):
@@ -1911,6 +2171,9 @@ def main(argv: list[str] | None = None) -> int:
 
                         if gateway is not None and hasattr(gateway, "reconcile_unresolved_intents"):
                             try:
+                                result["reconciled_mutations"] = _reconcile_x01_unresolved_mutations(
+                                    client, gateway, ledger, account_id
+                                )
                                 gateway.reconcile_unresolved_intents(client, lane="X01")
                                 _heal_stale_protected_parents_if_flat(client, gateway, ledger, account_id)
                                 if not result.get("startup_reconcile_error"):
@@ -1967,14 +2230,21 @@ def main(argv: list[str] | None = None) -> int:
                         except Exception:
                             pass
 
-                        exec_res = execute_x01_live_cycle(
-                            client,
-                            planned,
-                            chaos_mode=args.chaos_mode,
-                            cycle_index=args.cycle_index,
-                            exercise_path=args.exercise_path,
-                            native_wait_seconds=args.native_wait_seconds,
-                        )
+                        partial_exec: dict[str, Any] = {}
+                        try:
+                            exec_res = execute_x01_live_cycle(
+                                client,
+                                planned,
+                                chaos_mode=args.chaos_mode,
+                                cycle_index=args.cycle_index,
+                                exercise_path=args.exercise_path,
+                                native_wait_seconds=args.native_wait_seconds,
+                                _partial_out=partial_exec,
+                            )
+                        except Exception:
+                            if partial_exec:
+                                result.update(partial_exec)
+                            raise
                         result.update(exec_res)
                         if startup_breaches:
                             merged_b = list(result.get("stop_breaches") or [])

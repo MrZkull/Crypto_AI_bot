@@ -52,6 +52,7 @@ from exchange_reliability import CircuitBreaker, ExecutionLedger, InstrumentSpec
 from f10_daily_ensemble import (
     DAY_MS,
     FOUR_HOURS_MS,
+    PINNED_F10_SPEC_HASH,
     check_manual_halt_required,
     compute_drawdown_r_and_pct,
     compute_f10_spec_hash,
@@ -60,6 +61,7 @@ from f10_daily_ensemble import (
     load_f10_spec,
     resample_closed_4h_to_1d,
     size_testnet_order_without_clipping,
+    verify_f10_spec_freeze,
 )
 from postgres_execution_ledger import PostgresExecutionLedger
 
@@ -695,10 +697,11 @@ def execute_f10_cycle(
     bars_1d_by_inst: Mapping[str, pd.DataFrame] | None = None,
     now_utc: datetime | None = None,
     funding_fetcher: Any = None,
+    enforce_spec_freeze: bool = True,
 ) -> dict[str, Any]:
     """Run one full F10 cycle: 3-variant Mainnet shadow book + isolated Testnet live lane."""
     cfg = dict(spec or load_f10_spec())
-    spec_hash = compute_f10_spec_hash(cfg)
+    spec_hash = verify_f10_spec_freeze(cfg) if enforce_spec_freeze else compute_f10_spec_hash(cfg)
     now_dt = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
     now_ms = int(now_dt.timestamp() * 1000)
     now_ts = now_dt.timestamp()
@@ -1029,6 +1032,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--ack", default="", help=f"Required acknowledgement ({MANUAL_RESET_ACK}) for --clear-halt")
     parser.add_argument("--actor", default="", help="Operator name for --clear-halt")
     args = parser.parse_args(argv)
+
+    if not args.clear_halt:
+        verify_f10_spec_freeze()
 
     dsn = (os.getenv("F10_NEON_DSN") or "").strip()
     owner_id = (os.getenv("EXECUTION_OWNER_ID") or f"f10-{uuid.uuid4().hex[:8]}").strip()
