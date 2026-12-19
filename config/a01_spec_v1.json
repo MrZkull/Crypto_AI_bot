@@ -1,0 +1,88 @@
+{
+  "spec_id": "A01_LLM_SHADOW_META_V1",
+  "version": "1.0.0",
+  "status": "PRE_REGISTERED_SHADOW_ONLY",
+  "prompt_version": "a01_meta_v1.0.0",
+  "prompt_hash": "11adb747656ebff8d7d57c8c899626b37272d5b9be0c8a29b8450b3f9a605604",
+  "exclude_routers": true,
+  "pinned_models": [
+    {
+      "model_key": "gemini_flash",
+      "provider": "gemini",
+      "model_id": "gemini-2.5-flash",
+      "family": "google_gemini",
+      "cutoff_pre_2026_07_01": true,
+      "forward_only": false,
+      "vendor_cutoff_doc": "Google Gemini 2.5 GA mid-2025 (< 2026-07-01)"
+    },
+    {
+      "model_key": "gemini_flash_lite",
+      "provider": "gemini",
+      "model_id": "gemini-3.5-flash-lite",
+      "family": "google_gemini",
+      "cutoff_pre_2026_07_01": false,
+      "forward_only": true,
+      "vendor_cutoff_doc": "Unverified pre-2026-07-01 cutoff -> forward-only"
+    },
+    {
+      "model_key": "groq_qwen3",
+      "provider": "groq",
+      "model_id": "qwen/qwen3.8-27b",
+      "family": "alibaba_qwen",
+      "cutoff_pre_2026_07_01": false,
+      "forward_only": true,
+      "vendor_cutoff_doc": "Unverified pre-2026-07-01 cutoff -> forward-only"
+    },
+    {
+      "model_key": "groq_gpt_oss",
+      "provider": "groq",
+      "model_id": "openai/gpt-oss-120b",
+      "family": "open_weight_gpt_oss",
+      "cutoff_pre_2026_07_01": true,
+      "forward_only": false,
+      "vendor_cutoff_doc": "OpenAI gpt-oss-120b released Aug 2025 (< 2026-07-01)"
+    },
+    {
+      "model_key": "openrouter_nemotron_free",
+      "provider": "openrouter",
+      "model_id": "nvidia/nemotron-3-ultra-550b-a55b:free",
+      "family": "nvidia_nemotron",
+      "cutoff_pre_2026_07_01": false,
+      "forward_only": true,
+      "vendor_cutoff_doc": "Forward-only :free pinned slug"
+    },
+    {
+      "model_key": "openrouter_glm_free",
+      "provider": "openrouter",
+      "model_id": "z-ai/glm-5.3:free",
+      "family": "zai_glm",
+      "cutoff_pre_2026_07_01": false,
+      "forward_only": true,
+      "vendor_cutoff_doc": "Forward-only :free pinned slug"
+    },
+    {
+      "model_key": "openrouter_gemma_free",
+      "provider": "openrouter",
+      "model_id": "google/gemma-4-31b-it:free",
+      "family": "google_gemma",
+      "cutoff_pre_2026_07_01": false,
+      "forward_only": true,
+      "vendor_cutoff_doc": "Forward-only :free pinned slug"
+    }
+  ],
+  "invariants": {
+    "max_retries_per_call": 1,
+    "parse_failure_default_action": "PASS",
+    "completeness_missing_default_action": "PASS",
+    "target_paired_candidates": 250,
+    "interim_looks_max": 1,
+    "interim_look_at_n": 125,
+    "daily_call_cap": 150,
+    "cost_cap_usd": 0.0,
+    "kill_switch_env": "A01_KILL_SWITCH",
+    "horizon_bars": 120,
+    "bar_ms": 14400000,
+    "clean_trades_view": "a01_clean_trades_view",
+    "canary_model_change_action": "HALT_AND_RESTART_CLOCK"
+  }
+}

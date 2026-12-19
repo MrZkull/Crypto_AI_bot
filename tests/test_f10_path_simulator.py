@@ -1,4 +1,4 @@
-"""Unit & contract tests for the drift-removed block-bootstrap simulator & scheduled event calendar."""
+"""Unit & contract tests for Politis-White stationary bootstrap simulator & scheduled event calendar."""
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -11,12 +11,15 @@ from event_calendar import evaluate_scheduled_event_window
 from f09_run_contract import compute_exec_code_hash
 from f10_path_simulator import (
     block_bootstrap_path_risk,
-    brier_calibration_score,
-    extract_de_drifted_candle_templates,
+    block_bootstrap_sensitivity,
+    brier_vs_null_baseline,
+    estimate_politis_white_block_len,
+    extract_vol_standardized_templates,
+    stationary_bootstrap_path_risk,
 )
 
 
-def _synthetic_history(n: int = 120, trend: float = 0.008) -> pd.DataFrame:
+def _synthetic_history(n: int = 240, trend: float = 0.008) -> pd.DataFrame:
     rng = np.random.default_rng(7)
     rows = []
     c = 100.0
@@ -35,34 +38,41 @@ def test_path_simulator_does_not_change_exec_code_hash() -> None:
     assert compute_exec_code_hash(".") == "5cc3e0a9ab514e03d0a2a375405c1e7b8964a8777cd0559a8a1bf2900d6a28fe"
 
 
-def test_extract_de_drifted_templates_centers_log_returns() -> None:
-    df = _synthetic_history(80, trend=0.02)
-    tpl_nodrift = extract_de_drifted_candle_templates(df, remove_drift=True)
-    tpl_raw = extract_de_drifted_candle_templates(df, remove_drift=False)
-    assert abs(sum(t["log_ret"] for t in tpl_nodrift) / len(tpl_nodrift)) < 1e-10
-    assert sum(t["log_ret"] for t in tpl_raw) / len(tpl_raw) > 0.01
+def test_vol_standardized_templates_use_full_history_and_center_drift() -> None:
+    df = _synthetic_history(240, trend=0.02)
+    tpl_nodrift, sig_now = extract_vol_standardized_templates(df, remove_drift=True)
+    tpl_raw, _ = extract_vol_standardized_templates(df, remove_drift=False)
+    assert len(tpl_nodrift) == 239
+    assert sig_now > 0.0
+    assert abs(sum(t["z_ret"] for t in tpl_nodrift) / len(tpl_nodrift)) < 1e-10
+    assert sum(t["z_ret"] for t in tpl_raw) / len(tpl_raw) > 0.5
+    pw = estimate_politis_white_block_len([t["z_ret"] for t in tpl_nodrift])
+    assert pw >= 2
 
 
-def test_block_bootstrap_path_risk_deterministic_and_drift_neutral() -> None:
-    df = _synthetic_history(120, trend=0.015)
-    r1 = block_bootstrap_path_risk(side="BUY", entry=150.0, atr=3.0, history_df=df, n_paths=120, horizon_bars=30, block_size=6, seed=99)
-    r2 = block_bootstrap_path_risk(side="BUY", entry=150.0, atr=3.0, history_df=df, n_paths=120, horizon_bars=30, block_size=6, seed=99)
+def test_stationary_bootstrap_null_baseline_and_sensitivity() -> None:
+    df = _synthetic_history(240, trend=0.015)
+    r1 = stationary_bootstrap_path_risk(side="BUY", entry=150.0, atr=3.0, history_df=df, n_paths=120, horizon_bars=30, seed=99)
+    r2 = block_bootstrap_path_risk(side="BUY", entry=150.0, atr=3.0, history_df=df, n_paths=120, horizon_bars=30, seed=99)
     assert r1 == r2
+    assert r1["model_role"] == "NO_EDGE_NULL_BASELINE"
+    assert r1["bootstrap_method"] == "POLITIS_WHITE_STATIONARY_VOL_SCALED"
+    assert r1["history_bars_used"] == 240
     assert 0.0 <= r1["p_tp1r_before_sl"] <= 1.0
-    assert 0.0 <= r1["p_stop"] <= 1.0
     assert r1["p10_r"] <= r1["p50_r"] <= r1["p90_r"]
-    assert r1["drift_removed"] is True
 
-    r_sell = block_bootstrap_path_risk(side="SELL", entry=150.0, atr=3.0, history_df=df, n_paths=120, horizon_bars=30, block_size=6, seed=99)
-    # With bull drift subtracted, BUY and SELL stay near symmetric risk probabilities rather than inflated by historical trend
+    r_sell = stationary_bootstrap_path_risk(side="SELL", entry=150.0, atr=3.0, history_df=df, n_paths=120, horizon_bars=30, seed=99)
     assert abs(r1["p_tp1r_before_sl"] - r_sell["p_tp1r_before_sl"]) < 0.25
 
+    sens = block_bootstrap_sensitivity(side="BUY", entry=150.0, atr=3.0, history_df=df, n_paths=40, horizon_bars=20, seed=7)
+    assert set(sens["sensitivity"].keys()) == {"L_5", "L_10", "L_20", "L_40"}
 
-def test_brier_calibration_score_bounds() -> None:
-    assert brier_calibration_score([1.0, 0.0], [1, 0]) == 0.0
-    assert brier_calibration_score([0.5, 0.5], [1, 0]) == 0.25
+
+def test_brier_vs_null_baseline_bounds() -> None:
+    assert brier_vs_null_baseline([1.0, 0.0], [1, 0]) == 0.0
+    assert brier_vs_null_baseline([0.5, 0.5], [1, 0]) == 0.25
     with pytest.raises(ValueError):
-        brier_calibration_score([], [])
+        brier_vs_null_baseline([], [])
 
 
 def test_scheduled_event_calendar_flags_fomc_window() -> None:

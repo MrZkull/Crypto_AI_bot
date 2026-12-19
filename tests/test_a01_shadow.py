@@ -333,19 +333,26 @@ def test_registry_slugs_valid_and_openrouter_reasoning_fallback(monkeypatch) -> 
     slugs = {m.model_key: m.model_id for m in mod.DEFAULT_FREE_MODEL_REGISTRY}
     assert slugs["gemini_flash"] == "gemini-2.5-flash"
     assert slugs["groq_qwen3"] == "qwen/qwen3.8-27b"
-    assert "deepseek/deepseek-r1-0528:free" not in slugs.values()
+    assert "openrouter/free" not in slugs.values()
     for m in mod.DEFAULT_FREE_MODEL_REGISTRY:
         if m.provider == "openrouter":
-            assert m.model_id == "openrouter/free" or m.model_id.endswith(":free")
+            assert m.model_id.endswith(":free")
+
+    # Routers like openrouter/free must fail closed
+    router_spec = mod.ModelSpec("openrouter_auto_free", "openrouter", "openrouter/free", "openrouter_free_router", "OPENROUTER_API_KEY", False)
+    with pytest.raises(ValueError, match="openrouter/free"):
+        mod.call_free_llm_model(router_spec, {"asset_alias": "ASSET_01"}, api_key="dummy")
 
     # Parser ignores earlier {prose} braces and finds the valid JSON object
     mixed = 'Note {foo} ignored -> {"p_win": 0.67, "action": "PASS", "reason_code": "MOMENTUM_STRONG"}'
     parsed = mod.parse_a01_llm_response(mixed)
     assert parsed == {"p_win": 0.67, "action": "PASS", "reason_code": "MOMENTUM_STRONG"}
 
-    # OpenRouter empty content falls back cleanly to message.reasoning
+    # OpenRouter empty content falls back cleanly to message.reasoning with pinned :free model
     def _fake_retry(*args, **kwargs):
         return {
+            "model": "nvidia/nemotron-3-ultra-550b-a55b:free",
+            "usage": {"prompt_tokens": 120, "completion_tokens": 18},
             "choices": [{
                 "message": {
                     "content": "",
@@ -355,11 +362,78 @@ def test_registry_slugs_valid_and_openrouter_reasoning_fallback(monkeypatch) -> 
         }
 
     monkeypatch.setattr(mod, "_post_with_free_retry", _fake_retry)
-    spec = mod.ModelSpec("openrouter_auto_free", "openrouter", "openrouter/free", "openrouter_free_router", "OPENROUTER_API_KEY", False)
+    spec = mod.ModelSpec("openrouter_nemotron_free", "openrouter", "nvidia/nemotron-3-ultra-550b-a55b:free", "nvidia_nemotron", "OPENROUTER_API_KEY", False)
     res = mod.call_free_llm_model(spec, {"asset_alias": "ASSET_01"}, api_key="dummy")
     assert res["action"] == "HALF"
     assert res["p_win"] == 0.54
-    assert res["reason_code"] == "REASONING_JSON"
+    assert res["returned_model"] == "nvidia/nemotron-3-ultra-550b-a55b:free"
+    assert res["prompt_tokens"] == 120 and res["completion_tokens"] == 18
+
+
+def test_a01_pre_clock_invariants_spec_lock_pass_fallback_logs_leakage_and_canary(tmp_path: Path, monkeypatch) -> None:
+    import a01_llm_shadow as mod
+
+    # 1. Spec lock succeeds cleanly on repo config and refuses tampering
+    cfg = mod.load_and_verify_a01_spec()
+    assert cfg["spec_id"] == "A01_LLM_SHADOW_META_V1"
+    bad_spec = tmp_path / "bad_a01.json"
+    bad_spec.write_text(json.dumps({**cfg, "exclude_routers": False}), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="A01_SPEC_HASH_MISMATCH"):
+        mod.load_and_verify_a01_spec(bad_spec)
+
+    # 2. Parse/API failures fail open to action=PASS (completeness invariant) & log append-only call row
+    monkeypatch.setenv("GEMINI_API_KEY", "test-gem-key")
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    store = A01ShadowStore(sqlite_path=str(tmp_path / "a01_inv.sqlite3"))
+    try:
+        df = _sample_bars(100, breakout_at=99, trend_up=True)
+        now_dt = datetime(2026, 7, 15, 0, 0, tzinfo=timezone.utc)
+        res = run_a01_shadow_cycle(
+            store,
+            bars_by_symbol={"ETHUSDT": df, "BTCUSDT": df},
+            model_caller=lambda spec, pkt: (_ for _ in ()).throw(ValueError("Malformed JSON")),
+            now_utc=now_dt,
+            report_dir=tmp_path,
+        )
+        assert res["decisions_logged"] >= 3
+        decs = store.fetchall("SELECT action, reason_code, decision_ts_ms FROM a01_shadow_decisions WHERE model_key != 'logistic_baseline'")
+        assert all(d["action"] == "PASS" and "DEFAULT_PASS" in d["reason_code"] and d["decision_ts_ms"] > 0 for d in decs)
+        logs = store.fetchall("SELECT * FROM a01_call_logs")
+        assert len(logs) >= 2
+        assert all(l["parse_failed"] == 1 for l in logs)
+
+        # Resolve with future bar and verify a01_clean_trades_view excludes non-resolved / respects resolved_bar_ts_ms > bar_ts_ms
+        f09_spec = json.loads(Path("config/f09_spec_v1.json").read_text(encoding="utf-8"))
+        last_ts = int(df["timestamp_ms"].iloc[-1])
+        last_c = float(df["close"].iloc[-1])
+        fut = pd.DataFrame([
+            {"timestamp_ms": last_ts + 4 * 3600 * 1000, "open": last_c, "high": last_c + 25.0, "low": last_c - 0.5, "close": last_c + 24.0, "volume": 6000.0},
+            {"timestamp_ms": last_ts + 8 * 3600 * 1000, "open": last_c + 24.0, "high": last_c + 25.0, "low": last_c - 50.0, "close": last_c - 40.0, "volume": 6000.0},
+        ])
+        comb = pd.concat([df, fut], ignore_index=True)
+        n_res = resolve_open_a01_decisions(store, {"ETHUSDT": comb, "BTCUSDT": comb}, f09_spec=f09_spec, now_ts=now_dt.timestamp() + 28800)
+        assert n_res >= 1
+        clean = store.fetchall("SELECT bar_ts_ms, resolved_bar_ts_ms FROM a01_clean_trades_view")
+        assert clean and all(c["resolved_bar_ts_ms"] > c["bar_ts_ms"] for c in clean)
+    finally:
+        store.close()
+
+    # 3. Leakage probe & daily model-string canary
+    pkt = build_blinded_candidate_packet({"side": "BUY", "entry_price": 100.0, "atr": 2.0, "recent_bars": []}, asset_index=1)
+    leak_ok = mod.run_leakage_probe(lambda p: {"reason_code": "CANNOT_IDENTIFY", "raw_output": ""}, [(pkt, "BTCUSDT", "2026-08")])
+    assert leak_ok["leakage_suspected"] is False
+    leak_bad = mod.run_leakage_probe(lambda p: {"reason_code": "BTC_2026_08", "raw_output": "BTC 2026-08"}, [(pkt, "BTCUSDT", "2026-08")])
+    assert leak_bad["leakage_suspected"] is True
+
+    spec_p = mod.ModelSpec("gemini_flash", "gemini", "gemini-2.5-flash", "google_gemini", "GEMINI_API_KEY", True)
+    can = mod.run_model_drift_canary(
+        [spec_p],
+        baseline_returned_models={"gemini_flash": "gemini-2.5-flash-001"},
+        caller=lambda sp, p: {"returned_model": "gemini-2.5-flash-999"},
+    )
+    assert can["restart_clock_required"] is True
+    assert can["changed_models"][0]["model_key"] == "gemini_flash"
 
 
 def test_dashboard_a01_history_and_live_quant_endpoints(monkeypatch) -> None:
