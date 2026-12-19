@@ -22,14 +22,18 @@ Every model evaluated in replay or shadow counts toward the cumulative `A01` tri
 | Registry Key | Provider | Pinned Model ID | Family | Tier / Cost | Notes & Cutoff Audit |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `logistic_baseline` | Local (`sklearn`) | `LogisticBaseRateBaseline_v1` | Statistical | `$0` local | Strict causal expanding window; Brier skill denominator |
-| `gemini_flash` | Google AI Studio (`GEMINI_API_KEY`) | `gemini-2.5-flash` | Google Gemini | `$0` Free Tier (no card) | Primary Google family candidate; pre-July-2026 release |
-| `gemini_flash_lite` | Google AI Studio (`GEMINI_API_KEY`) | `gemini-3.5-flash-lite` | Google Gemini | `$0` Free Tier (no card) | Fast Google tier; tagged `CUTOFF_UNVERIFIED_FOR_OOT` (forward confirmation required) |
-| `groq_qwen3` | Groq (`GROQ_API_KEY`) | `qwen/qwen3.8-27b` | Alibaba Qwen | `$0` Free Tier (no card) | Distinct open-weight family (`10 RPM / 100 RPD` free limits) |
-| `groq_gpt_oss` | Groq (`GROQ_API_KEY`) | `openai/gpt-oss-120b` | Open-Weight GPT-OSS | `$0` Free Tier (no card) | Distinct open-weight family (`10 RPM / 100 RPD` free limits) |
-| `openrouter_auto_free` | OpenRouter (`OPENROUTER_API_KEY`) | `openrouter/free` | OpenRouter Free Router | `$0` `:free` endpoint (no card) | Free-only router (`50 RPD` cap without top-up); cutoff unverified |
-| `openrouter_nemotron_free` | OpenRouter (`OPENROUTER_API_KEY`) | `nvidia/nemotron-3-ultra-550b-a55b:free` | NVIDIA Nemotron | `$0` `:free` endpoint (no card) | Enforces `:free` suffix in code |
-| `openrouter_glm_free` | OpenRouter (`OPENROUTER_API_KEY`) | `z-ai/glm-5.3:free` | Zhipu GLM | `$0` `:free` endpoint (no card) | Enforces `:free` suffix in code |
-| `openrouter_gemma_free` | OpenRouter (`OPENROUTER_API_KEY`) | `google/gemma-4-31b-it:free` | Google Gemma | `$0` `:free` endpoint (no card) | Enforces `:free` suffix in code |
+| `gemini_flash` | Google AI Studio (`GEMINI_API_KEY`) | `gemini-2.5-flash` | Google Gemini | `$0` Free Tier (no card) | Primary Google family candidate; vendor pre-July-2026 release |
+| `gemini_flash_lite` | Google AI Studio (`GEMINI_API_KEY`) | `gemini-3.5-flash-lite` | Google Gemini | `$0` Free Tier (no card) | Forward-only (unverified pre-July-2026 cutoff) |
+| `groq_qwen3` | Groq (`GROQ_API_KEY`) | `qwen/qwen3.8-27b` | Alibaba Qwen | `$0` Free Tier (no card) | Forward-only (unverified pre-July-2026 cutoff) |
+| `groq_gpt_oss` | Groq (`GROQ_API_KEY`) | `openai/gpt-oss-120b` | Open-Weight GPT-OSS | `$0` Free Tier (no card) | OpenAI `gpt-oss-120b` Aug 2025 release (`< 2026-07-01`) |
+| `openrouter_nemotron_free` | OpenRouter (`OPENROUTER_API_KEY`) | `nvidia/nemotron-3-ultra-550b-a55b:free` | NVIDIA Nemotron | `$0` `:free` endpoint (no card) | Forward-only pinned `:free` slug (router `openrouter/free` excluded) |
+| `openrouter_glm_free` | OpenRouter (`OPENROUTER_API_KEY`) | `z-ai/glm-5.3:free` | Zhipu GLM | `$0` `:free` endpoint (no card) | Forward-only pinned `:free` slug |
+| `openrouter_gemma_free` | OpenRouter (`OPENROUTER_API_KEY`) | `google/gemma-4-31b-it:free` | Google Gemma | `$0` `:free` endpoint (no card) | Forward-only pinned `:free` slug |
+
+> **Pre-Clock Invariants (`config/a01_spec_v1.json`, Spec Hash `5c72a58f1935f5d4e1b2582464e5617724734e9e862b72bdf72573e79f3311d0`):**
+> - **Routers Excluded:** `openrouter/free` is rejected in code because underlying model routing breaks model pinning.
+> - **Fixed Retry & PASS Default:** `max_retries=1`; parse failures, API errors, and throttles log to append-only `a01_call_logs` and default to `action="PASS"` (`p_win=0.5`, never dropped).
+> - **Paired Study Target:** `target_paired_candidates = 250` raw breakout evaluations with at most 1 interim look at `N=125`; resolved evaluation reads strictly from `a01_clean_trades_view` with `resolved_bar_ts_ms > bar_ts_ms`.
 
 > **Important Cutoff Rule:** For the **July 1 – Dec 19, 2026** blinded replay, any model checkpoint published after `2026-07-01` (or with an unverified post-July-2026 cutoff) is explicitly tagged `CUTOFF_UNVERIFIED_FOR_OOT` and **cannot** claim uncontaminated out-of-time replay validity without subsequent forward-only shadow confirmation.
 

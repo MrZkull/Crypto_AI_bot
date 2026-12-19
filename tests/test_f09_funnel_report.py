@@ -38,3 +38,58 @@ def test_cycle_coverage_flags_missed_bars():
     bars = [t0, t0 + FOUR_H_MS, t0 + 4 * FOUR_H_MS]
     c = cycle_coverage(bars, window_days=1)
     assert c["bars_evaluated"] == 3 and c["missed_bars_in_gaps"] == 2 and c["gaps"][0]["missed_bars"] == 2
+    assert c["expected_in_observed_span"] == 5 and c["span_coverage_pct"] == 60.0
+
+
+def test_funnel_dedup_and_post_signal_conversion():
+    from scripts.f09_funnel_report import diagnose_post_signal_blockers
+
+    t0 = 1_700_000_000_000
+    # Two duplicate runs on the same (ETH_USDC-PERPETUAL, t0) plus one daily-risk blocked signal on SOL
+    rows = [
+        _r(cycle_id="c1", instrument_name="ETH_USDC-PERPETUAL", bar_timestamp_ms=t0,
+           mainnet_close=85.0, decision="SIGNAL_SELL", reason_code="DONCHIAN_BREAKOUT_REGIME_ALIGNED", created_at_utc="2026-12-10T01:00:00Z"),
+        _r(cycle_id="c2", instrument_name="ETH_USDC-PERPETUAL", bar_timestamp_ms=t0,
+           mainnet_close=85.0, decision="SIGNAL_SELL", reason_code="DONCHIAN_BREAKOUT_REGIME_ALIGNED", created_at_utc="2026-12-10T02:00:00Z"),
+        _r(cycle_id="c2", symbol="SOLUSDT", instrument_name="SOL_USDC-PERPETUAL", bar_timestamp_ms=t0,
+           mainnet_close=120.0, price_vs_ema200=0.2, btc_ema200=0.3, decision="SKIP", reason_code="MISSED_ENTRY_WINDOW"),
+    ]
+    f = compute_funnel(rows)
+    assert f["raw_rows"] == 3 and f["unique_rows"] == 2 and f["duplicate_rows_removed"] == 1
+    assert f["stages"]["signals"] == 2 and f["logged_signals"] == 1
+
+    cycles = {
+        "c2": {
+            "cycle_id": "c2",
+            "status": "HALTED_DAILY_RISK",
+            "executed_count": 0,
+            "open_positions_count": 0,
+            "payload_json": '{"daily_risk":{"blocked":true,"reason":"NO_MIDNIGHT_BASELINE"},"planned":[]}',
+        }
+    }
+    post = diagnose_post_signal_blockers(rows[:1] if False else [rows[1], rows[2]], cycles)
+    assert post["signals_total"] == 2
+    assert post["signals_executed"] == 0
+    assert post["conversion_rate_pct"] == 0.0
+    assert post["blocker_histogram"]["DAILY_RISK_BLOCKED:NO_MIDNIGHT_BASELINE"] == 1
+    assert post["blocker_histogram"]["MISSED_ENTRY_WINDOW"] == 1
+
+
+def test_replay_blocked_signals_counterfactual():
+    import pandas as pd
+    from scripts.f09_funnel_report import replay_blocked_signals_counterfactual
+
+    t0 = 1_700_000_000_000
+    decs = [
+        _r(symbol="ETHUSDT", bar_timestamp_ms=t0, mainnet_close=100.0, donchian_high=95.0, donchian_low=85.0, atr=2.0, decision="SIGNAL_BUY"),
+    ]
+    details = [{"symbol": "ETHUSDT", "bar_timestamp_ms": t0, "decision": "SIGNAL_BUY", "post_signal_blocker": "DAILY_RISK_BLOCKED"}]
+    df = pd.DataFrame([
+        {"timestamp_ms": t0 + 4 * 3600 * 1000, "open": 100.0, "high": 105.0, "low": 99.0, "close": 104.0},
+        {"timestamp_ms": t0 + 8 * 3600 * 1000, "open": 104.0, "high": 104.5, "low": 90.0, "close": 91.0},
+    ])
+    out = replay_blocked_signals_counterfactual(decs, details, bars_by_symbol={"ETHUSDT": df})
+    assert len(out) == 1
+    assert out[0]["side"] == "BUY"
+    assert out[0]["cf_reason"] == "STOP"
+    assert out[0]["counterfactual_r"] is not None

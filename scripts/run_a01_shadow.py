@@ -36,8 +36,9 @@ from a01_llm_shadow import (
     LogisticBaseRateBaseline,
     available_free_models,
     build_blinded_candidate_packet,
-    call_free_llm_model,
+    call_free_llm_model_safe,
     compute_brier_score,
+    load_and_verify_a01_spec,
     score_replay_predictions,
 )
 from config import SYMBOLS
@@ -130,6 +131,7 @@ class A01ShadowStore:
                     timeframe TEXT NOT NULL,
                     side TEXT NOT NULL,
                     bar_ts_ms INTEGER NOT NULL,
+                    decision_ts_ms INTEGER NOT NULL DEFAULT 0,
                     entry_price REAL NOT NULL,
                     atr REAL NOT NULL,
                     model_key TEXT NOT NULL,
@@ -138,6 +140,7 @@ class A01ShadowStore:
                     p_win REAL NOT NULL,
                     action TEXT NOT NULL,
                     reason_code TEXT NOT NULL,
+                    returned_model TEXT NOT NULL DEFAULT '',
                     cost_usd REAL NOT NULL DEFAULT 0.0,
                     latency_ms REAL NOT NULL DEFAULT 0.0,
                     features_json TEXT NOT NULL,
@@ -145,10 +148,36 @@ class A01ShadowStore:
                     y_win INTEGER,
                     realized_r REAL,
                     resolved_reason TEXT,
+                    resolved_bar_ts_ms INTEGER,
                     resolved_at REAL,
                     created_at REAL NOT NULL,
                     UNIQUE (candidate_id, model_key)
                 );
+                CREATE TABLE IF NOT EXISTS a01_call_logs (
+                    log_id TEXT PRIMARY KEY,
+                    cycle_id TEXT NOT NULL,
+                    candidate_id TEXT NOT NULL,
+                    model_key TEXT NOT NULL,
+                    requested_model TEXT NOT NULL,
+                    returned_model TEXT NOT NULL DEFAULT '',
+                    input_hash TEXT NOT NULL,
+                    raw_output TEXT NOT NULL DEFAULT '',
+                    prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                    completion_tokens INTEGER NOT NULL DEFAULT 0,
+                    latency_ms REAL NOT NULL DEFAULT 0.0,
+                    throttled INTEGER NOT NULL DEFAULT 0,
+                    parse_failed INTEGER NOT NULL DEFAULT 0,
+                    cost_usd REAL NOT NULL DEFAULT 0.0,
+                    created_at REAL NOT NULL
+                );
+                CREATE VIEW IF NOT EXISTS a01_clean_trades_view AS
+                SELECT *
+                FROM a01_shadow_decisions
+                WHERE resolved = 1
+                  AND y_win IS NOT NULL
+                  AND realized_r IS NOT NULL
+                  AND COALESCE(resolved_reason, '') NOT IN ('OPERATOR_RECONCILED', 'OOB_FLATTENED', 'PRICE_UNKNOWN', 'INVALID')
+                  AND (resolved_bar_ts_ms IS NULL OR resolved_bar_ts_ms > bar_ts_ms);
                 """
             )
             self._conn.commit()
@@ -225,14 +254,18 @@ def resolve_open_a01_decisions(
             round_trip_cost_bps=21.0,
         )
         # Only mark resolved once a true terminal exit or 120-bar timeout occurred (never resolve while still open mid-trade!)
+        bars_held = int(sim.get("bars_held") or 0)
+        resolved_bar_ts = int(fut["timestamp_ms"].iloc[max(0, min(len(fut) - 1, bars_held - 1))]) if bars_held > 0 else bar_ts
+        if resolved_bar_ts <= bar_ts:
+            continue
         if y_tag in {"TP_1R_FIRST", "SL_FIRST"} and sim.get("reason") in {"STOP", "TIME_STOP_OPEN"} and (sim.get("reason") == "STOP" or len(fut_recs) >= 120):
             store.execute(
                 """
                 UPDATE a01_shadow_decisions
-                SET resolved = ?, y_win = ?, realized_r = ?, resolved_reason = ?, resolved_at = ?
+                SET resolved = ?, y_win = ?, realized_r = ?, resolved_reason = ?, resolved_bar_ts_ms = ?, resolved_at = ?
                 WHERE decision_id = ?
                 """,
-                (True if store.is_pg else 1, int(y_win), float(sim["r"]), str(sim["reason"]), float(now_ts), str(row["decision_id"])),
+                (True if store.is_pg else 1, int(y_win), float(sim["r"]), str(sim["reason"]), resolved_bar_ts, float(now_ts), str(row["decision_id"])),
             )
             resolved_cnt += 1
     return resolved_cnt
@@ -312,34 +345,55 @@ def detect_latest_mainnet_breakouts(
 
 
 def generate_weekly_markdown_report(store: A01ShadowStore) -> str:
-    rows = store.fetchall("SELECT * FROM a01_shadow_decisions ORDER BY bar_ts_ms ASC")
-    by_model: dict[str, list[dict[str, Any]]] = {}
-    for r in rows:
-        by_model.setdefault(str(r["model_key"]), []).append(r)
+    clean_rows = store.fetchall("SELECT * FROM a01_clean_trades_view ORDER BY bar_ts_ms ASC")
+    all_rows = store.fetchall("SELECT model_key, family, resolved FROM a01_shadow_decisions")
+    call_logs = store.fetchall("SELECT model_key, throttled, parse_failed FROM a01_call_logs")
+
+    by_model_clean: dict[str, list[dict[str, Any]]] = {}
+    fam_by_model: dict[str, str] = {}
+    total_counts: dict[str, int] = {}
+    for r in all_rows:
+        mk = str(r["model_key"])
+        fam_by_model[mk] = str(r["family"])
+        total_counts[mk] = total_counts.get(mk, 0) + 1
+    for r in clean_rows:
+        by_model_clean.setdefault(str(r["model_key"]), []).append(r)
+
+    call_stats: dict[str, dict[str, int]] = {}
+    for cl in call_logs:
+        mk = str(cl["model_key"])
+        st = call_stats.setdefault(mk, {"calls": 0, "throttled": 0, "parse_failed": 0})
+        st["calls"] += 1
+        st["throttled"] += 1 if cl.get("throttled") else 0
+        st["parse_failed"] += 1 if cl.get("parse_failed") else 0
 
     lines = [
         "# A01 Forward Shadow Weekly Summary (Zero Orders / Real Mainnet Telemetry)",
         "",
         f"- **Generated (UTC):** `{datetime.now(timezone.utc).isoformat()}`",
         f"- **Prompt Hash:** `{A01_PROMPT_HASH}`",
-        f"- **Total Forward Decisions Logged:** `{len(rows)}`",
+        f"- **Clean Resolved View (`a01_clean_trades_view`):** `{len(clean_rows)}` rows",
         "",
-        "| Model | Family | Total | Resolved | Brier | BSS vs Logistic | ECE | Accepted R | Vetoed R | Delta R |",
-        "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Model | Family | Total | Clean Resolved | ParseFail% | Throttled | Brier | BSS vs Logistic | ECE | Accepted R | Vetoed R | Delta R |",
+        "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
-    base_rows = [r for r in (by_model.get("logistic_baseline") or []) if r.get("resolved")]
+    base_rows = by_model_clean.get("logistic_baseline") or []
     base_bs = compute_brier_score([int(r["y_win"]) for r in base_rows], [float(r["p_win"]) for r in base_rows]) if base_rows else float("nan")
-    for mkey, mrows in sorted(by_model.items()):
-        res_rows = [r for r in mrows if r.get("resolved")]
+    for mkey in sorted(total_counts):
+        res_rows = by_model_clean.get(mkey) or []
+        cs = call_stats.get(mkey, {"calls": 0, "throttled": 0, "parse_failed": 0})
+        pf_pct = f"{(100.0 * cs['parse_failed'] / cs['calls']):.1f}%" if cs["calls"] else "0.0%"
+        fam = fam_by_model.get(mkey, "")
+        tot_n = total_counts[mkey]
         if res_rows and math.isfinite(base_bs):
             sc = score_replay_predictions(res_rows, res_rows, baseline_brier=base_bs)
             lines.append(
-                f"| `{mkey}` | `{mrows[0]['family']}` | {len(mrows)} | {len(res_rows)} | "
+                f"| `{mkey}` | `{fam}` | {tot_n} | {len(res_rows)} | {pf_pct} | {cs['throttled']} | "
                 f"{sc['brier_score']} | {sc['brier_skill_vs_logistic']} | {sc['ece']} | "
                 f"{sc['paired_accepted_mean_r']} | {sc['paired_vetoed_mean_r']} | {sc['paired_delta_mean_r']} |"
             )
         else:
-            lines.append(f"| `{mkey}` | `{mrows[0]['family']}` | {len(mrows)} | {len(res_rows)} | - | - | - | - | - | - |")
+            lines.append(f"| `{mkey}` | `{fam}` | {tot_n} | {len(res_rows)} | {pf_pct} | {cs['throttled']} | - | - | - | - | - | - |")
     return "\n".join(lines) + "\n"
 
 
@@ -347,14 +401,22 @@ def run_a01_shadow_cycle(
     store: A01ShadowStore,
     *,
     bars_by_symbol: Mapping[str, pd.DataFrame] | None = None,
-    model_caller: Any = call_free_llm_model,
+    model_caller: Any = call_free_llm_model_safe,
     now_utc: datetime | None = None,
     report_dir: Path | None = None,
 ) -> dict[str, Any]:
+    spec_cfg = load_and_verify_a01_spec()
+    inv = spec_cfg.get("invariants") or {}
+    if str(os.getenv(str(inv.get("kill_switch_env") or "A01_KILL_SWITCH")) or "").strip().lower() in {"1", "true", "yes"}:
+        raise RuntimeError("A01_KILL_SWITCH_ACTIVE: A01 forward shadow halted by kill switch")
+
     now_dt = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
     now_ts = now_dt.timestamp()
     now_ms = int(now_ts * 1000)
     f09_spec = json.loads((REPO_ROOT / "config" / "f09_spec_v1.json").read_text(encoding="utf-8"))
+    daily_cap = int(inv.get("daily_call_cap") or 150)
+    recent_calls_rows = store.fetchall("SELECT COUNT(*) AS cnt FROM a01_call_logs WHERE created_at >= ?", (now_ts - 86400.0,))
+    calls_used_24h = int((recent_calls_rows[0] or {}).get("cnt") or 0) if recent_calls_rows else 0
 
     if bars_by_symbol is None:
         start_ms = now_ms - 60 * 86_400_000
@@ -391,16 +453,67 @@ def run_a01_shadow_cycle(
             ("logistic_baseline", "statistical", True, {**base_pred, "cost_usd": 0.0, "latency_ms": 0.0})
         ]
         for spec in models:
-            try:
-                out = model_caller(spec, pkt)
-                preds.append((spec.model_key, spec.family, spec.cutoff_pre_2026_07_01, out))
-            except Exception as exc:
-                preds.append((
-                    spec.model_key,
-                    spec.family,
-                    spec.cutoff_pre_2026_07_01,
-                    {"p_win": 0.45, "action": "HALF", "reason_code": f"ERR_{type(exc).__name__}", "cost_usd": 0.0, "latency_ms": 0.0},
-                ))
+            if calls_used_24h >= daily_cap:
+                out = {
+                    "p_win": 0.5,
+                    "action": "PASS",
+                    "reason_code": "DAILY_CALL_CAP_DEFAULT_PASS",
+                    "cost_usd": 0.0,
+                    "latency_ms": 0.0,
+                    "returned_model": spec.model_id,
+                    "input_hash": "",
+                    "raw_output": "DAILY_CALL_CAP_REACHED",
+                    "prompt_tokens": 0,
+                    "completion_tokens": 0,
+                    "throttled": False,
+                    "parse_failed": True,
+                }
+            else:
+                try:
+                    out = model_caller(spec, pkt)
+                except Exception as exc:
+                    # Mentor invariant: parse/API errors count as PASS (never dropped)
+                    out = {
+                        "p_win": 0.5,
+                        "action": "PASS",
+                        "reason_code": f"ERR_{type(exc).__name__}_DEFAULT_PASS"[:48],
+                        "cost_usd": 0.0,
+                        "latency_ms": 0.0,
+                        "returned_model": spec.model_id,
+                        "input_hash": "",
+                        "raw_output": f"{type(exc).__name__}: {str(exc)[:300]}",
+                        "prompt_tokens": 0,
+                        "completion_tokens": 0,
+                        "throttled": "429" in str(exc) or "503" in str(exc),
+                        "parse_failed": True,
+                    }
+                calls_used_24h += 1
+                store.execute(
+                    """
+                    INSERT INTO a01_call_logs
+                    (log_id, cycle_id, candidate_id, model_key, requested_model, returned_model, input_hash,
+                     raw_output, prompt_tokens, completion_tokens, latency_ms, throttled, parse_failed, cost_usd, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        f"{cycle_id}__{cand['candidate_id']}__{spec.model_key}__{uuid.uuid4().hex[:6]}",
+                        cycle_id,
+                        cand["candidate_id"],
+                        spec.model_key,
+                        spec.model_id,
+                        str(out.get("returned_model") or spec.model_id),
+                        str(out.get("input_hash") or ""),
+                        str(out.get("raw_output") or "")[:4000],
+                        int(out.get("prompt_tokens") or 0),
+                        int(out.get("completion_tokens") or 0),
+                        float(out.get("latency_ms") or 0.0),
+                        (bool(out.get("throttled")) if store.is_pg else int(bool(out.get("throttled")))),
+                        (bool(out.get("parse_failed")) if store.is_pg else int(bool(out.get("parse_failed")))),
+                        0.0,
+                        now_ts,
+                    ),
+                )
+            preds.append((spec.model_key, spec.family, spec.cutoff_pre_2026_07_01, out))
 
         feats_json = json.dumps({"options_surface": cand.get("options_surface", {}), "btc_dist_ema200_atr": cand["btc_dist_ema200_atr"]})
         for mkey, fam, pre_cut, pred in preds:
@@ -411,16 +524,17 @@ def run_a01_shadow_cycle(
             store.execute(
                 """
                 INSERT INTO a01_shadow_decisions
-                (decision_id, cycle_id, candidate_id, symbol, timeframe, side, bar_ts_ms, entry_price, atr,
-                 model_key, family, cutoff_pre_2026_07_01, p_win, action, reason_code, cost_usd, latency_ms,
+                (decision_id, cycle_id, candidate_id, symbol, timeframe, side, bar_ts_ms, decision_ts_ms, entry_price, atr,
+                 model_key, family, cutoff_pre_2026_07_01, p_win, action, reason_code, returned_model, cost_usd, latency_ms,
                  features_json, resolved, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     did, cycle_id, cand["candidate_id"], cand["symbol"], cand["timeframe"], cand["side"],
-                    int(cand["timestamp_ms"]), float(cand["entry_price"]), float(cand["atr"]),
+                    int(cand["timestamp_ms"]), now_ms, float(cand["entry_price"]), float(cand["atr"]),
                     mkey, fam, (bool(pre_cut) if store.is_pg else int(bool(pre_cut))),
                     float(pred["p_win"]), str(pred["action"]), str(pred["reason_code"]),
+                    str(pred.get("returned_model") or mkey),
                     float(pred.get("cost_usd") or 0.0), float(pred.get("latency_ms") or 0.0),
                     feats_json, (False if store.is_pg else 0), now_ts,
                 ),

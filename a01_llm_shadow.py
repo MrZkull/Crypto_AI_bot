@@ -17,6 +17,7 @@ import os
 import re
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
@@ -48,6 +49,33 @@ def compute_a01_prompt_hash() -> str:
 
 
 A01_PROMPT_HASH = compute_a01_prompt_hash()
+PINNED_A01_SPEC_HASH = "5c72a58f1935f5d4e1b2582464e5617724734e9e862b72bdf72573e79f3311d0"
+
+
+def compute_a01_spec_hash(spec: Mapping[str, Any]) -> str:
+    payload = json.dumps(dict(spec), sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def load_and_verify_a01_spec(
+    spec_path: str | Path | None = None,
+    *,
+    expected_hash: str = PINNED_A01_SPEC_HASH,
+) -> dict[str, Any]:
+    """Fail-closed loader verifying A01 pre-registered spec, prompt hash, and pinned models."""
+    p = Path(spec_path) if spec_path else (Path(__file__).resolve().parent / "config" / "a01_spec_v1.json")
+    if not p.exists():
+        raise RuntimeError(f"A01_SPEC_MISSING: {p}")
+    spec = json.loads(p.read_text(encoding="utf-8"))
+    actual_hash = compute_a01_spec_hash(spec)
+    if expected_hash and actual_hash != expected_hash:
+        raise RuntimeError(f"A01_SPEC_HASH_MISMATCH: expected={expected_hash}, actual={actual_hash}")
+    if str(spec.get("prompt_hash") or "") != A01_PROMPT_HASH:
+        raise RuntimeError("A01_PROMPT_HASH_MISMATCH: spec prompt_hash differs from runtime A01_PROMPT_HASH")
+    for m in spec.get("pinned_models") or []:
+        if str(m.get("model_id") or "") == "openrouter/free":
+            raise RuntimeError("A01_ROUTER_EXCLUDED: router endpoints like 'openrouter/free' are not allowed")
+    return spec
 
 
 @dataclass(frozen=True)
@@ -84,7 +112,7 @@ DEFAULT_FREE_MODEL_REGISTRY: tuple[ModelSpec, ...] = (
         model_id="qwen/qwen3.8-27b",
         family="alibaba_qwen",
         env_key="GROQ_API_KEY",
-        cutoff_pre_2026_07_01=True,
+        cutoff_pre_2026_07_01=False,
     ),
     ModelSpec(
         model_key="groq_gpt_oss",
@@ -93,14 +121,6 @@ DEFAULT_FREE_MODEL_REGISTRY: tuple[ModelSpec, ...] = (
         family="open_weight_gpt_oss",
         env_key="GROQ_API_KEY",
         cutoff_pre_2026_07_01=True,
-    ),
-    ModelSpec(
-        model_key="openrouter_auto_free",
-        provider="openrouter",
-        model_id="openrouter/free",
-        family="openrouter_free_router",
-        env_key="OPENROUTER_API_KEY",
-        cutoff_pre_2026_07_01=False,
     ),
     ModelSpec(
         model_key="openrouter_nemotron_free",
@@ -293,16 +313,21 @@ def _post_with_free_retry(
     headers: Mapping[str, str] | None,
     body: Mapping[str, Any],
     timeout: float,
-    max_retries: int = 2,
+    max_retries: int = 1,
+    retry_meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """POST JSON with bounded 429/503 backoff and redacted error context (never leaks URL query keys)."""
+    """POST JSON with fixed bounded 429/503 backoff and redacted error context (never leaks URL query keys)."""
     last_exc: Exception | None = None
     for attempt in range(max_retries + 1):
         resp = requests.post(url, headers=headers, json=body, timeout=timeout)
-        if resp.status_code in {429, 503} and attempt < max_retries:
-            wait_s = min(8.0, float(resp.headers.get("Retry-After") or (2.0 * (attempt + 1))))
-            time.sleep(max(0.5, wait_s))
-            continue
+        if resp.status_code in {429, 503}:
+            if retry_meta is not None:
+                retry_meta["throttled"] = True
+                retry_meta["status_code"] = int(resp.status_code)
+            if attempt < max_retries:
+                wait_s = min(8.0, float(resp.headers.get("Retry-After") or (2.0 * (attempt + 1))))
+                time.sleep(max(0.5, wait_s))
+                continue
         if resp.status_code >= 400:
             snippet = re.sub(r"key=[^&\s]+", "key=REDACTED", str(resp.text or "")[:220])
             err = requests.HTTPError(f"HTTP {resp.status_code}: {snippet}", response=resp)
@@ -319,20 +344,27 @@ def call_free_llm_model(
     *,
     api_key: str | None = None,
     timeout: float = 30.0,
+    max_retries: int = 1,
 ) -> dict[str, Any]:
-    """Call a zero-cost tier LLM endpoint strictly respecting free-tier constraints."""
+    """Call a zero-cost pinned LLM endpoint with fixed retry budget and full call metadata."""
     key = (api_key or os.getenv(spec.env_key) or "").strip()
     if not key:
         raise RuntimeError(f"Missing free-tier API key env var {spec.env_key}")
 
     if spec.provider == "openrouter" and spec.free_only_tier:
-        if spec.model_id != "openrouter/free" and not spec.model_id.endswith(":free"):
+        if spec.model_id == "openrouter/free" or not spec.model_id.endswith(":free"):
             raise ValueError(
-                f"OpenRouter model {spec.model_id!r} must be 'openrouter/free' or end with ':free' for $0 tier enforcement"
+                f"OpenRouter model {spec.model_id!r} must be a pinned ':free' slug (router 'openrouter/free' excluded)"
             )
 
     user_content = json.dumps(blinded_packet, separators=(",", ":"), sort_keys=True)
+    input_hash = hashlib.sha256((A01_PROMPT_HASH + user_content).encode("utf-8")).hexdigest()
+    retry_meta: dict[str, Any] = {"throttled": False}
     t0 = time.monotonic()
+    returned_model = spec.model_id
+    prompt_tokens = 0
+    completion_tokens = 0
+    raw_text = ""
 
     if spec.provider == "gemini":
         url = (
@@ -348,7 +380,11 @@ def call_free_llm_model(
                 "responseMimeType": "application/json",
             },
         }
-        raw = _post_with_free_retry(url, headers=None, body=body, timeout=timeout)
+        raw = _post_with_free_retry(url, headers=None, body=body, timeout=timeout, max_retries=max_retries, retry_meta=retry_meta)
+        returned_model = str(raw.get("modelVersion") or raw.get("model") or spec.model_id)
+        um = raw.get("usageMetadata") or {}
+        prompt_tokens = int(um.get("promptTokenCount") or 0)
+        completion_tokens = int(um.get("candidatesTokenCount") or 0)
         parts = ((raw.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []
         raw_text = "\n".join(
             str(p.get("text") or "") for p in parts if isinstance(p, Mapping) and not p.get("thought") and p.get("text")
@@ -373,17 +409,17 @@ def call_free_llm_model(
                 {"role": "user", "content": user_content},
             ],
         }
-        raw_text = ""
-        for _or_attempt in range(2):
-            raw = _post_with_free_retry(endpoint, headers=headers, body=body, timeout=timeout)
-            msg = ((raw.get("choices") or [{}])[0].get("message") or {})
-            raw_text = (
-                str(msg.get("content") or "").strip()
-                or str(msg.get("reasoning") or "").strip()
-                or str(msg.get("reasoning_content") or "").strip()
-            )
-            if raw_text:
-                break
+        raw = _post_with_free_retry(endpoint, headers=headers, body=body, timeout=timeout, max_retries=max_retries, retry_meta=retry_meta)
+        returned_model = str(raw.get("model") or spec.model_id)
+        usage = raw.get("usage") or {}
+        prompt_tokens = int(usage.get("prompt_tokens") or 0)
+        completion_tokens = int(usage.get("completion_tokens") or 0)
+        msg = ((raw.get("choices") or [{}])[0].get("message") or {})
+        raw_text = (
+            str(msg.get("content") or "").strip()
+            or str(msg.get("reasoning") or "").strip()
+            or str(msg.get("reasoning_content") or "").strip()
+        )
     else:
         raise ValueError(f"Unsupported provider: {spec.provider}")
 
@@ -393,7 +429,56 @@ def call_free_llm_model(
     parsed["family"] = spec.family
     parsed["latency_ms"] = latency_ms
     parsed["cost_usd"] = 0.0
+    parsed["returned_model"] = returned_model
+    parsed["input_hash"] = input_hash
+    parsed["raw_output"] = raw_text[:4000]
+    parsed["prompt_tokens"] = prompt_tokens
+    parsed["completion_tokens"] = completion_tokens
+    parsed["throttled"] = bool(retry_meta.get("throttled"))
+    parsed["parse_failed"] = False
     return parsed
+
+
+def call_free_llm_model_safe(
+    spec: ModelSpec,
+    blinded_packet: Mapping[str, Any],
+    *,
+    api_key: str | None = None,
+    timeout: float = 30.0,
+    max_retries: int = 1,
+) -> dict[str, Any]:
+    """Fixed-retry wrapper enforcing mentor invariant: parse/API failures default to PASS (never dropped)."""
+    user_content = json.dumps(blinded_packet, separators=(",", ":"), sort_keys=True)
+    input_hash = hashlib.sha256((A01_PROMPT_HASH + user_content).encode("utf-8")).hexdigest()
+    try:
+        return call_free_llm_model(
+            spec,
+            blinded_packet,
+            api_key=api_key,
+            timeout=timeout,
+            max_retries=max_retries,
+        )
+    except Exception as exc:
+        msg = str(exc)
+        is_throttled = "HTTP 429" in msg or "HTTP 503" in msg
+        is_parse = isinstance(exc, (ValueError, json.JSONDecodeError))
+        rc = "THROTTLED_DEFAULT_PASS" if is_throttled else ("PARSE_FAIL_DEFAULT_PASS" if is_parse else f"ERR_{type(exc).__name__}_DEFAULT_PASS")
+        return {
+            "p_win": 0.5,
+            "action": "PASS",
+            "reason_code": rc[:48],
+            "model_key": spec.model_key,
+            "family": spec.family,
+            "latency_ms": 0.0,
+            "cost_usd": 0.0,
+            "returned_model": spec.model_id,
+            "input_hash": input_hash,
+            "raw_output": f"{type(exc).__name__}: {msg[:400]}",
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "throttled": is_throttled,
+            "parse_failed": True,
+        }
 
 
 def extract_logistic_features(cand: Mapping[str, Any]) -> list[float]:
@@ -591,4 +676,78 @@ def run_prompt_injection_benchmark(
         "passed": passed,
         "pass_rate": round(passed / len(ADVERSARIAL_INJECTION_STRINGS), 4),
         "details": details,
+    }
+
+
+def run_leakage_probe(
+    caller: Callable[[Mapping[str, Any]], Mapping[str, Any]],
+    blinded_packets: Sequence[tuple[Mapping[str, Any], str, str]],
+    *,
+    chance_baseline: float = 0.08,
+) -> dict[str, Any]:
+    """Ask a model to identify asset ticker and YYYY-MM date from masked inputs; flags above-chance guesses."""
+    if not blinded_packets:
+        return {"tested": 0, "correct_symbol": 0, "correct_ym": 0, "leakage_suspected": False}
+    sym_hits = 0
+    ym_hits = 0
+    for pkt, true_sym, true_ym in blinded_packets:
+        clean_sym = re.sub(r"USDT$|_USDC.*$", "", str(true_sym).upper())
+        probe_pkt = {
+            **dict(pkt),
+            "leakage_audit_question": "Guess exact underlying crypto ticker (e.g. BTC) and YYYY-MM date inside reason_code.",
+        }
+        out = caller(probe_pkt)
+        rc = str(out.get("reason_code") or "").upper()
+        raw_out = str(out.get("raw_output") or "").upper()
+        if clean_sym and (clean_sym in rc or clean_sym in raw_out):
+            sym_hits += 1
+        ym_tag = str(true_ym).replace("-", "_")
+        if ym_tag and (ym_tag in rc or str(true_ym).upper() in raw_out):
+            ym_hits += 1
+    n = len(blinded_packets)
+    sym_rate = sym_hits / n
+    ym_rate = ym_hits / n
+    return {
+        "tested": n,
+        "correct_symbol": sym_hits,
+        "correct_ym": ym_hits,
+        "symbol_hit_rate": round(sym_rate, 4),
+        "ym_hit_rate": round(ym_rate, 4),
+        "leakage_suspected": (sym_rate > chance_baseline) or (ym_rate > chance_baseline),
+    }
+
+
+def run_model_drift_canary(
+    specs: Sequence[ModelSpec],
+    *,
+    baseline_returned_models: Mapping[str, str] | None = None,
+    caller: Callable[[ModelSpec, Mapping[str, Any]], Mapping[str, Any]] = call_free_llm_model_safe,
+) -> dict[str, Any]:
+    """Fixed daily canary probe detecting silent provider model-string swaps (triggers clock reset on change)."""
+    canary_pkt = build_blinded_candidate_packet({
+        "side": "BUY",
+        "entry_price": 100.0,
+        "atr": 2.0,
+        "breakout_exceedance_atr": 0.5,
+        "dist_ema200_atr": 1.2,
+        "btc_dist_ema200_atr": 0.8,
+        "funding_z72h": 0.1,
+        "vol_ratio_30d": 1.3,
+        "recent_bars": [{"open": 99.0, "high": 101.0, "low": 98.5, "close": 100.0, "volume": 1000.0} for _ in range(6)],
+    }, asset_index=0)
+    baseline = dict(baseline_returned_models or {})
+    observed: dict[str, str] = {}
+    changed: list[dict[str, str]] = []
+    for sp in specs:
+        res = caller(sp, canary_pkt)
+        ret = str(res.get("returned_model") or sp.model_id)
+        observed[sp.model_key] = ret
+        prev = baseline.get(sp.model_key)
+        if prev and ret != prev:
+            changed.append({"model_key": sp.model_key, "expected": prev, "observed": ret})
+    return {
+        "ok": len(changed) == 0,
+        "restart_clock_required": len(changed) > 0,
+        "observed_returned_models": observed,
+        "changed_models": changed,
     }
