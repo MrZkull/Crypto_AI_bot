@@ -97,3 +97,42 @@ def test_extract_alt_data_features_flattens_snapshot():
     assert feats["hl_btc_funding"] == pytest.approx(0.00012)
     assert feats["polymarket_macro_vlm24h"] == 420000.0
     assert feats["polymarket_macro_conviction"] == pytest.approx(0.30)
+
+
+def test_collect_deribit_mainnet_market_microstructure(monkeypatch):
+    from scripts import archive_alt_data as mod
+
+    def _fake_fetch(url, payload=None, timeout=15.0, attempts=3):
+        if "get_book_summary_by_currency" in url:
+            return {
+                "result": [
+                    {
+                        "instrument_name": "BTC_USDC-PERPETUAL",
+                        "mark_price": 90000.0,
+                        "bid_price": 89995.0,
+                        "ask_price": 90005.0,
+                        "open_interest": 1234.5,
+                        "volume_usd": 5000000.0,
+                        "funding_8h": 0.0001,
+                        "current_funding": 0.00001,
+                    },
+                    {"instrument_name": "BTC-26DEC26", "mark_price": 91000.0},
+                ]
+            }
+        if "get_order_book" in url:
+            return {
+                "result": {
+                    "bids": [[89995.0, 0.5], [89990.0, 1.0]],
+                    "asks": [[90005.0, 0.4], [90010.0, 1.2]],
+                }
+            }
+        raise AssertionError(f"Unexpected url: {url}")
+
+    monkeypatch.setattr(mod, "_fetch_json", _fake_fetch)
+    res = mod.collect_deribit_mainnet_market_microstructure(max_depth_instruments=5)
+    assert res["summary_count"] == 1
+    assert res["depth_count"] == 1
+    btc = res["instruments"]["BTC_USDC-PERPETUAL"]
+    assert btc["spread_bps"] == pytest.approx(1.111, abs=0.01)
+    assert btc["top5_bid_usd"] == pytest.approx(89995.0 * 0.5 + 89990.0 * 1.0)
+    assert btc["funding_8h"] == pytest.approx(0.0001)

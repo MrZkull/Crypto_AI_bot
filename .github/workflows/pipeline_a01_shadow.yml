@@ -1,0 +1,72 @@
+name: CryptoBot AI - A01 Shadow Meta-Filter (Zero Orders)
+
+on:
+  schedule:
+    # Runs 20 minutes past every 4H bar (offset after F09/F10; zero shared locks or failures)
+    - cron: '20 */4 * * *'
+  workflow_dispatch:
+    inputs:
+      run_replay_bakeoff:
+        description: 'Run 5-month blinded replay bake-off instead of forward 4H shadow cycle'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: a01-isolated-shadow-lane
+  cancel-in-progress: false
+
+jobs:
+  a01-shadow:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+          pip install -r requirements-postgres.txt
+
+      - name: Run A01 5-Month Replay Bake-Off (if dispatched)
+        if: ${{ github.event.inputs.run_replay_bakeoff == 'true' }}
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+        run: python scripts/run_a01_replay_bakeoff.py --fetch-mainnet --max-candidates 40
+
+      - name: Run A01 Forward Shadow Cycle (Mainnet Data, Zero Orders)
+        if: ${{ github.event.inputs.run_replay_bakeoff != 'true' }}
+        env:
+          A01_NEON_DSN: ${{ secrets.A01_NEON_DSN }}
+          EXECUTION_LEDGER_SSLMODE: verify-full
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+        run: |
+          export SSL_CERT_FILE="$(python -c 'import certifi; print(certifi.where())')"
+          export PGSSLROOTCERT="$SSL_CERT_FILE"
+          python scripts/run_a01_shadow.py --sqlite-path artifacts/a01_shadow.sqlite3
+
+      - name: Upload A01 Weekly & Replay Reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: a01-shadow-reports-${{ github.run_id }}
+          path: |
+            reports/a01_weekly_report.md
+            reports/a01_replay_bakeoff_latest.md
+            reports/a01_replay_bakeoff_latest.json
+          if-no-files-found: warn
+          retention-days: 30

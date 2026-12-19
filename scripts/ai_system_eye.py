@@ -196,6 +196,67 @@ def agent_a_ledger_auditor(dsn: str) -> dict[str, Any]:
                         **compute_cusum_drift([]),
                         "note": "cusum_waiting_for_priced_fills",
                     }
+
+                # Watchtower stale (>30m) non-terminal intent & mutation checks across ALL accounts
+                cur.execute(
+                    """
+                    SELECT intent_id, account_id, instrument_id, state, protection_state,
+                           ROUND(((EXTRACT(EPOCH FROM NOW()) - updated_at) / 60.0)::numeric, 1) AS age_min
+                    FROM order_intents
+                    WHERE state IN ('CREATED', 'SUBMITTING', 'UNKNOWN', 'RECONCILING')
+                      AND updated_at <= EXTRACT(EPOCH FROM NOW()) - 1800
+                    ORDER BY updated_at ASC
+                    LIMIT 10
+                    """
+                )
+                stale_intents = cur.fetchall()
+                findings["stale_transient_intents_30m"] = [
+                    {
+                        "intent_id": str(r.get("intent_id", ""))[:12],
+                        "account_id": str(r.get("account_id") or ""),
+                        "instrument_id": str(r.get("instrument_id") or ""),
+                        "state": str(r.get("state") or ""),
+                        "protection_state": str(r.get("protection_state") or ""),
+                        "age_min": float(r.get("age_min") or 0.0),
+                    }
+                    for r in stale_intents
+                ]
+
+                cur.execute(
+                    """
+                    SELECT EXISTS (
+                        SELECT 1 FROM information_schema.tables
+                        WHERE table_schema = current_schema()
+                          AND table_name = 'execution_mutations'
+                    ) AS has_tbl
+                    """
+                )
+                has_mut_tbl = bool((cur.fetchone() or {}).get("has_tbl"))
+                stale_muts = []
+                if has_mut_tbl:
+                    cur.execute(
+                        """
+                        SELECT mutation_id, account_id, operation, resource_id, state,
+                               ROUND(((EXTRACT(EPOCH FROM NOW()) - updated_at) / 60.0)::numeric, 1) AS age_min
+                        FROM execution_mutations
+                        WHERE state IN ('SUBMITTING', 'UNKNOWN')
+                          AND updated_at <= EXTRACT(EPOCH FROM NOW()) - 1800
+                        ORDER BY updated_at ASC
+                        LIMIT 10
+                        """
+                    )
+                    stale_muts = [
+                        {
+                            "mutation_id": str(r.get("mutation_id", ""))[:12],
+                            "account_id": str(r.get("account_id") or ""),
+                            "operation": str(r.get("operation") or ""),
+                            "resource_id": str(r.get("resource_id") or ""),
+                            "state": str(r.get("state") or ""),
+                            "age_min": float(r.get("age_min") or 0.0),
+                        }
+                        for r in cur.fetchall()
+                    ]
+                findings["stale_unresolved_mutations_30m"] = stale_muts
     except Exception as exc:
         return {"status": "ERROR", "reason": f"Neon read-only audit failed: {exc}"}
 
@@ -316,6 +377,26 @@ def deterministic_judge(bundle: dict[str, Any]) -> dict[str, Any]:
             "LEDGER",
             "CRITICAL",
             f"Ledger audit error: {ledger.get('reason')}",
+        )
+
+    for sm in ledger.get("stale_unresolved_mutations_30m") or []:
+        severity = "CRITICAL"
+        mid = str(sm.get("mutation_id") or "unknown")
+        _add_issue(
+            f"ledger:stale_mutation_30m:{mid}",
+            "LEDGER",
+            "CRITICAL",
+            f"Stale non-terminal mutation {mid} ({sm.get('account_id', '')} {sm.get('operation', '')} {sm.get('resource_id', '')} state={sm.get('state', '')}, age={sm.get('age_min', '')}m > 30m).",
+        )
+
+    for si in ledger.get("stale_transient_intents_30m") or []:
+        severity = "CRITICAL"
+        iid = str(si.get("intent_id") or "unknown")
+        _add_issue(
+            f"ledger:stale_intent_30m:{iid}",
+            "LEDGER",
+            "CRITICAL",
+            f"Stale non-terminal intent {iid} ({si.get('account_id', '')} {si.get('instrument_id', '')} state={si.get('state', '')}, age={si.get('age_min', '')}m > 30m).",
         )
 
     cusum = ledger.get("cusum_drift", {})

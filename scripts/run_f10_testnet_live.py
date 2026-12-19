@@ -308,6 +308,26 @@ def update_shadow_book(
     max_cbars = int(catchup.get("max_bars_stale", 2))
     max_catr = float(catchup.get("max_drift_atr", 0.5))
 
+    # Passive options-surface telemetry (TRIAL-0001/TRIAL-0005 observation only; zero gating/filtering)
+    passive_surface: dict[str, float] = {}
+    try:
+        import gzip
+        from scripts.archive_alt_data import extract_alt_data_features
+        arch_dir = REPO_ROOT / "data" / "archives"
+        if arch_dir.exists():
+            for arch_p in sorted(arch_dir.glob("*.json.gz"), reverse=True)[:2]:
+                with gzip.open(arch_p, "rt", encoding="utf-8") as gz:
+                    feats = extract_alt_data_features(json.load(gz))
+                passive_surface = {
+                    k: round(float(feats[k]), 4)
+                    for k in ("btc_dvol", "btc_rr25_7d", "btc_iv_term_slope_7d_30d")
+                    if k in feats
+                }
+                if passive_surface:
+                    break
+    except Exception:
+        passive_surface = {}
+
     variant_reports: dict[str, Any] = {}
     for vcfg in spec["shadow_variants"]:
         vid = str(vcfg["variant_id"])
@@ -457,7 +477,7 @@ def update_shadow_book(
                     """,
                     (
                         cycle_id, vid, cand.symbol, cand.day_bar_ms, True, cand.usd_vol_30d,
-                        json.dumps({"side": cand.side, "open_count": len(open_syms), "used_heat": used_heat}),
+                        json.dumps({"side": cand.side, "open_count": len(open_syms), "used_heat": used_heat, "passive_options_surface": passive_surface}),
                         now_ts,
                     ),
                 )
@@ -508,7 +528,9 @@ def update_shadow_book(
                 (
                     cycle_id, vid, cand.symbol, cand.day_bar_ms,
                     "SHADOW_CATCHUP_ENTRY" if cand.is_catchup else "SHADOW_ENTRY",
-                    False, cand.usd_vol_30d, json.dumps({"side": cand.side, "entry_ref_price": cand.entry_ref_price}), now_ts,
+                    False, cand.usd_vol_30d,
+                    json.dumps({"side": cand.side, "entry_ref_price": cand.entry_ref_price, "passive_options_surface": passive_surface}),
+                    now_ts,
                 ),
             )
             open_syms.add(cand.symbol)
@@ -796,6 +818,20 @@ def execute_f10_cycle(
     if allow_live and not halted and gateway is not None and client is not None:
         summary_eq = _read_testnet_equity_usdc(client)
         if summary_eq > 0:
+            snap_err: str | None = None
+            if hasattr(ledger, "record_account_risk_snapshot"):
+                try:
+                    ledger.record_account_risk_snapshot(
+                        exchange="DERIBIT",
+                        environment="testnet",
+                        account_id=F10_ACCOUNT_ID,
+                        currency="USDC",
+                        observed_at=float(now_ts),
+                        equity=str(Decimal(str(summary_eq))),
+                        source="f10_cycle_snapshot",
+                    )
+                except Exception as snap_exc:
+                    snap_err = f"{type(snap_exc).__name__}: {snap_exc}"
             dr = evaluate_daily_risk_guard(
                 client,
                 current_equity=Decimal(str(summary_eq)),
@@ -807,6 +843,7 @@ def execute_f10_cycle(
                 "reason": dr.reason,
                 "utc_day": dr.utc_day,
                 "equity_usdc": round(summary_eq, 4),
+                "snapshot_error": snap_err,
             }
         else:
             daily_risk_status = {"allowed": False, "reason": "ZERO_OR_UNREADABLE_EQUITY"}

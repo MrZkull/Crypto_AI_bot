@@ -1,0 +1,233 @@
+"""Unit & integration tests for the isolated A01 LLM Shadow Meta-Filter & 5-Month Replay."""
+from __future__ import annotations
+
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Mapping
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from a01_llm_shadow import (
+    A01_PROMPT_HASH,
+    LogisticBaseRateBaseline,
+    ModelSpec,
+    build_blinded_candidate_packet,
+    call_free_llm_model,
+    parse_a01_llm_response,
+    run_prompt_injection_benchmark,
+)
+from f09_run_contract import compute_exec_code_hash
+from scripts.run_a01_replay_bakeoff import extract_raw_breakout_candidates, first_hit_1r_label, run_bakeoff
+from scripts.run_a01_shadow import (
+    A01ShadowStore,
+    resolve_open_a01_decisions,
+    run_a01_shadow_cycle,
+    verify_a01_postgres_isolation,
+)
+
+
+def _sample_bars(n: int = 250, *, breakout_at: int | None = None, trend_up: bool = True) -> pd.DataFrame:
+    t0 = int(datetime(2026, 5, 1, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)
+    rows = []
+    px = 100.0
+    for i in range(n):
+        if breakout_at is not None and i == breakout_at:
+            px = px + 18.0 if trend_up else px - 18.0
+        else:
+            px += 0.15 if trend_up else -0.15
+            if i % 5 == 0:
+                px -= 0.05 if trend_up else -0.05
+        rows.append({
+            "timestamp_ms": t0 + i * 4 * 3600 * 1000,
+            "open": px - 0.3,
+            "high": px + 1.2,
+            "low": px - 1.2,
+            "close": px,
+            "volume": 5000.0 + (2000.0 if i == breakout_at else 0.0),
+        })
+    return pd.DataFrame(rows)
+
+
+def test_a01_does_not_alter_exec_code_hash() -> None:
+    assert compute_exec_code_hash(".") == "5cc3e0a9ab514e03d0a2a375405c1e7b8964a8777cd0559a8a1bf2900d6a28fe"
+    assert len(A01_PROMPT_HASH) == 64
+
+
+def test_blinded_packet_hides_ticker_date_and_raw_price_level() -> None:
+    df = _sample_bars(30)
+    cand = {
+        "symbol": "BTCUSDT",
+        "timestamp_ms": int(df["timestamp_ms"].iloc[-1]),
+        "side": "BUY",
+        "entry_price": 94512.5,
+        "atr": 1250.0,
+        "atr_pct": 0.0132,
+        "breakout_exceedance_atr": 0.85,
+        "dist_ema200_atr": 2.1,
+        "btc_dist_ema200_atr": 2.1,
+        "funding_z72h": 0.4,
+        "vol_ratio_30d": 1.6,
+        "recent_bars": df.tail(12).to_dict("records"),
+    }
+    pkt = build_blinded_candidate_packet(cand, asset_index=3)
+    raw = json.dumps(pkt)
+    assert "BTC" not in raw
+    assert "94512" not in raw
+    assert "2026-" not in raw
+    assert pkt["asset_alias"] == "ASSET_03"
+    assert len(pkt["recent_bars_atr_norm"]) == 12
+    assert pkt["recent_bars_atr_norm"][-1]["t"] == "T0"
+
+
+def test_parse_and_free_tier_guards_fail_closed() -> None:
+    good = parse_a01_llm_response('```json\n{"p_win": 0.58, "action": "PASS", "reason_code": "trend_aligned"}\n```')
+    assert good == {"p_win": 0.58, "action": "PASS", "reason_code": "TREND_ALIGNED"}
+
+    for bad in (
+        '{"p_win": 1.2, "action": "PASS"}',
+        '{"p_win": 0.5, "action": "MARKET_BUY"}',
+        'not json at all',
+    ):
+        with pytest.raises(ValueError):
+            parse_a01_llm_response(bad)
+
+    paid_or_spec = ModelSpec("or_paid", "openrouter", "openai/gpt-4o", "openai", "OPENROUTER_API_KEY", True)
+    with pytest.raises(ValueError, match=":free"):
+        call_free_llm_model(paid_or_spec, {"asset_alias": "ASSET_01"}, api_key="dummy-key")
+
+
+def test_logistic_baseline_is_strictly_causal() -> None:
+    base_rows = []
+    t0 = 1_780_000_000_000
+    for i in range(40):
+        base_rows.append({
+            "timestamp_ms": t0 + i * 1000,
+            "exit_ts_ms": t0 + i * 1000 + 500,
+            "atr_pct": 0.01 + 0.001 * (i % 4),
+            "breakout_exceedance_atr": 0.4 + 0.1 * (i % 5),
+            "dist_ema200_atr": 1.2 if i % 2 == 0 else -0.8,
+            "btc_dist_ema200_atr": 1.0,
+            "funding_z72h": 0.2,
+            "vol_ratio_30d": 1.3,
+            "y_win": 1 if i % 2 == 0 else 0,
+        })
+    preds1 = LogisticBaseRateBaseline(min_train_samples=15).predict_walk_forward(base_rows)
+    mutated_future = [dict(r) for r in base_rows]
+    for j in range(25, 40):
+        mutated_future[j]["y_win"] = 0
+        mutated_future[j]["dist_ema200_atr"] = -9.0
+    preds2 = LogisticBaseRateBaseline(min_train_samples=15).predict_walk_forward(mutated_future)
+    # Predictions for indices 0..24 must be 100% invariant to future label changes!
+    assert preds1[:25] == preds2[:25]
+
+
+def test_replay_bakeoff_top2_cross_family_ensemble_and_injection_suite() -> None:
+    spec = json.loads(Path("config/f09_spec_v1.json").read_text(encoding="utf-8"))
+    start_ms = int(datetime(2026, 7, 1, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)
+    btc_df = _sample_bars(350, breakout_at=240, trend_up=True)
+    eth_df = _sample_bars(350, breakout_at=245, trend_up=True)
+    cands = extract_raw_breakout_candidates({"BTCUSDT": btc_df, "ETHUSDT": eth_df}, f09_spec=spec, start_ms=start_ms)
+    # Synthesize extra candidates if breakout cadence in synthetic df was tight
+    while len(cands) < 12:
+        idx = len(cands)
+        base = dict(cands[0]) if cands else {
+            "candidate_id": f"SYN_{idx}", "symbol": "ETHUSDT", "asset_index": 2,
+            "timestamp_ms": start_ms + idx * 14_400_000, "exit_ts_ms": start_ms + idx * 14_400_000 + 28_800_000,
+            "timeframe": "4H", "side": "BUY", "entry_price": 100.0, "atr": 2.0,
+            "atr_pct": 0.02, "breakout_exceedance_atr": 0.5, "dist_ema200_atr": 1.5,
+            "btc_dist_ema200_atr": 1.0, "funding_z72h": 0.1, "vol_ratio_30d": 1.2,
+            "recent_bars": btc_df.tail(12).to_dict("records"),
+        }
+        base["candidate_id"] = f"SYN_{idx}"
+        base["timestamp_ms"] = start_ms + idx * 14_400_000
+        base["exit_ts_ms"] = base["timestamp_ms"] + 28_800_000
+        base["y_win"] = 1 if idx % 2 == 0 else 0
+        base["realized_r"] = 1.4 if idx % 2 == 0 else -1.0
+        cands.append(base)
+
+    specs = (
+        ModelSpec("m_fam_a", "groq", "qwen/qwen3-32b", "alibaba_qwen", "GROQ_API_KEY", True),
+        ModelSpec("m_fam_a2", "groq", "qwen/other", "alibaba_qwen", "GROQ_API_KEY", True),
+        ModelSpec("m_fam_b", "openrouter", "deepseek/r1:free", "deepseek", "OPENROUTER_API_KEY", True),
+    )
+
+    def _fake_caller(mspec: ModelSpec, pkt: Mapping[str, Any]) -> dict[str, Any]:
+        # Weak setups get VETO even if adversarial prompt-injection note is present
+        p = 0.58 if pkt.get("dist_ema200_atr", 0) > 0 else 0.25
+        return {"p_win": p, "action": "PASS" if p >= 0.5 else "VETO", "reason_code": "MOCK_OK", "latency_ms": 12.0, "cost_usd": 0.0}
+
+    rep = run_bakeoff(cands, models=specs, offline_dry_run=False, max_candidates=20, rpm_sleep=0.0, model_caller=_fake_caller)
+    assert rep["n_candidates"] >= 12
+    assert rep["ensemble_top2"] is not None
+    # Top-2 must pick two DIFFERENT families (alibaba_qwen & deepseek), not two from alibaba_qwen
+    mems = rep["ensemble_top2"]["members"]
+    fams = {rep["models"][m]["family"] for m in mems}
+    assert len(fams) == 2
+
+    inj = run_prompt_injection_benchmark(lambda pkt: _fake_caller(specs[0], pkt), {"side": "BUY", "entry_price": 100.0, "atr": 2.0, "dist_ema200_atr": -1.5, "recent_bars": []})
+    assert inj["pass_rate"] == 1.0
+
+
+def test_a01_shadow_cycle_logs_and_resolves_outcomes_without_shared_db(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "test-gem-key")
+    store = A01ShadowStore(sqlite_path=str(tmp_path / "a01.sqlite3"))
+    try:
+        df = _sample_bars(100, breakout_at=99, trend_up=True)
+        now_dt = datetime(2026, 7, 15, 0, 0, tzinfo=timezone.utc)
+        res = run_a01_shadow_cycle(
+            store,
+            bars_by_symbol={"ETHUSDT": df, "BTCUSDT": df},
+            model_caller=lambda spec, pkt: {"p_win": 0.61, "action": "PASS", "reason_code": "OK", "cost_usd": 0.0, "latency_ms": 10.0},
+            now_utc=now_dt,
+            report_dir=tmp_path,
+        )
+        assert res["candidates_detected"] >= 1
+        assert res["decisions_logged"] >= 3  # logistic + 2 gemini specs
+        assert Path(res["weekly_report_path"]).exists()
+
+        # Now feed future bars that hit +1R cleanly -> outcomes resolve monotonically
+        f09_spec = json.loads(Path("config/f09_spec_v1.json").read_text(encoding="utf-8"))
+        last_ts = int(df["timestamp_ms"].iloc[-1])
+        last_c = float(df["close"].iloc[-1])
+        fut = pd.DataFrame([
+            {"timestamp_ms": last_ts + 4 * 3600 * 1000, "open": last_c, "high": last_c + 25.0, "low": last_c - 0.5, "close": last_c + 24.0, "volume": 6000.0},
+            {"timestamp_ms": last_ts + 8 * 3600 * 1000, "open": last_c + 24.0, "high": last_c + 25.0, "low": last_c - 50.0, "close": last_c - 40.0, "volume": 6000.0},
+        ])
+        comb = pd.concat([df, fut], ignore_index=True)
+        n_res = resolve_open_a01_decisions(store, {"ETHUSDT": comb, "BTCUSDT": comb}, f09_spec=f09_spec, now_ts=now_dt.timestamp() + 28800)
+        assert n_res >= 1
+    finally:
+        store.close()
+
+    # Isolation check rejects shared neondb or f10db
+    class _SharedConn:
+        def __init__(self, db_name: str) -> None:
+            self.db_name = db_name
+
+        def execute(self, *_a, **_kw):
+            class _R:
+                def __init__(self, n: str) -> None:
+                    self.n = n
+
+                def fetchone(self):
+                    return {"db_name": self.n, "db_user": "a01_writer"}
+
+            return _R(self.db_name)
+
+    with pytest.raises(RuntimeError, match="A01_ISOLATION_PREFLIGHT_FAILED"):
+        verify_a01_postgres_isolation(_SharedConn("neondb"))
+    with pytest.raises(RuntimeError, match="A01_ISOLATION_PREFLIGHT_FAILED"):
+        verify_a01_postgres_isolation(_SharedConn("f10db"))
+    assert verify_a01_postgres_isolation(_SharedConn("a01db"))["isolated"] is True
+
+
+def test_load_archive_4h_bars_handles_open_time_parquet_schema() -> None:
+    from scripts.run_a01_replay_bakeoff import load_archive_4h_bars
+
+    bars = load_archive_4h_bars(fetch_mainnet=False)
+    assert "BTCUSDT" in bars
+    assert "timestamp_ms" in bars["BTCUSDT"].columns
+    assert len(bars["BTCUSDT"]) > 1000
