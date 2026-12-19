@@ -143,13 +143,21 @@ def test_dedup_works_without_created_at_utc_column():
     assert st["trailing_clean_days"] == 5 and st["meets_criterion"] is True
 
     same_bar_outcomes = [
-        {"bar_timestamp_ms": t0, "symbol": sym, "side": "SELL", "counterfactual_r": -1.0, "cf_bars_held": 4}
+        {"bar_timestamp_ms": t0, "symbol": sym, "side": "SELL", "counterfactual_r": -1.0, "cf_bars_held": 4, "post_signal_blocker": "DAILY_RISK_BLOCKED:NO_BASELINE"}
         for sym in ("BTCUSDT", "ETHUSDT", "SOLUSDT", "ADAUSDT", "XRPUSDT")
+    ] + [
+        {"bar_timestamp_ms": t0, "symbol": "NEARUSDT", "side": "SELL", "counterfactual_r": -0.6, "cf_bars_held": 4, "post_signal_blocker": "MISSED_ENTRY_WINDOW"}
     ]
     csum = summarize_counterfactual_clusters_and_portfolio_cap(same_bar_outcomes)
     assert csum["n_clusters"] == 1
+    assert csum["excluded_missed_entry_window"] == 1
     assert csum["portfolio_capped_n"] <= 4
     assert csum["portfolio_capped_total_r"] >= -4.0
+
+    sig_win = _r(cycle_id="c_dr", symbol="NEARUSDT", instrument_name="NEAR_USDC-PERPETUAL", bar_timestamp_ms=t0 + 2 * FOUR_H_MS, decision="SKIP", reason_code="MISSED_ENTRY_WINDOW")
+    post_win = diagnose_post_signal_blockers([sig_row2, sig_win], cycles)
+    assert post_win["signals_blocked_by_infra"] == 1
+    assert post_win["signals_missed_entry_window"] == 1
 
 
 def test_f09_double_run_same_bar_blocked_by_gateway_idempotency(tmp_path):

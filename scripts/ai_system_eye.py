@@ -290,13 +290,13 @@ def agent_a_ledger_auditor(dsn: str) -> dict[str, Any]:
                         dr = pj.get("daily_risk_guard") or {}
                         c_stat = str(r.get("cycle_status") or "")
                         rc = str(r.get("reason_code") or "")
-                        if (dr.get("enforced") and dr.get("allowed") is False) or rc == "MISSED_ENTRY_WINDOW" or any(
+                        if (dr.get("enforced") and dr.get("allowed") is False) or any(
                             tok in c_stat for tok in ("HALT", "DAILY_RISK", "STALE", "GAP")
                         ):
                             infra_blocked_list.append({
                                 "symbol": str(r.get("symbol") or ""),
                                 "bar_timestamp_ms": int(r.get("bar_timestamp_ms") or 0),
-                                "blocker": str(dr.get("reason") or (rc if rc == "MISSED_ENTRY_WINDOW" else c_stat)),
+                                "blocker": str(dr.get("reason") or c_stat),
                             })
                 findings["signals_blocked_by_infra"] = len(infra_blocked_list)
                 findings["infra_blocked_signals"] = infra_blocked_list[:10]

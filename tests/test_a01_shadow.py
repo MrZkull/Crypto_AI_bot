@@ -417,6 +417,8 @@ def test_a01_pre_clock_invariants_spec_lock_pass_fallback_logs_leakage_and_canar
     cfg = mod.load_and_verify_a01_spec()
     assert cfg["spec_id"] == "A01_LLM_SHADOW_META_V1"
     assert cfg["primary_hypothesis_arm"]["members"] == ["gemini_flash", "groq_gpt_oss"]
+    assert "PASS" in cfg["primary_hypothesis_arm"]["failure_fallback_rule"]
+    assert cfg["invariants"]["model_retirement_policy"]["on_primary_member_retirement_or_swap"] == "RESTART_CLOCK_AND_LOG_PUBLICLY_NO_SILENT_SWAP"
     assert cfg["paired_statistic"]["weights"] == {"PASS": 1.0, "HALF": 0.5, "VETO": 0.0}
     assert cfg["labeling_and_schedule"]["horizon_bars"] == 20
     assert cfg["labeling_and_schedule"]["entry_price_rule"] == "NEXT_4H_BAR_OPEN"
@@ -426,9 +428,9 @@ def test_a01_pre_clock_invariants_spec_lock_pass_fallback_logs_leakage_and_canar
     with pytest.raises(RuntimeError, match="A01_SPEC_HASH_MISMATCH"):
         mod.load_and_verify_a01_spec(bad_spec)
 
-    # 2. Parse/API failures fail open to action=PASS (completeness invariant) & log append-only call row
+    # 2. Parse/API failures fail open to action=PASS (completeness invariant), compute primary ensemble, & blind efficacy (<125 clusters)
     monkeypatch.setenv("GEMINI_API_KEY", "test-gem-key")
-    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    monkeypatch.setenv("GROQ_API_KEY", "test-groq-key")
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
     store = A01ShadowStore(sqlite_path=str(tmp_path / "a01_inv.sqlite3"))
     try:
@@ -442,13 +444,14 @@ def test_a01_pre_clock_invariants_spec_lock_pass_fallback_logs_leakage_and_canar
             report_dir=tmp_path,
         )
         assert res["decisions_logged"] >= 3
-        decs = store.fetchall("SELECT action, reason_code, decision_ts_ms FROM a01_shadow_decisions WHERE model_key != 'logistic_baseline'")
-        assert all(d["action"] == "PASS" and "DEFAULT_PASS" in d["reason_code"] and d["decision_ts_ms"] > 0 for d in decs)
+        decs = store.fetchall("SELECT model_key, action, reason_code, decision_ts_ms FROM a01_shadow_decisions WHERE model_key != 'logistic_baseline'")
+        assert any(d["model_key"] == "ensemble_primary_v1" and d["action"] == "PASS" for d in decs)
+        assert all(d["action"] == "PASS" and d["decision_ts_ms"] > 0 for d in decs)
         logs = store.fetchall("SELECT * FROM a01_call_logs")
         assert len(logs) >= 2
         assert all(l["parse_failed"] == 1 for l in logs)
 
-        # Resolve with future bar and verify a01_clean_trades_view excludes non-resolved / respects resolved_bar_ts_ms > bar_ts_ms
+        # Resolve with future bar and verify a01_clean_trades_view + pre-interim report blinding
         f09_spec = json.loads(Path("config/f09_spec_v1.json").read_text(encoding="utf-8"))
         last_ts = int(df["timestamp_ms"].iloc[-1])
         last_c = float(df["close"].iloc[-1])
@@ -461,6 +464,9 @@ def test_a01_pre_clock_invariants_spec_lock_pass_fallback_logs_leakage_and_canar
         assert n_res >= 1
         clean = store.fetchall("SELECT bar_ts_ms, resolved_bar_ts_ms FROM a01_clean_trades_view")
         assert clean and all(c["resolved_bar_ts_ms"] > c["bar_ts_ms"] for c in clean)
+        from scripts.run_a01_shadow import generate_weekly_markdown_report
+        wk = generate_weekly_markdown_report(store)
+        assert "BLINDED_OPS_ONLY" in wk and "| BLINDED |" in wk
     finally:
         store.close()
 

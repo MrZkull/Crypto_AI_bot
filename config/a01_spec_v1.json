@@ -9,10 +9,11 @@
     "arm_id": "ENSEMBLE_2FAM_GEMINI_FLASH_PLUS_GROQ_GPT_OSS",
     "members": ["gemini_flash", "groq_gpt_oss"],
     "combination_rule": "equal_weight_mean_p_win",
+    "failure_fallback_rule": "substitute_PASS_p_win_0_50_weight_1_0_per_failed_member_after_max_retries_1",
     "action_thresholds": {
       "veto_below": 0.42,
-      "half_below": 0.52,
-      "pass_gte": 0.52
+      "half_below": 0.50,
+      "pass_gte": 0.50
     },
     "exploratory_only_models": [
       "gemini_flash_lite",
@@ -143,6 +144,15 @@
     "bar_ms": 14400000,
     "clean_trades_view": "a01_clean_trades_view",
     "canary_model_change_action": "HALT_AND_RESTART_CLOCK",
+    "model_retirement_policy": {
+      "pinned_dated_models": true,
+      "on_primary_member_retirement_or_swap": "RESTART_CLOCK_AND_LOG_PUBLICLY_NO_SILENT_SWAP",
+      "vendor_deprecation_check": "gemini-2.5-flash (GA Jun 2025) & openai/gpt-oss-120b (Aug 2025); daily returned_model canary"
+    },
+    "operating_blinding_policy": {
+      "hide_efficacy_until_effective_clusters": 125,
+      "operational_metrics_only_pre_interim": ["candidate_coverage", "parse_failure_pct", "throttled_calls", "returned_model", "cost_usd", "latency_ms"]
+    },
     "free_tier_terms_audit": "Prompts are strictly blinded (no tickers, USD levels, dates, strategy names, or keys); free tiers may retain/use submitted prompts per vendor terms."
   }
 }
