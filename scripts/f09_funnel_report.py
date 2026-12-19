@@ -103,13 +103,13 @@ def diagnose_post_signal_blockers(
                 payload = {}
 
         blocker = "UNKNOWN_NOT_IN_CYCLE_PAYLOAD"
+        planned = payload.get("planned_orders") or payload.get("planned") or []
+        dr = payload.get("daily_risk_guard") or payload.get("daily_risk") or {}
         if rc == "MISSED_ENTRY_WINDOW":
             blocker = "MISSED_ENTRY_WINDOW"
         elif c_exec > 0:
-            # Check if this symbol was executed or blocked inside planned[]
             blocker = "EXECUTED_OR_PARTIAL_CYCLE"
         else:
-            planned = payload.get("planned") or []
             matched = next(
                 (p for p in planned if isinstance(p, Mapping) and str(p.get("symbol") or "") == sym),
                 None,
@@ -120,12 +120,14 @@ def diagnose_post_signal_blockers(
                 else:
                     reasons = matched.get("reasons") or []
                     blocker = "|".join(str(x) for x in reasons) if reasons else "PLANNED_REJECTED_UNSPECIFIED"
-            elif c_status.startswith("HALT") or "DAILY_RISK" in c_status or (payload.get("daily_risk") or {}).get("blocked"):
-                dr_reason = (payload.get("daily_risk") or {}).get("reason") or c_status
+            elif payload.get("allow_live_orders") is False:
+                blocker = "DRY_RUN_NO_LIVE_ORDERS"
+            elif (dr.get("enforced") and dr.get("allowed") is False) or dr.get("blocked") or c_status.startswith("HALT") or "DAILY_RISK" in c_status:
+                dr_reason = dr.get("reason") or c_status
                 blocker = f"DAILY_RISK_BLOCKED:{dr_reason}"
             elif rc not in {"DONCHIAN_BREAKOUT_REGIME_ALIGNED", ""}:
                 blocker = rc
-            elif cyc and int(cyc.get("open_positions_count") or 0) >= int(payload.get("max_positions") or 8):
+            elif payload and int(payload.get("open_positions_count") or cyc.get("open_positions_count") or 0) >= int(payload.get("max_positions") or 8):
                 blocker = "MAX_CONCURRENT_POSITIONS"
             elif cyc:
                 blocker = f"CYCLE_NO_ORDER:{c_status}"

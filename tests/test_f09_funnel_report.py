@@ -101,6 +101,31 @@ def test_dedup_works_without_created_at_utc_column():
         _r(decision_id=1, cycle_id="f09c_a", instrument_name="BTC_USDC-PERPETUAL", bar_timestamp_ms=t0, decision="SKIP", reason_code="SKIP_NO_BREAKOUT"),
         _r(decision_id=2, cycle_id="f09c_b", instrument_name="BTC_USDC-PERPETUAL", bar_timestamp_ms=t0, mainnet_close=115.0, decision="SIGNAL_BUY", reason_code="DONCHIAN_BREAKOUT_REGIME_ALIGNED"),
     ]
-    from scripts.f09_funnel_report import deduplicate_decisions
+    from scripts.f09_funnel_report import deduplicate_decisions, diagnose_post_signal_blockers
     ded = deduplicate_decisions(rows)
     assert len(ded) == 1 and ded[0]["decision_id"] == 2 and ded[0]["decision"] == "SIGNAL_BUY"
+
+    # Match real run_f09_testnet_live.py payload keys: planned_orders + daily_risk_guard
+    sig_row = _r(cycle_id="c_live", symbol="NEARUSDT", instrument_name="NEAR_USDC-PERPETUAL", bar_timestamp_ms=t0, decision="SIGNAL_SELL", reason_code="DONCHIAN_BREAKOUT_REGIME_ALIGNED")
+    sig_row2 = _r(cycle_id="c_dr", symbol="BTCUSDT", instrument_name="BTC_USDC-PERPETUAL", bar_timestamp_ms=t0 + FOUR_H_MS, decision="SIGNAL_SELL", reason_code="DONCHIAN_BREAKOUT_REGIME_ALIGNED")
+    cycles = {
+        "c_live": {
+            "cycle_id": "c_live",
+            "status": "COMPLETED",
+            "executed_count": 0,
+            "open_positions_count": 0,
+            "payload_json": '{"allow_live_orders": true, "daily_risk_guard": {"enforced": true, "allowed": true}, "planned_orders": [{"symbol": "NEARUSDT", "admitted": false, "reasons": ["FINABSTAIN_CONTRADICTION:LOW_VOL"]}]}',
+        },
+        "c_dr": {
+            "cycle_id": "c_dr",
+            "status": "COMPLETED",
+            "executed_count": 0,
+            "open_positions_count": 0,
+            "payload_json": '{"allow_live_orders": true, "daily_risk_guard": {"enforced": true, "allowed": false, "reason": "NO_BASELINE"}, "planned_orders": []}',
+        },
+    }
+    post = diagnose_post_signal_blockers([sig_row, sig_row2], cycles)
+    assert post["blocker_histogram"] == {
+        "FINABSTAIN_CONTRADICTION:LOW_VOL": 1,
+        "DAILY_RISK_BLOCKED:NO_BASELINE": 1,
+    }
