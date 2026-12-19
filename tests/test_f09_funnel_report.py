@@ -93,3 +93,14 @@ def test_replay_blocked_signals_counterfactual():
     assert out[0]["side"] == "BUY"
     assert out[0]["cf_reason"] == "STOP"
     assert out[0]["counterfactual_r"] is not None
+
+
+def test_dedup_works_without_created_at_utc_column():
+    t0 = 1_700_000_000_000
+    rows = [
+        _r(decision_id=1, cycle_id="f09c_a", instrument_name="BTC_USDC-PERPETUAL", bar_timestamp_ms=t0, decision="SKIP", reason_code="SKIP_NO_BREAKOUT"),
+        _r(decision_id=2, cycle_id="f09c_b", instrument_name="BTC_USDC-PERPETUAL", bar_timestamp_ms=t0, mainnet_close=115.0, decision="SIGNAL_BUY", reason_code="DONCHIAN_BREAKOUT_REGIME_ALIGNED"),
+    ]
+    from scripts.f09_funnel_report import deduplicate_decisions
+    ded = deduplicate_decisions(rows)
+    assert len(ded) == 1 and ded[0]["decision_id"] == 2 and ded[0]["decision"] == "SIGNAL_BUY"

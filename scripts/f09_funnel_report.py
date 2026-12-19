@@ -61,7 +61,9 @@ def deduplicate_decisions(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, A
             continue
         key = (inst, bts)
         prev = seen.get(key)
-        if prev is None or str(item.get("created_at_utc") or "") >= str(prev.get("created_at_utc") or ""):
+        cur_ord = (str(item.get("created_at_utc") or ""), int(item.get("decision_id") or 0), str(item.get("cycle_id") or ""))
+        prev_ord = (str(prev.get("created_at_utc") or ""), int(prev.get("decision_id") or 0), str(prev.get("cycle_id") or "")) if prev is not None else ()
+        if prev is None or cur_ord >= prev_ord:
             seen[key] = item
     out = sorted(seen.values(), key=lambda x: (int(x.get("bar_timestamp_ms") or 0), str(x.get("symbol") or "")))
     return out + passthrough
@@ -297,21 +299,19 @@ def _load_db(days: float, account_id: str, dsn_env: str) -> tuple[list[dict[str,
         conn.read_only = True
         with conn.cursor() as cur:
             cur.execute(
-                """SELECT cycle_id, bar_timestamp_ms, symbol, instrument_name, decision, reason_code, liq_rank, coin_age_days,
-                          mainnet_close, testnet_mark, basis_drift_pct, donchian_high, donchian_low,
-                          price_vs_ema200, btc_ema200, atr, funding_zscore_72h, created_at_utc
+                """SELECT *
                    FROM f09_forward_symbol_decisions
                    WHERE account_id = %s AND bar_timestamp_ms >= %s
-                   ORDER BY bar_timestamp_ms, created_at_utc, symbol""",
+                   ORDER BY bar_timestamp_ms, cycle_id, symbol""",
                 (account_id, since),
             )
-            decisions = list(cur.fetchall())
+            decisions = [dict(r) for r in cur.fetchall()]
             cur.execute(
                 """SELECT cycle_id, bar_timestamp_ms, status, open_positions_count, quarantined_locked_count,
-                          candidates_count, executed_count, payload_json, created_at_utc
+                          candidates_count, executed_count, payload_json
                    FROM f09_forward_cycles
                    WHERE account_id = %s AND (bar_timestamp_ms IS NULL OR bar_timestamp_ms >= %s)
-                   ORDER BY created_at_utc""",
+                   ORDER BY bar_timestamp_ms NULLS LAST, cycle_id""",
                 (account_id, since),
             )
             cycles_by_id = {str(c["cycle_id"]): dict(c) for c in cur.fetchall()}
@@ -447,6 +447,14 @@ def main() -> int:
         for item in post_sig["details"]:
             ts_str = datetime.fromtimestamp(item["bar_timestamp_ms"] / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d %H:%MZ") if item["bar_timestamp_ms"] else "?"
             print(f"  {ts_str} | {item['symbol']:<10} | {item['decision']:<11} | {item['reason_code']:<32} | blocker={item['post_signal_blocker']}")
+    if cf_outcomes:
+        valid_r = [c["counterfactual_r"] for c in cf_outcomes if c.get("counterfactual_r") is not None]
+        mean_cf = round(sum(valid_r) / len(valid_r), 3) if valid_r else None
+        tot_cf = round(sum(valid_r), 3) if valid_r else 0.0
+        print(f"\nCounterfactual Replay of Blocked/Missed Signals: n={len(valid_r)} total_R={tot_cf} mean_R={mean_cf}")
+        for c in cf_outcomes:
+            ts_str = datetime.fromtimestamp(c["bar_timestamp_ms"] / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d %H:%MZ") if c["bar_timestamp_ms"] else "?"
+            print(f"  {ts_str} | {c['symbol']:<10} | {c['side']:<4} | R={c.get('counterfactual_r')} ({c.get('cf_reason')}, {c.get('cf_bars_held')} bars)")
     print("\nBreakouts removed by gate:")
     for k, v in sorted(funnel["lost_by_gate"].items(), key=lambda kv: -kv[1]) or [("(none)", 0)]:
         print(f"  {k:<28}{v:>5}")
