@@ -256,6 +256,51 @@ def agent_a_ledger_auditor(dsn: str) -> dict[str, Any]:
                         }
                         for r in cur.fetchall()
                     ]
+                # F09 infrastructure-blocked aligned signals counter (24h, de-duplicated by instrument & bar)
+                cur.execute(
+                    """
+                    SELECT EXISTS (
+                        SELECT 1 FROM information_schema.tables
+                        WHERE table_schema = current_schema()
+                          AND table_name = 'f09_forward_symbol_decisions'
+                    ) AS has_f09
+                    """
+                )
+                has_f09_tbl = bool((cur.fetchone() or {}).get("has_f09"))
+                infra_blocked_list: list[dict[str, Any]] = []
+                if has_f09_tbl:
+                    cur.execute(
+                        """
+                        SELECT DISTINCT ON (d.account_id, d.instrument_name, d.bar_timestamp_ms)
+                               d.symbol, d.bar_timestamp_ms, d.decision, d.reason_code, c.status AS cycle_status, c.payload_json
+                        FROM f09_forward_symbol_decisions d
+                        JOIN f09_forward_cycles c ON c.cycle_id = d.cycle_id
+                        WHERE d.bar_timestamp_ms >= (EXTRACT(EPOCH FROM NOW()) * 1000)::bigint - 86400000
+                          AND (d.decision LIKE 'SIGNAL_%' OR d.reason_code = 'MISSED_ENTRY_WINDOW')
+                          AND c.executed_count = 0
+                        ORDER BY d.account_id, d.instrument_name, d.bar_timestamp_ms, d.decision_id DESC
+                        """
+                    )
+                    for r in cur.fetchall():
+                        pj = {}
+                        try:
+                            pj = json.loads(r.get("payload_json") or "{}")
+                        except Exception:
+                            pj = {}
+                        dr = pj.get("daily_risk_guard") or {}
+                        c_stat = str(r.get("cycle_status") or "")
+                        rc = str(r.get("reason_code") or "")
+                        if (dr.get("enforced") and dr.get("allowed") is False) or rc == "MISSED_ENTRY_WINDOW" or any(
+                            tok in c_stat for tok in ("HALT", "DAILY_RISK", "STALE", "GAP")
+                        ):
+                            infra_blocked_list.append({
+                                "symbol": str(r.get("symbol") or ""),
+                                "bar_timestamp_ms": int(r.get("bar_timestamp_ms") or 0),
+                                "blocker": str(dr.get("reason") or (rc if rc == "MISSED_ENTRY_WINDOW" else c_stat)),
+                            })
+                findings["signals_blocked_by_infra"] = len(infra_blocked_list)
+                findings["infra_blocked_signals"] = infra_blocked_list[:10]
+
                 findings["stale_unresolved_mutations_30m"] = stale_muts
     except Exception as exc:
         return {"status": "ERROR", "reason": f"Neon read-only audit failed: {exc}"}
@@ -408,6 +453,17 @@ def deterministic_judge(bundle: dict[str, Any]) -> dict[str, Any]:
             "LEDGER",
             "WARN",
             f"CUSUM decay alert (neg={cusum.get('cusum_neg')} > thr={cusum.get('threshold')}).",
+        )
+
+    infra_cnt = int(ledger.get("signals_blocked_by_infra") or 0)
+    if infra_cnt > 0:
+        severity = "CRITICAL"
+        first_blk = (ledger.get("infra_blocked_signals") or [{}])[0]
+        _add_issue(
+            "ledger:f09_infra_signal_block",
+            "LEDGER",
+            "CRITICAL",
+            f"{infra_cnt} aligned F09 signal(s) blocked by infrastructure gate in last 24h (latest: {first_blk.get('symbol', '?')} -> {first_blk.get('blocker', 'INFRA_BLOCK')}).",
         )
 
     wf = bundle.get("agent_b_workflows", {}).get("latest_workflow_runs", {})

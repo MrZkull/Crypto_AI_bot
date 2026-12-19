@@ -57,6 +57,7 @@ def test_stationary_bootstrap_null_baseline_and_sensitivity() -> None:
     assert r1 == r2
     assert r1["model_role"] == "NO_EDGE_NULL_BASELINE"
     assert r1["bootstrap_method"] == "POLITIS_WHITE_STATIONARY_VOL_SCALED"
+    assert r1["sigma_series_trailing_only"] is True
     assert r1["history_bars_used"] == 240
     assert 0.0 <= r1["p_tp1r_before_sl"] <= 1.0
     assert r1["p10_r"] <= r1["p50_r"] <= r1["p90_r"]
@@ -66,6 +67,21 @@ def test_stationary_bootstrap_null_baseline_and_sensitivity() -> None:
 
     sens = block_bootstrap_sensitivity(side="BUY", entry=150.0, atr=3.0, history_df=df, n_paths=40, horizon_bars=20, seed=7)
     assert set(sens["sensitivity"].keys()) == {"L_5", "L_10", "L_20", "L_40"}
+    assert sens["sensitivity_band"]["selected_best_l"] is None
+    assert sens["sensitivity_band"]["mean_r_band"][0] <= sens["sensitivity_band"]["mean_r_band"][1]
+
+
+def test_trailing_vol_has_zero_future_lookahead() -> None:
+    df = _synthetic_history(120, trend=0.0)
+    df_shock = df.copy()
+    # Inject massive future volatility only after bar 80
+    for i in range(85, 120):
+        df_shock.loc[i, "close"] = float(df_shock.loc[i - 1, "close"]) * (1.25 if i % 2 == 0 else 0.78)
+        df_shock.loc[i, "high"] = float(df_shock.loc[i, "close"]) * 1.15
+        df_shock.loc[i, "low"] = float(df_shock.loc[i, "close"]) * 0.85
+    tpl_a, _ = extract_vol_standardized_templates(df.iloc[:80].copy(), vol_window=20, remove_drift=False)
+    tpl_b, _ = extract_vol_standardized_templates(df_shock, vol_window=20, remove_drift=False)
+    assert [t["sigma_t"] for t in tpl_a[:75]] == pytest.approx([t["sigma_t"] for t in tpl_b[:75]])
 
 
 def test_brier_vs_null_baseline_bounds() -> None:

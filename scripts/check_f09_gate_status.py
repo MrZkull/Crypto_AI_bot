@@ -179,14 +179,15 @@ def evaluate_all_gates_readonly() -> dict[str, Any]:
                 with conn.cursor() as cur:
                     cur.execute(
                         """
-                        SELECT cycle_id, status, open_positions_count, quarantined_locked_count,
+                        SELECT DISTINCT ON (account_id, COALESCE(bar_timestamp_ms, EXTRACT(EPOCH FROM created_at_utc)::bigint))
+                               cycle_id, status, open_positions_count, quarantined_locked_count,
                                is_pre_clock, payload_json, created_at_utc
                         FROM f09_forward_cycles
                         WHERE is_pre_clock = FALSE
-                        ORDER BY created_at_utc ASC
+                        ORDER BY account_id, COALESCE(bar_timestamp_ms, EXTRACT(EPOCH FROM created_at_utc)::bigint), created_at_utc DESC
                         """
                     )
-                    f09_cycles = [dict(r) for r in cur.fetchall()]
+                    f09_cycles = sorted([dict(r) for r in cur.fetchall()], key=lambda x: x.get("created_at_utc") or datetime.min.replace(tzinfo=timezone.utc))
                     cur.execute(
                         """
                         SELECT intent_id

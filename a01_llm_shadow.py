@@ -49,7 +49,7 @@ def compute_a01_prompt_hash() -> str:
 
 
 A01_PROMPT_HASH = compute_a01_prompt_hash()
-PINNED_A01_SPEC_HASH = "5c72a58f1935f5d4e1b2582464e5617724734e9e862b72bdf72573e79f3311d0"
+PINNED_A01_SPEC_HASH = "18f2277fa29bc3cc55b736c4856ac31bb7ecdcbf0537f47d9ed935d90ce2efa5"
 
 
 def compute_a01_spec_hash(spec: Mapping[str, Any]) -> str:
@@ -415,11 +415,8 @@ def call_free_llm_model(
         prompt_tokens = int(usage.get("prompt_tokens") or 0)
         completion_tokens = int(usage.get("completion_tokens") or 0)
         msg = ((raw.get("choices") or [{}])[0].get("message") or {})
-        raw_text = (
-            str(msg.get("content") or "").strip()
-            or str(msg.get("reasoning") or "").strip()
-            or str(msg.get("reasoning_content") or "").strip()
-        )
+        # Frozen strict parser invariant: only read primary message.content (no lenient reasoning scraping).
+        raw_text = str(msg.get("content") or "").strip()
     else:
         raise ValueError(f"Unsupported provider: {spec.provider}")
 

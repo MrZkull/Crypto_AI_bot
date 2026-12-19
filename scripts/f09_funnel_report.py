@@ -151,14 +151,63 @@ def diagnose_post_signal_blockers(
 
     n_sig = len(signal_rows)
     conv_pct = round(100.0 * executed_total / n_sig, 2) if n_sig else None
+    infra_prefixes = ("DAILY_RISK_BLOCKED", "STALE", "SCHEDULER_GAP", "LEDGER_", "MISSED_ENTRY_WINDOW")
+    infra_rows = [
+        r for r in signal_rows if str(r.get("post_signal_blocker") or "").startswith(infra_prefixes)
+    ]
     return {
         "signals_total": n_sig,
         "signals_executed": executed_total,
+        "signals_blocked_by_infra": len(infra_rows),
+        "infra_blockers": dict(Counter(r["post_signal_blocker"] for r in infra_rows).most_common()),
         "conversion_rate_pct": conv_pct,
         "conversion_target_pct": conversion_target_pct,
         "conversion_meets_target": (conv_pct >= conversion_target_pct) if conv_pct is not None else None,
         "blocker_histogram": dict(blocker_counts.most_common()),
         "details": signal_rows,
+    }
+
+
+def verify_daily_risk_baseline_streak(
+    cycles_by_id: Mapping[str, Mapping[str, Any]],
+    *,
+    min_consecutive_days: int = 5,
+) -> dict[str, Any]:
+    """Check trailing UTC days for consecutive allowed=True & DAY_START_WINDOW baselines."""
+    by_day: dict[str, tuple[bool, str]] = {}
+    for cid, cyc in sorted(cycles_by_id.items()):
+        praw = cyc.get("payload_json")
+        payload: dict[str, Any] = {}
+        if isinstance(praw, Mapping):
+            payload = dict(praw)
+        elif isinstance(praw, str) and praw.strip():
+            try:
+                payload = json.loads(praw)
+            except Exception:
+                payload = {}
+        dr = payload.get("daily_risk_guard") or payload.get("daily_risk") or {}
+        day = str(dr.get("utc_day") or "")
+        if not day:
+            continue
+        allowed = bool(dr.get("allowed"))
+        bsrc = str(dr.get("baseline_source") or "")
+        is_clean = allowed and (not bsrc or "DAY_START" in bsrc or "MIDNIGHT" in bsrc)
+        prev = by_day.get(day)
+        by_day[day] = (is_clean if prev is None else (prev[0] and is_clean), bsrc)
+
+    ordered_days = sorted(by_day.keys())
+    streak = 0
+    for d in reversed(ordered_days):
+        if by_day[d][0]:
+            streak += 1
+        else:
+            break
+    return {
+        "days_observed": len(ordered_days),
+        "trailing_clean_days": streak,
+        "min_required_days": min_consecutive_days,
+        "meets_criterion": streak >= min_consecutive_days,
+        "by_day": {d: {"clean": v[0], "baseline_source": v[1]} for d, v in sorted(by_day.items())[-10:]},
     }
 
 
@@ -381,16 +430,87 @@ def replay_blocked_signals_counterfactual(
             max_bars=max_bars,
             round_trip_cost_bps=round_trip_cost_bps,
         )
-        outcomes.append({
+        import hashlib
+        r_val = round(float(sim["r"]), 4) if sim.get("r") is not None else None
+        rec = {
             **item,
+            "gate_e_label": "SHADOW_ELIGIBLE_NOT_EXECUTED",
+            "entry_assumption": "SIGNAL_BAR_CLOSE_VS_NEXT_BAR_OPEN_APPROX",
+            "cluster_id": bts,
             "side": side,
             "entry_ref": close,
             "atr": atr,
-            "counterfactual_r": round(float(sim["r"]), 4) if sim.get("r") is not None else None,
+            "counterfactual_r": r_val,
             "cf_reason": sim.get("reason"),
             "cf_bars_held": sim.get("bars_held"),
-        })
+        }
+        rec["record_hash"] = hashlib.sha256(
+            json.dumps({k: rec[k] for k in ("symbol", "bar_timestamp_ms", "side", "entry_ref", "counterfactual_r", "gate_e_label")}, sort_keys=True).encode()
+        ).hexdigest()
+        outcomes.append(rec)
     return outcomes
+
+
+def summarize_counterfactual_clusters_and_portfolio_cap(
+    outcomes: Sequence[Mapping[str, Any]],
+    *,
+    max_positions: int = 8,
+    max_same_direction: int = 4,
+    max_sector: int = 3,
+    risk_per_trade_frac: float = 0.01,
+    max_total_open_risk_frac: float = 0.06,
+) -> dict[str, Any]:
+    """Summarize outcomes per 4H bar cluster AND under F09 portfolio caps (6% heat / 4 same-dir / 3 sector)."""
+    from collections import defaultdict
+    try:
+        from portfolio_risk import sector as _sec
+    except Exception:
+        def _sec(s: str) -> str:
+            return "OTHER"
+
+    by_cluster: dict[int, list[float]] = defaultdict(list)
+    active: list[dict[str, Any]] = []  # {exit_ms, side, sector}
+    capped_outcomes: list[float] = []
+    rejected_by_cap: dict[str, int] = {}
+
+    for o in sorted(outcomes, key=lambda x: (int(x.get("bar_timestamp_ms") or 0), str(x.get("symbol") or ""))):
+        r_v = _f(o.get("counterfactual_r"))
+        if r_v is None:
+            continue
+        bts = int(o.get("bar_timestamp_ms") or 0)
+        by_cluster[bts].append(r_v)
+        active = [a for a in active if a["exit_ms"] > bts]
+        sym = str(o.get("symbol") or "")
+        side = str(o.get("side") or "SELL").upper()
+        sec = _sec(sym)
+        same_dir_cnt = sum(1 for a in active if a["side"] == side)
+        sec_cnt = sum(1 for a in active if a["sector"] == sec)
+        if len(active) >= max_positions:
+            rejected_by_cap["MAX_POSITIONS"] = rejected_by_cap.get("MAX_POSITIONS", 0) + 1
+            continue
+        if (len(active) + 1) * risk_per_trade_frac > (max_total_open_risk_frac + 1e-12):
+            rejected_by_cap["HEAT_CAP_6PCT"] = rejected_by_cap.get("HEAT_CAP_6PCT", 0) + 1
+            continue
+        if same_dir_cnt >= max_same_direction:
+            rejected_by_cap["MAX_SAME_DIR"] = rejected_by_cap.get("MAX_SAME_DIR", 0) + 1
+            continue
+        if sec_cnt >= max_sector:
+            rejected_by_cap["MAX_SECTOR"] = rejected_by_cap.get("MAX_SECTOR", 0) + 1
+            continue
+        bars_held = max(1, int(o.get("cf_bars_held") or 1))
+        active.append({"exit_ms": bts + bars_held * FOUR_H_MS, "side": side, "sector": sec})
+        capped_outcomes.append(r_v)
+
+    cluster_means = [sum(v) / len(v) for v in by_cluster.values() if v]
+    return {
+        "n_clusters": len(cluster_means),
+        "per_cluster_mean_r": round(sum(cluster_means) / len(cluster_means), 4) if cluster_means else None,
+        "per_cluster_total_r": round(sum(cluster_means), 4) if cluster_means else 0.0,
+        "portfolio_capped_n": len(capped_outcomes),
+        "portfolio_capped_total_r": round(sum(capped_outcomes), 4) if capped_outcomes else 0.0,
+        "portfolio_capped_mean_r": round(sum(capped_outcomes) / len(capped_outcomes), 4) if capped_outcomes else None,
+        "rejected_by_portfolio_caps": rejected_by_cap,
+    }
 
 
 def main() -> int:
@@ -416,20 +536,33 @@ def main() -> int:
     funnel["unique_rows"] = len(rows)
     funnel["duplicate_rows_removed"] = len(raw_rows) - len(rows)
     post_sig = diagnose_post_signal_blockers(rows, cycles_by_id)
+    baseline_streak = verify_daily_risk_baseline_streak(cycles_by_id)
     cf_outcomes: list[dict[str, Any]] = []
+    cf_cluster_summary: dict[str, Any] = {}
     if (a.counterfactual or a.shadow_book_out) and post_sig["details"]:
         cf_outcomes = replay_blocked_signals_counterfactual(rows, post_sig["details"])
+        cf_cluster_summary = summarize_counterfactual_clusters_and_portfolio_cap(cf_outcomes)
         if a.shadow_book_out:
             from pathlib import Path
             out_p = Path(a.shadow_book_out)
             out_p.parent.mkdir(parents=True, exist_ok=True)
-            out_p.write_text(json.dumps({"account_id": a.account_id, "outcomes": cf_outcomes}, indent=2, default=str), encoding="utf-8")
+            out_p.write_text(
+                json.dumps({
+                    "account_id": a.account_id,
+                    "gate_e_label": "SHADOW_ELIGIBLE_NOT_EXECUTED",
+                    "cluster_and_portfolio_summary": cf_cluster_summary,
+                    "outcomes": cf_outcomes,
+                }, indent=2, default=str),
+                encoding="utf-8",
+            )
     cov = cycle_coverage((int(r["bar_timestamp_ms"]) for r in rows if r.get("bar_timestamp_ms")), window_days=a.days)
     out = {
         "window_days": a.days,
         "funnel": funnel,
         "post_signal_conversion": post_sig,
+        "baseline_streak": baseline_streak,
         "counterfactual_outcomes": cf_outcomes,
+        "counterfactual_cluster_summary": cf_cluster_summary,
         "cycle_coverage": cov,
     }
     if a.json:
@@ -440,7 +573,10 @@ def main() -> int:
     for k in ("eligible", "raw_breakout", "after_coin_ema", "after_btc_regime", "signals"):
         print(f"  {k:<22}{s.get(k, 0):>7}")
     print(f"  logged SIGNAL_* rows  {funnel['logged_signals']:>7}   (should equal 'signals' unless the spec/threshold differs)")
-    print(f"\nPost-Signal Conversion: {post_sig['signals_executed']} / {post_sig['signals_total']} executed ({post_sig['conversion_rate_pct']}%; target >= {post_sig['conversion_target_pct']}%)")
+    print(f"\nPost-Signal Conversion: {post_sig['signals_executed']} / {post_sig['signals_total']} executed ({post_sig['conversion_rate_pct']}%; target >= {post_sig['conversion_target_pct']}%) | signals_blocked_by_infra={post_sig['signals_blocked_by_infra']}")
+    if post_sig["signals_blocked_by_infra"] > 0:
+        print(f"  [INFRA_ALERT] {post_sig['signals_blocked_by_infra']} aligned signal(s) blocked by infrastructure gate: {post_sig['infra_blockers']}")
+    print(f"  Daily-Risk Clean Baseline Streak: {baseline_streak['trailing_clean_days']} / {baseline_streak['min_required_days']} days (meets_5d={baseline_streak['meets_criterion']})")
     for k, v in post_sig["blocker_histogram"].items():
         print(f"  {k:<42}{v:>4}")
     if post_sig["details"]:
@@ -453,7 +589,12 @@ def main() -> int:
         valid_r = [c["counterfactual_r"] for c in cf_outcomes if c.get("counterfactual_r") is not None]
         mean_cf = round(sum(valid_r) / len(valid_r), 3) if valid_r else None
         tot_cf = round(sum(valid_r), 3) if valid_r else 0.0
-        print(f"\nCounterfactual Replay of Blocked/Missed Signals: n={len(valid_r)} total_R={tot_cf} mean_R={mean_cf}")
+        print(f"\nCounterfactual Replay (SHADOW_ELIGIBLE_NOT_EXECUTED): n={len(valid_r)} total_R={tot_cf} mean_R={mean_cf}")
+        if cf_cluster_summary:
+            print(
+                f"  Clustered: {cf_cluster_summary.get('n_clusters')} bar clusters | cluster_total_R={cf_cluster_summary.get('per_cluster_total_r')} mean_per_cluster={cf_cluster_summary.get('per_cluster_mean_r')}"
+                f" | Portfolio-Capped (6% heat / 4 same-dir / 3 sector): n={cf_cluster_summary.get('portfolio_capped_n')} capped_total_R={cf_cluster_summary.get('portfolio_capped_total_r')} capped_mean_R={cf_cluster_summary.get('portfolio_capped_mean_r')}"
+            )
         for c in cf_outcomes:
             ts_str = datetime.fromtimestamp(c["bar_timestamp_ms"] / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d %H:%MZ") if c["bar_timestamp_ms"] else "?"
             print(f"  {ts_str} | {c['symbol']:<10} | {c['side']:<4} | R={c.get('counterfactual_r')} ({c.get('cf_reason')}, {c.get('cf_bars_held')} bars)")

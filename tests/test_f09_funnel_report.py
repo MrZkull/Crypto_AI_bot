@@ -129,3 +129,60 @@ def test_dedup_works_without_created_at_utc_column():
         "FINABSTAIN_CONTRADICTION:LOW_VOL": 1,
         "DAILY_RISK_BLOCKED:NO_BASELINE": 1,
     }
+    assert post["signals_blocked_by_infra"] == 1
+
+    # 5-day baseline streak verification & portfolio-capped cluster counterfactual summary
+    from scripts.f09_funnel_report import verify_daily_risk_baseline_streak, summarize_counterfactual_clusters_and_portfolio_cap
+    streak_cycles = {
+        f"c{i}": {"payload_json": f'{{"daily_risk_guard": {{"utc_day": "2026-12-1{i}", "allowed": true, "baseline_source": "DAY_START_WINDOW"}}}}'}
+        for i in range(5, 10)
+    }
+    st = verify_daily_risk_baseline_streak(streak_cycles, min_consecutive_days=5)
+    assert st["trailing_clean_days"] == 5 and st["meets_criterion"] is True
+
+    same_bar_outcomes = [
+        {"bar_timestamp_ms": t0, "symbol": sym, "side": "SELL", "counterfactual_r": -1.0, "cf_bars_held": 4}
+        for sym in ("BTCUSDT", "ETHUSDT", "SOLUSDT", "ADAUSDT", "XRPUSDT")
+    ]
+    csum = summarize_counterfactual_clusters_and_portfolio_cap(same_bar_outcomes)
+    assert csum["n_clusters"] == 1
+    assert csum["portfolio_capped_n"] <= 4
+    assert csum["portfolio_capped_total_r"] >= -4.0
+
+
+def test_f09_double_run_same_bar_blocked_by_gateway_idempotency(tmp_path):
+    import pytest
+    from exchange_reliability import CircuitBreaker, ExecutionLedger
+    from deribit_execution_gateway import create_deribit_execution_gateway, DuplicateExecutionIntent
+
+    calls = {"orders": 0}
+
+    def _submit_fn():
+        calls["orders"] += 1
+        return {"order": {"order_id": "ord-1", "order_state": "filled", "filled_amount": 0.1, "average_price": 90000.0}}
+
+    ledger = ExecutionLedger(str(tmp_path / "f09_idem.sqlite3"), require_writer_fence=True)
+    gw = create_deribit_execution_gateway(
+        ledger,
+        CircuitBreaker(),
+        account_id="deribit_testnet_f09",
+        owner_id="run-1",
+        lease_key="F09:DERIBIT:TESTNET",
+        ttl_seconds=60.0,
+    )
+    label = "f09e_btcusdt_1797422400000_9916bc32"
+    body = {
+        "instrument_name": "BTC_USDC-PERPETUAL",
+        "amount": "0.1",
+        "type": "market",
+        "label": label,
+        "reduce_only": False,
+    }
+    gw.submit_order("/private/sell", body, _submit_fn)
+    assert calls["orders"] == 1
+
+    # Second overlapping run in the same 4H bar using the same deterministic client_order_id fails closed
+    with pytest.raises(DuplicateExecutionIntent):
+        gw.submit_order("/private/sell", body, _submit_fn)
+    assert calls["orders"] == 1
+    ledger.close()

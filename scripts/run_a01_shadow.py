@@ -367,12 +367,13 @@ def generate_weekly_markdown_report(store: A01ShadowStore) -> str:
         st["throttled"] += 1 if cl.get("throttled") else 0
         st["parse_failed"] += 1 if cl.get("parse_failed") else 0
 
+    clean_clusters = len({int(r["bar_ts_ms"]) for r in clean_rows if r.get("bar_ts_ms") is not None})
     lines = [
         "# A01 Forward Shadow Weekly Summary (Zero Orders / Real Mainnet Telemetry)",
         "",
         f"- **Generated (UTC):** `{datetime.now(timezone.utc).isoformat()}`",
         f"- **Prompt Hash:** `{A01_PROMPT_HASH}`",
-        f"- **Clean Resolved View (`a01_clean_trades_view`):** `{len(clean_rows)}` rows",
+        f"- **Clean Resolved View (`a01_clean_trades_view`):** `{len(clean_rows)}` rows across **`{clean_clusters}`** effective bar clusters (Interim O'Brien-Fleming look at `125` clusters [`|z| >= 2.96`]; Target `250` clusters; non-rejection = `INCONCLUSIVE`)",
         "",
         "| Model | Family | Total | Clean Resolved | ParseFail% | Throttled | Brier | BSS vs Logistic | ECE | Accepted R | Vetoed R | Delta R |",
         "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",

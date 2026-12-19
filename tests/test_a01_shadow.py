@@ -348,26 +348,66 @@ def test_registry_slugs_valid_and_openrouter_reasoning_fallback(monkeypatch) -> 
     parsed = mod.parse_a01_llm_response(mixed)
     assert parsed == {"p_win": 0.67, "action": "PASS", "reason_code": "MOMENTUM_STRONG"}
 
-    # OpenRouter empty content falls back cleanly to message.reasoning with pinned :free model
-    def _fake_retry(*args, **kwargs):
+    # Frozen strict parser invariant: ignores reasoning field; empty content fails closed -> safe PASS fallback
+    def _fake_retry_empty_content(*args, **kwargs):
         return {
             "model": "nvidia/nemotron-3-ultra-550b-a55b:free",
             "usage": {"prompt_tokens": 120, "completion_tokens": 18},
             "choices": [{
                 "message": {
                     "content": "",
-                    "reasoning": 'Step 1 {irrelevant} -> {"p_win": 0.54, "action": "HALF", "reason_code": "REASONING_JSON"}'
+                    "reasoning": '{"p_win": 0.54, "action": "HALF", "reason_code": "REASONING_JSON"}'
                 }
             }]
         }
 
-    monkeypatch.setattr(mod, "_post_with_free_retry", _fake_retry)
+    monkeypatch.setattr(mod, "_post_with_free_retry", _fake_retry_empty_content)
     spec = mod.ModelSpec("openrouter_nemotron_free", "openrouter", "nvidia/nemotron-3-ultra-550b-a55b:free", "nvidia_nemotron", "OPENROUTER_API_KEY", False)
+    with pytest.raises(ValueError, match="Empty LLM response"):
+        mod.call_free_llm_model(spec, {"asset_alias": "ASSET_01"}, api_key="dummy")
+
+    safe_res = mod.call_free_llm_model_safe(spec, {"asset_alias": "ASSET_01"}, api_key="dummy")
+    assert safe_res["action"] == "PASS" and safe_res["parse_failed"] is True and safe_res["p_win"] == 0.5
+
+    # Valid JSON in message.content parses cleanly with metadata
+    def _fake_retry_valid_content(*args, **kwargs):
+        return {
+            "model": "nvidia/nemotron-3-ultra-550b-a55b:free",
+            "usage": {"prompt_tokens": 120, "completion_tokens": 18},
+            "choices": [{"message": {"content": '{"p_win": 0.54, "action": "HALF", "reason_code": "VALID_JSON"}'}}],
+        }
+
+    monkeypatch.setattr(mod, "_post_with_free_retry", _fake_retry_valid_content)
     res = mod.call_free_llm_model(spec, {"asset_alias": "ASSET_01"}, api_key="dummy")
-    assert res["action"] == "HALF"
-    assert res["p_win"] == 0.54
+    assert res["action"] == "HALF" and res["p_win"] == 0.54
     assert res["returned_model"] == "nvidia/nemotron-3-ultra-550b-a55b:free"
     assert res["prompt_tokens"] == 120 and res["completion_tokens"] == 18
+
+
+def test_resample_1h_to_closed_4h_and_f09_isolation() -> None:
+    from scripts.run_a01_replay_bakeoff import resample_1h_rows_to_closed_4h
+
+    # UTC 00:00..03:00 complete (4 bars), 04:00..05:00 incomplete (2 bars), 08:00..11:00 still forming (> cutoff)
+    h_ms = 3600 * 1000
+    b0 = int(datetime(2026, 12, 18, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)
+    ticks = [
+        b0, b0 + h_ms, b0 + 2 * h_ms, b0 + 3 * h_ms,
+        b0 + 4 * h_ms, b0 + 5 * h_ms,
+        b0 + 8 * h_ms, b0 + 9 * h_ms, b0 + 10 * h_ms, b0 + 11 * h_ms,
+    ]
+    opens = [100, 102, 103, 104, 105, 106, 107, 108, 109, 110]
+    highs = [103, 104, 108, 106, 107, 108, 109, 110, 111, 112]
+    lows = [99, 101, 102, 103, 104, 105, 106, 107, 108, 109]
+    closes = [102, 103, 104, 105, 106, 107, 108, 109, 110, 111]
+    vols = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100]
+    df = resample_1h_rows_to_closed_4h(ticks, opens, highs, lows, closes, vols, cutoff_ms=b0 + 10 * h_ms)
+    assert len(df) == 1
+    assert int(df.iloc[0]["timestamp_ms"]) == b0
+    assert float(df.iloc[0]["open"]) == 100.0 and float(df.iloc[0]["close"]) == 105.0
+    assert float(df.iloc[0]["high"]) == 108.0 and float(df.iloc[0]["low"]) == 99.0 and float(df.iloc[0]["volume"]) == 100.0
+
+    # Confirm frozen F09 runner does NOT import fetch_deribit_mainnet_4h_bars
+    assert "fetch_deribit_mainnet_4h_bars" not in Path("scripts/run_f09_testnet_live.py").read_text(encoding="utf-8")
 
 
 def test_a01_pre_clock_invariants_spec_lock_pass_fallback_logs_leakage_and_canary(tmp_path: Path, monkeypatch) -> None:
