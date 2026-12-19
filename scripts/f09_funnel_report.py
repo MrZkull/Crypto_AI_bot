@@ -19,9 +19,11 @@ import json
 import math
 import os
 import re
+import socket
 import time
 from collections import Counter
 from typing import Any, Iterable, Mapping, Sequence
+from urllib.parse import urlsplit
 
 FOUR_H_MS = 4 * 3600 * 1000
 PRE_GATE_PREFIXES = ("SKIP_ZERO_VOLUME_BAR", "SKIP_YOUNG_COIN", "SKIP_OUTSIDE_TOP", "SKIP_INDICATORS_NOT_READY")
@@ -111,10 +113,27 @@ def cycle_coverage(bar_timestamps_ms: Iterable[int], *, window_days: float) -> d
             "coverage_pct": round(100.0 * len(bars) / expected, 1) if expected else None, "gaps": gaps[:20]}
 
 
+def _resolve_ipv4_doh(hostname: str) -> str | None:
+    try:
+        import requests
+        r = requests.get(
+            "https://1.1.1.1/dns-query",
+            params={"name": hostname, "type": "A"},
+            headers={"accept": "application/dns-json"},
+            timeout=10,
+        ).json()
+        for ans in (r.get("Answer") or []):
+            if ans.get("type") == 1 and ans.get("data"):
+                return str(ans["data"]).strip()
+    except Exception:
+        return None
+    return None
+
+
 def _load_db(days: float, account_id: str, dsn_env: str) -> list[dict[str, Any]]:
     import psycopg
     from psycopg.rows import dict_row
-    dsn = os.getenv(dsn_env, "").strip()
+    dsn = os.getenv(dsn_env, "").strip().strip("'").strip('"')
     if not dsn:
         raise SystemExit(f"env var {dsn_env} is empty")
     sslmode = os.getenv("EXECUTION_LEDGER_SSLMODE", "verify-full")
@@ -125,6 +144,15 @@ def _load_db(days: float, account_id: str, dsn_env: str) -> list[dict[str, Any]]
             conn_kwargs["sslrootcert"] = certifi.where()
         except Exception:
             pass
+    host = urlsplit(dsn).hostname or ""
+    if host:
+        try:
+            socket.getaddrinfo(host, 5432)
+        except OSError:
+            ip = _resolve_ipv4_doh(host)
+            if ip:
+                conn_kwargs["hostaddr"] = ip
+                print(f"[DNS fallback] Local ISP DNS failed for {host}; connecting via DoH-resolved {ip} (verify-full SNI).", file=__import__("sys").stderr)
     since = int((time.time() - days * 86400) * 1000)
     with psycopg.connect(dsn, **conn_kwargs) as conn:
         conn.read_only = True

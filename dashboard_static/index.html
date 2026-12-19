@@ -683,6 +683,7 @@ nav {
     <div class="nav-item" onclick="showPage('performance')" id="nav-performance"><span class="nav-icon">△</span><span>Performance</span></div>
     <div class="nav-item" onclick="showPage('quant')" id="nav-quant"><span class="nav-icon">📈</span><span>F09 Shadow &amp; Gates</span></div>
       <div class="nav-item" onclick="showPage('f10')" id="nav-f10"><span class="nav-icon">🟧</span><span>F10 1D Ensemble</span></div>
+      <div class="nav-item" onclick="showPage('a01')" id="nav-a01"><span class="nav-icon">🤖</span><span>A01 AI Shadow</span></div>
       <div class="nav-item" onclick="showPage('x01')" id="nav-x01"><span class="nav-icon">🧪</span><span>X01 Plumbing</span></div>
     <div class="nav-item" onclick="showPage('execution')" id="nav-execution"><span class="nav-icon">⚡</span><span>Execution</span></div>
     <div class="nav-item" onclick="showPage('intel')" id="nav-intel"><span class="nav-icon">🧬</span><span>Intelligence</span><span class="nav-badge amber" id="proposalBadge" style="display:none">0</span></div>
@@ -1261,6 +1262,43 @@ nav {
     </div>
   </div>
 
+  <div class="page" id="page-a01">
+    <div class="panel" style="border-color:var(--cyan);">
+      <div class="panel-header">
+        <div>
+          <span class="panel-title">🤖 A01 Multi-Family AI Shadow Meta-Filter · Real Mainnet Data (Zero Orders)</span>
+          <div style="font-size:10px;color:var(--text3);margin-top:4px;">Scope: 0 Testnet/Mainnet orders · Isolated Database: a01db · Blinded Packets (PASS / HALF / VETO)</div>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;">
+          <span class="panel-badge" id="a01StatusBadge" style="color:var(--cyan);border-color:var(--cyan)">SHADOW ONLY · 0 REAL ORDERS</span>
+          <button class="fbtn" onclick="fetchA01Telemetry()">↻ Refresh</button>
+        </div>
+      </div>
+      <div class="panel-body">
+        <div class="stats-row" style="margin:0;">
+          <div class="stat-card c-cyan"><div class="stat-label">Models Tracked</div><div class="stat-value cyan" id="a01-models-cnt">0</div><div class="stat-sub" id="a01-source-sub">awaiting A01 runs</div></div>
+          <div class="stat-card c-green"><div class="stat-label">Open Shadow Evals</div><div class="stat-value green" id="a01-open-cnt">0</div><div class="stat-sub">live Mainnet price tracked</div></div>
+          <div class="stat-card c-purple"><div class="stat-label">Resolved Evals</div><div class="stat-value purple" id="a01-res-cnt">0</div><div class="stat-sub">+1R before -1R counterfactuals</div></div>
+          <div class="stat-card c-amber"><div class="stat-label">Best Brier Score</div><div class="stat-value amber" id="a01-best-brier">—</div><div class="stat-sub">lower is better (vs logistic)</div></div>
+        </div>
+        <div style="margin-top:14px;display:grid;grid-template-columns:1fr;gap:14px;">
+          <div>
+            <div style="font-size:11px;font-weight:700;color:var(--text2);margin-bottom:6px;">Model Family Scorecard (Brier, Accepted R, Free-Tier $0 Cost)</div>
+            <div id="a01ModelsTable" style="font-family:var(--mono);font-size:11px;color:var(--text2);">Loading A01 shadow scorecard…</div>
+          </div>
+          <div>
+            <div style="font-size:11px;font-weight:700;color:var(--text2);margin-bottom:6px;">Live Forward AI Shadow Decisions (Current Price vs Entry / -1R Stop / +1R &amp; +2R Tracker)</div>
+            <div id="a01OpenCards" style="font-family:var(--mono);font-size:11px;color:var(--text2);">Loading A01 open shadow evaluations…</div>
+          </div>
+          <div>
+            <div style="font-size:11px;font-weight:700;color:var(--text2);margin-bottom:6px;">Resolved Shadow Decisions &amp; Weekly Scorecard</div>
+            <div id="a01ResolvedTable" style="font-family:var(--mono);font-size:11px;color:var(--text2);">No resolved A01 evaluations yet.</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <div class="page" id="page-x01">
     <div class="panel" style="border-color:var(--purple);">
       <div class="panel-header">
@@ -1761,6 +1799,7 @@ const PAGES = {
   performance: 'Performance',
   quant: 'Quant Analytics',
   f10: 'F10 1D Ensemble',
+  a01: 'A01 AI Shadow',
   x01: 'X01 Plumbing',
   execution: 'Execution',
   intel: 'Intelligence',
@@ -1814,6 +1853,7 @@ function showPage(id) {
 
   if (id === 'quant') { fetchAnalytics(); fetchLanesOverview(); }
   if (id === 'f10') fetchF10Telemetry();
+  if (id === 'a01') fetchA01Telemetry();
   if (id === 'x01') fetchLanesOverview();
   if (id === 'execution') fetchExecutionData();
   if (id === 'modelhealth') fetchModelHealth();
@@ -2265,6 +2305,50 @@ async function selectTradeLane(laneId) {
     if (hbtn) hbtn.classList.toggle('active', id === laneId);
   });
   await Promise.all([fetchOpenTrades(), fetchHistory()]);
+}
+
+async function fetchA01Telemetry() {
+  const rep = await apiFetch('/api/a01/shadow', null);
+  const badge = document.getElementById('a01StatusBadge');
+  if (!rep) return;
+  if (badge) badge.textContent = rep.ok ? `SHADOW ONLY · ${rep.source || 'OK'}` : `SHADOW ONLY · ${rep.reason || 'AWAITING RUN'}`;
+
+  const ms = rep.model_stats || [];
+  const openList = rep.open_shadow_trades || [];
+  const resList = rep.resolved_history || [];
+  const setText = (id, v) => { const e = document.getElementById(id); if (e) e.textContent = v; };
+  setText('a01-models-cnt', String(ms.length));
+  setText('a01-source-sub', rep.source || 'awaiting A01 runs');
+  setText('a01-open-cnt', String(openList.length));
+  setText('a01-res-cnt', String(resList.length));
+  const validBriers = ms.map(x => x.brier_score).filter(x => x != null);
+  setText('a01-best-brier', validBriers.length ? Math.min(...validBriers).toFixed(4) : '—');
+
+  const mt = document.getElementById('a01ModelsTable');
+  if (mt) {
+    mt.innerHTML = ms.length ? ms.map(m =>
+      `<div style="padding:6px 0;border-bottom:1px solid var(--border);"><b>${paperEsc(m.model_key)}</b> (${paperEsc(m.family)}) · evals=${m.total} · open=${m.open} · resolved=${m.resolved} · PASS=${m.pass_cnt} HALF=${m.half_cnt} VETO=${m.veto_cnt} · Brier=${m.brier_score ?? '—'} · NetAccR=${m.net_accepted_r}</div>`
+    ).join('') : 'No forward A01 shadow decisions yet (schedule runs 20 */4 * * * on main).';
+  }
+
+  const oc = document.getElementById('a01OpenCards');
+  if (oc) {
+    oc.innerHTML = openList.length
+      ? openList.map(t => {
+          const base = buildF10OpenTradeCard(t, true);
+          return `<div style="margin-bottom:6px;"><div style="font-size:10px;color:var(--cyan);margin-bottom:2px;">AI Action: <b>${paperEsc(t.action)}</b> · P(+1R)=${(Number(t.p_win || 0)*100).toFixed(1)}% · ${paperEsc(t.reason_code || '')}</div>${base}</div>`;
+        }).join('')
+      : 'No open A01 shadow evaluations right now.';
+  }
+
+  const rt = document.getElementById('a01ResolvedTable');
+  if (rt) {
+    rt.innerHTML = resList.length
+      ? resList.slice(0, 40).map(r =>
+          `<div style="padding:5px 0;border-bottom:1px solid var(--border);"><b>${paperEsc(r.symbol)}</b> ${paperEsc(r.signal)} · <code>${paperEsc(r.model_key)}</code> · ${paperEsc(r.action)} (p=${Number(r.p_win || 0).toFixed(2)}) &rarr; <b>y=${paperEsc(r.y_win)}</b> (${r.realized_r != null ? Number(r.realized_r).toFixed(3) + 'R' : '—'}) · ${paperEsc(r.resolved_reason || '')}</div>`
+        ).join('')
+      : 'No resolved A01 evaluations yet.';
+  }
 }
 
 async function fetchF10Telemetry() {

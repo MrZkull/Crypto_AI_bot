@@ -192,6 +192,56 @@ def _load_x01_neon_records(dsn: str, account_id: str) -> tuple[list[dict[str, An
             with conn.cursor() as cur:
                 cur.execute(
                     """
+                    SELECT column_name
+                    FROM information_schema.columns
+                    WHERE table_schema = 'public' AND table_name = 'x01_exercise_runs'
+                    """
+                )
+                cols = {r[0] for r in cur.fetchall()}
+                if {"run_id", "commit_sha", "scenarios_json", "breaches_json"}.issubset(cols):
+                    cur.execute(
+                        """
+                        SELECT run_id, commit_sha, cycle_index, chaos_mode, status,
+                               scenarios_json, breaches_json,
+                               payload_json->>'timestamp_utc' AS timestamp_utc,
+                               payload_json->>'reconcile_only' AS reconcile_only,
+                               payload_json->>'testnet_positions_count' AS testnet_positions_count,
+                               payload_json->'native_scenarios_attempted' AS native_scenarios_attempted
+                        FROM x01_exercise_runs
+                        WHERE account_id = %s
+                        ORDER BY id ASC
+                        """,
+                        (str(account_id),),
+                    )
+                    out: list[dict[str, Any]] = []
+                    for (
+                        run_id, commit_sha, cycle_index, chaos_mode, status,
+                        scen_j, breach_j, ts_utc, rec_only, pos_cnt, nat_att,
+                    ) in cur.fetchall():
+                        if isinstance(scen_j, str):
+                            scen_j = json.loads(scen_j)
+                        if isinstance(breach_j, str):
+                            breach_j = json.loads(breach_j)
+                        if isinstance(nat_att, str):
+                            nat_att = json.loads(nat_att)
+                        scen_map = scen_j if isinstance(scen_j, Mapping) else {}
+                        out.append({
+                            "run_id": run_id,
+                            "commit_sha": commit_sha,
+                            "cycle_index": cycle_index,
+                            "chaos_mode": chaos_mode,
+                            "status": status,
+                            "native_scenarios_hit": list(scen_map.get("native") or []),
+                            "simulated_scenarios_hit": list(scen_map.get("simulated") or []),
+                            "native_scenarios_attempted": list(nat_att or []),
+                            "stop_breaches": list(breach_j or []),
+                            "timestamp_utc": ts_utc or "",
+                            "reconcile_only": str(rec_only or "").lower() == "true",
+                            "testnet_positions_count": int(float(pos_cnt or 0)),
+                        })
+                    return out, None
+                cur.execute(
+                    """
                     SELECT payload_json
                     FROM x01_exercise_runs
                     WHERE account_id = %s
@@ -200,7 +250,7 @@ def _load_x01_neon_records(dsn: str, account_id: str) -> tuple[list[dict[str, An
                     (str(account_id),),
                 )
                 rows = cur.fetchall()
-        out: list[dict[str, Any]] = []
+        out_full: list[dict[str, Any]] = []
         for (payload,) in rows:
             if isinstance(payload, str):
                 try:
@@ -208,8 +258,8 @@ def _load_x01_neon_records(dsn: str, account_id: str) -> tuple[list[dict[str, An
                 except Exception:
                     continue
             if isinstance(payload, Mapping):
-                out.append(dict(payload))
-        return out, None
+                out_full.append(dict(payload))
+        return out_full, None
     except Exception as exc:
         print(f"X01 Neon coverage load failed ({type(exc).__name__}): {exc}", file=__import__("sys").stderr)
         return [], type(exc).__name__
