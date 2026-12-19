@@ -102,10 +102,14 @@ def extract_vol_standardized_templates(
         sd = statistics.stdev(win) if len(win) >= 2 else abs(win[0])
         raw_vols.append(sd)
 
-    pos_vols = [v for v in raw_vols if v > 1e-8]
-    med_vol = statistics.median(pos_vols) if pos_vols else 0.01
-    floor_vol = max(1e-6, med_vol * 0.25)
-    sigma_series = [max(floor_vol, v) for v in raw_vols]
+    sigma_series: list[float] = []
+    pos_so_far: list[float] = []
+    for v in raw_vols:
+        if v > 1e-8:
+            pos_so_far.append(v)
+        trailing_med = statistics.median(pos_so_far) if pos_so_far else 0.01
+        floor_vol = max(1e-6, trailing_med * 0.25)
+        sigma_series.append(max(floor_vol, v))
     sigma_now = sigma_series[-1]
 
     z_rets = [lr / sig for lr, sig in zip(log_rets, sigma_series)]
@@ -244,6 +248,7 @@ def stationary_bootstrap_path_risk(
         "mean_block_len": used_block_len,
         "history_bars_used": len(history_df),
         "sigma_now": round(sigma_now, 6),
+        "sigma_series_trailing_only": True,
         "drift_removed": remove_drift,
         "p_tp1r_before_sl": round(tp1_hits / n_paths, 4),
         "p_stop": round(stop_exits / n_paths, 4),
@@ -279,7 +284,17 @@ def block_bootstrap_sensitivity(
         )
         for bl in block_lengths
     }
-    return {"politis_white": pw, "sensitivity": sweep}
+    p_vals = [v["p_tp1r_before_sl"] for v in sweep.values()]
+    m_vals = [v["mean_r"] for v in sweep.values()]
+    p10_vals = [v["p10_r"] for v in sweep.values()]
+    band = {
+        "selected_best_l": None,
+        "block_lengths": list(block_lengths),
+        "p_tp1r_band": [min(p_vals), max(p_vals)],
+        "mean_r_band": [min(m_vals), max(m_vals)],
+        "p10_r_band": [min(p10_vals), max(p10_vals)],
+    }
+    return {"politis_white": pw, "sensitivity": sweep, "sensitivity_band": band}
 
 
 def block_bootstrap_path_risk(

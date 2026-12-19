@@ -30,10 +30,11 @@ Every model evaluated in replay or shadow counts toward the cumulative `A01` tri
 | `openrouter_glm_free` | OpenRouter (`OPENROUTER_API_KEY`) | `z-ai/glm-5.3:free` | Zhipu GLM | `$0` `:free` endpoint (no card) | Forward-only pinned `:free` slug |
 | `openrouter_gemma_free` | OpenRouter (`OPENROUTER_API_KEY`) | `google/gemma-4-31b-it:free` | Google Gemma | `$0` `:free` endpoint (no card) | Forward-only pinned `:free` slug |
 
-> **Pre-Clock Invariants (`config/a01_spec_v1.json`, Spec Hash `5c72a58f1935f5d4e1b2582464e5617724734e9e862b72bdf72573e79f3311d0`):**
+> **Pre-Clock Invariants (`config/a01_spec_v1.json`, Spec Hash `18f2277fa29bc3cc55b736c4856ac31bb7ecdcbf0537f47d9ed935d90ce2efa5`):**
 > - **Routers Excluded:** `openrouter/free` is rejected in code because underlying model routing breaks model pinning.
-> - **Fixed Retry & PASS Default:** `max_retries=1`; parse failures, API errors, and throttles log to append-only `a01_call_logs` and default to `action="PASS"` (`p_win=0.5`, never dropped).
-> - **Paired Study Target:** `target_paired_candidates = 250` raw breakout evaluations with at most 1 interim look at `N=125`; resolved evaluation reads strictly from `a01_clean_trades_view` with `resolved_bar_ts_ms > bar_ts_ms`.
+> - **Frozen Strict JSON Parser:** Calls parse **only** primary `message.content` (`max_retries=1`); empty `content` or malformed JSON is never heuristically scraped from reasoning fields, logs `parse_failed=True` to append-only `a01_call_logs`, defaults to `action="PASS"` (`p_win=0.5`, never dropped), and reports per-model `ParseFail%`.
+> - **Cluster-Adjusted Target & O'Brien-Fleming Interim Bound:** Primary study target is **`target_paired_effective_clusters = 250`** (effective 4H bar clusters, not raw multi-coin rows), with **1 interim look at `N = 125` effective clusters** using an O'Brien-Fleming boundary (`alpha_interim = 0.0031`, `|z| >= 2.96`; final at `250`: `alpha = 0.049`, `|z| >= 1.97`). Failing to reject the null at `N = 250` is recorded as **`INCONCLUSIVE`** (never `"no value"`).
+> - **Free-Tier Data Terms Audit:** Free-tier endpoints (Google AI Studio unpaid tier, OpenRouter `:free`, Groq free tier) may log/retain prompts per vendor policy; therefore every `A01` packet is strictly blinded (`ASSET_01..ASSET_26`, relative bar index `T-k..T0`, ATR-normalized ratios — zero tickers, USD prices, dates, account IDs, or strategy names), and `returned_model` is logged verbatim on every call.
 
 > **Important Cutoff Rule:** For the **July 1 – Dec 19, 2026** blinded replay, any model checkpoint published after `2026-07-01` (or with an unverified post-July-2026 cutoff) is explicitly tagged `CUTOFF_UNVERIFIED_FOR_OOT` and **cannot** claim uncontaminated out-of-time replay validity without subsequent forward-only shadow confirmation.
 

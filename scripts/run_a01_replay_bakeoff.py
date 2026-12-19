@@ -79,42 +79,27 @@ def first_hit_1r_label(
     return 0, "TIMEOUT_NO_1R"
 
 
-def fetch_deribit_mainnet_4h_bars(symbol: str, *, start_ms: int, end_ms: int) -> pd.DataFrame:
-    """Fetch public Deribit Mainnet 1H bars ('resolution=60') and aggregate into closed 4H UTC bars."""
-    import requests
-
-    try:
-        from deribit_client import SYMBOL_MAP
-        _mapped = SYMBOL_MAP.get(symbol)
-        inst = str(_mapped["instrument"]) if isinstance(_mapped, dict) and "instrument" in _mapped else (str(_mapped) if _mapped else (symbol[:-4] + "_USDC-PERPETUAL" if symbol.endswith("USDT") else symbol))
-    except Exception:
-        inst = symbol[:-4] + "_USDC-PERPETUAL" if symbol.endswith("USDT") else symbol
-
+def resample_1h_rows_to_closed_4h(
+    ticks: Sequence[int],
+    opens: Sequence[float],
+    highs: Sequence[float],
+    lows: Sequence[float],
+    closes: Sequence[float],
+    volumes: Sequence[float],
+    *,
+    cutoff_ms: int,
+) -> pd.DataFrame:
+    """Resample 1H OHLCV rows to strictly UTC-aligned, 4/4-complete, closed 4H bars."""
     four_h_ms = 4 * 3600 * 1000
-    resp = requests.get(
-        "https://www.deribit.com/api/v2/public/get_tradingview_chart_data",
-        params={
-            "instrument_name": inst,
-            "start_timestamp": int(start_ms),
-            "end_timestamp": int(end_ms),
-            "resolution": "60",
-        },
-        timeout=20,
-    )
-    resp.raise_for_status()
-    res = (resp.json() or {}).get("result") or {}
-    if res.get("status") != "ok":
-        return pd.DataFrame()
-    ticks = res.get("ticks") or []
     if not ticks:
         return pd.DataFrame()
     df_1h = pd.DataFrame({
         "timestamp_ms": [int(t) for t in ticks],
-        "open": [float(x) for x in (res.get("open") or [])],
-        "high": [float(x) for x in (res.get("high") or [])],
-        "low": [float(x) for x in (res.get("low") or [])],
-        "close": [float(x) for x in (res.get("close") or [])],
-        "volume": [float(x) for x in (res.get("volume") or [])],
+        "open": [float(x) for x in opens],
+        "high": [float(x) for x in highs],
+        "low": [float(x) for x in lows],
+        "close": [float(x) for x in closes],
+        "volume": [float(x) for x in volumes],
     }).sort_values("timestamp_ms").drop_duplicates("timestamp_ms", keep="last")
     df_1h["bar_4h_ms"] = (df_1h["timestamp_ms"] // four_h_ms) * four_h_ms
     df_4h = (
@@ -128,13 +113,51 @@ def fetch_deribit_mainnet_4h_bars(symbol: str, *, start_ms: int, end_ms: int) ->
             bar_count=("timestamp_ms", "count"),
         )
     )
-    df_4h = df_4h[(df_4h["bar_count"] == 4) & ((df_4h["bar_4h_ms"] + four_h_ms) <= int(end_ms))].copy()
+    # Enforce 4/4 hourly bars and drop any still-forming current 4H bucket
+    df_4h = df_4h[(df_4h["bar_count"] == 4) & ((df_4h["bar_4h_ms"] + four_h_ms) <= int(cutoff_ms))].copy()
     if df_4h.empty:
         return pd.DataFrame()
     df_4h = df_4h.rename(columns={"bar_4h_ms": "timestamp_ms"})[
         ["timestamp_ms", "open", "high", "low", "close", "volume"]
     ]
     return df_4h.sort_values("timestamp_ms").reset_index(drop=True)
+
+
+def fetch_deribit_mainnet_4h_bars(symbol: str, *, start_ms: int, end_ms: int) -> pd.DataFrame:
+    """Fetch public Deribit Mainnet 1H bars ('resolution=60') and aggregate into closed 4H UTC bars."""
+    import requests
+
+    try:
+        from deribit_client import SYMBOL_MAP
+        _mapped = SYMBOL_MAP.get(symbol)
+        inst = str(_mapped["instrument"]) if isinstance(_mapped, dict) and "instrument" in _mapped else (str(_mapped) if _mapped else (symbol[:-4] + "_USDC-PERPETUAL" if symbol.endswith("USDT") else symbol))
+    except Exception:
+        inst = symbol[:-4] + "_USDC-PERPETUAL" if symbol.endswith("USDT") else symbol
+
+    cutoff_ms = min(int(end_ms), int(time.time() * 1000))
+    resp = requests.get(
+        "https://www.deribit.com/api/v2/public/get_tradingview_chart_data",
+        params={
+            "instrument_name": inst,
+            "start_timestamp": int(start_ms),
+            "end_timestamp": cutoff_ms,
+            "resolution": "60",
+        },
+        timeout=20,
+    )
+    resp.raise_for_status()
+    res = (resp.json() or {}).get("result") or {}
+    if res.get("status") != "ok":
+        return pd.DataFrame()
+    return resample_1h_rows_to_closed_4h(
+        res.get("ticks") or [],
+        res.get("open") or [],
+        res.get("high") or [],
+        res.get("low") or [],
+        res.get("close") or [],
+        res.get("volume") or [],
+        cutoff_ms=cutoff_ms,
+    )
 
 
 def extract_raw_breakout_candidates(

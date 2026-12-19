@@ -72,17 +72,29 @@
   ],
   "invariants": {
     "max_retries_per_call": 1,
+    "strict_content_json_only": true,
     "parse_failure_default_action": "PASS",
     "completeness_missing_default_action": "PASS",
-    "target_paired_candidates": 250,
+    "target_paired_effective_clusters": 250,
+    "cluster_unit": "4h_bar_timestamp_ms",
+    "non_rejection_outcome": "INCONCLUSIVE",
     "interim_looks_max": 1,
-    "interim_look_at_n": 125,
+    "interim_boundary": {
+      "at_effective_clusters": 125,
+      "method": "O_BRIEN_FLEMING",
+      "alpha_two_sided": 0.05,
+      "interim_alpha": 0.0031,
+      "interim_z_critical": 2.96,
+      "final_alpha": 0.049,
+      "final_z_critical": 1.97
+    },
     "daily_call_cap": 150,
     "cost_cap_usd": 0.0,
     "kill_switch_env": "A01_KILL_SWITCH",
     "horizon_bars": 120,
     "bar_ms": 14400000,
     "clean_trades_view": "a01_clean_trades_view",
-    "canary_model_change_action": "HALT_AND_RESTART_CLOCK"
+    "canary_model_change_action": "HALT_AND_RESTART_CLOCK",
+    "free_tier_terms_audit": "Prompts are strictly blinded (no tickers, USD levels, dates, strategy names, or keys); free tiers may retain/use submitted prompts per vendor terms."
   }
 }

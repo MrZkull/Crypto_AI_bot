@@ -2354,33 +2354,34 @@ def _query_f09_neon_telemetry() -> dict:
             with conn.cursor() as cur:
                 cur.execute(
                     """
-                    SELECT cycle_id, account_id, spec_id, commit_sha, bar_timestamp_ms,
+                    SELECT DISTINCT ON (account_id, COALESCE(bar_timestamp_ms, EXTRACT(EPOCH FROM created_at_utc)::bigint))
+                           cycle_id, account_id, spec_id, commit_sha, bar_timestamp_ms,
                            mode, status, signal_source, execution_venue, risk_equity_usdc,
                            open_positions_count, quarantined_locked_count, candidates_count,
                            executed_count, trailing_edits_count, is_pre_clock, created_at_utc
                     FROM f09_forward_cycles
-                    ORDER BY created_at_utc DESC
-                    LIMIT 25
+                    ORDER BY account_id, COALESCE(bar_timestamp_ms, EXTRACT(EPOCH FROM created_at_utc)::bigint), created_at_utc DESC
                     """
                 )
-                cycles = [dict(r) for r in cur.fetchall()]
+                cycles = sorted([dict(r) for r in cur.fetchall()], key=lambda x: str(x.get("created_at_utc") or ""), reverse=True)[:25]
                 decisions = []
                 if cycles:
                     latest_cid = cycles[0]["cycle_id"]
                     cur.execute(
                         """
-                        SELECT symbol, instrument_name, liq_rank, coin_age_days,
+                        SELECT DISTINCT ON (instrument_name, bar_timestamp_ms)
+                               symbol, instrument_name, liq_rank, coin_age_days,
                                mainnet_close, testnet_mark, basis_drift_pct,
                                donchian_high, donchian_low, price_vs_ema200,
                                btc_ema200, atr, funding_zscore_72h, decision, reason_code
                         FROM f09_forward_symbol_decisions
                         WHERE cycle_id = %s
-                        ORDER BY liq_rank ASC NULLS LAST, symbol ASC
+                        ORDER BY instrument_name, bar_timestamp_ms, decision_id DESC
                         """,
                         (latest_cid,),
                     )
-                    decisions = [dict(r) for r in cur.fetchall()]
-                cur.execute("SELECT COUNT(*) AS cnt FROM f09_forward_cycles WHERE is_pre_clock = FALSE")
+                    decisions = sorted([dict(r) for r in cur.fetchall()], key=lambda x: (x.get("liq_rank") if x.get("liq_rank") is not None else 9999, str(x.get("symbol") or "")))
+                cur.execute("SELECT COUNT(DISTINCT COALESCE(bar_timestamp_ms::text, cycle_id)) AS cnt FROM f09_forward_cycles WHERE is_pre_clock = FALSE")
                 official_count = int((cur.fetchone() or {}).get("cnt") or 0)
         return {
             "ok": True,
@@ -2772,15 +2773,15 @@ def _query_all_lanes_readonly() -> dict:
                 with conn.cursor() as cur:
                     cur.execute(
                         """
-                        SELECT cycle_id, account_id, spec_id, commit_sha, mode, status,
+                        SELECT DISTINCT ON (account_id, COALESCE(bar_timestamp_ms, EXTRACT(EPOCH FROM created_at_utc)::bigint))
+                               cycle_id, account_id, spec_id, commit_sha, mode, status,
                                risk_equity_usdc, open_positions_count, quarantined_locked_count,
                                executed_count, trailing_edits_count, is_pre_clock, payload_json, created_at_utc
                         FROM f09_forward_cycles
-                        ORDER BY created_at_utc DESC
-                        LIMIT 60
+                        ORDER BY account_id, COALESCE(bar_timestamp_ms, EXTRACT(EPOCH FROM created_at_utc)::bigint), created_at_utc DESC
                         """
                     )
-                    cycles = [dict(r) for r in cur.fetchall()]
+                    cycles = sorted([dict(r) for r in cur.fetchall()], key=lambda x: str(x.get("created_at_utc") or ""), reverse=True)[:60]
                     if cycles:
                         latest = cycles[0]
                         f09_live["freshness_utc"] = latest["created_at_utc"].isoformat() if hasattr(latest["created_at_utc"], "isoformat") else str(latest["created_at_utc"])
