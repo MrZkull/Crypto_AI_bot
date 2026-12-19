@@ -6,6 +6,11 @@ on:
     - cron: '20 */4 * * *'
   workflow_dispatch:
     inputs:
+      verify_keys_only:
+        description: 'Verify GEMINI_API_KEY / GROQ_API_KEY / OPENROUTER_API_KEY & active free models only'
+        required: false
+        default: false
+        type: boolean
       run_replay_bakeoff:
         description: 'Run 5-month blinded replay bake-off instead of forward 4H shadow cycle'
         required: false
@@ -38,8 +43,15 @@ jobs:
           pip install -r requirements.txt
           pip install -r requirements-postgres.txt
 
+      - name: Verify Free LLM Keys & Active Model IDs
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+        run: python scripts/verify_a01_free_apis.py
+
       - name: Run A01 5-Month Replay Bake-Off (if dispatched)
-        if: ${{ github.event.inputs.run_replay_bakeoff == 'true' }}
+        if: ${{ github.event.inputs.verify_keys_only != 'true' && github.event.inputs.run_replay_bakeoff == 'true' }}
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
@@ -47,7 +59,7 @@ jobs:
         run: python scripts/run_a01_replay_bakeoff.py --fetch-mainnet --max-candidates 40
 
       - name: Run A01 Forward Shadow Cycle (Mainnet Data, Zero Orders)
-        if: ${{ github.event.inputs.run_replay_bakeoff != 'true' }}
+        if: ${{ github.event.inputs.verify_keys_only != 'true' && github.event.inputs.run_replay_bakeoff != 'true' }}
         env:
           A01_NEON_DSN: ${{ secrets.A01_NEON_DSN }}
           EXECUTION_LEDGER_SSLMODE: verify-full

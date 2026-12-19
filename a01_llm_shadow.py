@@ -95,6 +95,14 @@ DEFAULT_FREE_MODEL_REGISTRY: tuple[ModelSpec, ...] = (
         cutoff_pre_2026_07_01=True,
     ),
     ModelSpec(
+        model_key="openrouter_auto_free",
+        provider="openrouter",
+        model_id="openrouter/free",
+        family="openrouter_free_router",
+        env_key="OPENROUTER_API_KEY",
+        cutoff_pre_2026_07_01=True,
+    ),
+    ModelSpec(
         model_key="openrouter_deepseek_free",
         provider="openrouter",
         model_id="deepseek/deepseek-r1-0528:free",
@@ -120,6 +128,41 @@ def available_free_models(
 ) -> list[ModelSpec]:
     source = env if env is not None else os.environ
     return [m for m in registry if str(source.get(m.env_key) or "").strip()]
+
+
+def fetch_provider_free_model_ids(provider: str, *, api_key: str = "", timeout: float = 12.0) -> list[str]:
+    """Query live active free-tier model IDs from Groq or OpenRouter so rotated slugs resolve cleanly."""
+    p = str(provider).strip().lower()
+    if p == "groq":
+        key = (api_key or os.getenv("GROQ_API_KEY") or "").strip()
+        if not key:
+            return []
+        resp = requests.get(
+            "https://api.groq.com/openai/v1/models",
+            headers={"Authorization": f"Bearer {key}"},
+            timeout=timeout,
+        )
+        resp.raise_for_status()
+        data = resp.json().get("data") or []
+        return [str(m["id"]) for m in data if isinstance(m, Mapping) and m.get("id")]
+    if p == "openrouter":
+        resp = requests.get("https://openrouter.ai/api/v1/models", timeout=timeout)
+        resp.raise_for_status()
+        data = resp.json().get("data") or []
+        out = ["openrouter/free"]
+        for m in data:
+            if not isinstance(m, Mapping) or not m.get("id"):
+                continue
+            mid = str(m["id"])
+            pricing = m.get("pricing") or {}
+            try:
+                is_zero = float(pricing.get("prompt", 1)) == 0.0 and float(pricing.get("completion", 1)) == 0.0
+            except (TypeError, ValueError):
+                is_zero = False
+            if mid.endswith(":free") or is_zero:
+                out.append(mid)
+        return list(dict.fromkeys(out))
+    return []
 
 
 def build_blinded_candidate_packet(
@@ -219,8 +262,11 @@ def call_free_llm_model(
     if not key:
         raise RuntimeError(f"Missing free-tier API key env var {spec.env_key}")
 
-    if spec.provider == "openrouter" and spec.free_only_tier and not spec.model_id.endswith(":free"):
-        raise ValueError(f"OpenRouter model {spec.model_id!r} must use ':free' suffix for $0 tier enforcement")
+    if spec.provider == "openrouter" and spec.free_only_tier:
+        if spec.model_id != "openrouter/free" and not spec.model_id.endswith(":free"):
+            raise ValueError(
+                f"OpenRouter model {spec.model_id!r} must be 'openrouter/free' or end with ':free' for $0 tier enforcement"
+            )
 
     user_content = json.dumps(blinded_packet, separators=(",", ":"), sort_keys=True)
     t0 = time.monotonic()

@@ -231,3 +231,66 @@ def test_load_archive_4h_bars_handles_open_time_parquet_schema() -> None:
     assert "BTCUSDT" in bars
     assert "timestamp_ms" in bars["BTCUSDT"].columns
     assert len(bars["BTCUSDT"]) > 1000
+
+
+def test_openrouter_auto_free_catalog_and_verify_apis_mock(monkeypatch) -> None:
+    import a01_llm_shadow as mod
+    import scripts.verify_a01_free_apis as vmod
+
+    class _FakeResp:
+        def __init__(self, payload):
+            self._p = payload
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return self._p
+
+    monkeypatch.setattr(
+        mod.requests,
+        "get",
+        lambda url, **kw: _FakeResp({
+            "data": [
+                {"id": "paid/model", "pricing": {"prompt": "0.001", "completion": "0.002"}},
+                {"id": "nvidia/nemotron-test:free", "pricing": {"prompt": "0", "completion": "0"}},
+            ]
+        }),
+    )
+    free_ids = mod.fetch_provider_free_model_ids("openrouter")
+    assert "openrouter/free" in free_ids
+    assert "nvidia/nemotron-test:free" in free_ids
+    assert "paid/model" not in free_ids
+
+    monkeypatch.setenv("GEMINI_API_KEY", "g_k")
+    monkeypatch.setenv("GROQ_API_KEY", "q_k")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "o_k")
+    monkeypatch.setattr(
+        vmod,
+        "call_free_llm_model",
+        lambda spec, pkt: {
+            "p_win": 0.55,
+            "action": "PASS",
+            "reason_code": "OK",
+            "latency_ms": 11.0,
+            "cost_usd": 0.0,
+            "model_key": spec.model_key,
+            "family": spec.family,
+        },
+    )
+    rep = vmod.verify_all_free_apis()
+    assert rep["ok_count"] == rep["tested_count"]
+    assert rep["keys_present"] == {"GEMINI_API_KEY": True, "GROQ_API_KEY": True, "OPENROUTER_API_KEY": True}
+
+
+def test_dashboard_a01_shadow_endpoint_reads_isolated_payload(tmp_path: Path, monkeypatch) -> None:
+    import dashboard as dmod
+
+    monkeypatch.delenv("A01_NEON_DSN", raising=False)
+    # Bypass dashboard auth cleanly in test if enabled
+    dmod._cache.pop("a01_shadow_cache", None)
+    dmod._cache_ts.pop("a01_shadow_cache", None)
+    rep = dmod._query_a01_readonly()
+    assert "open_shadow_trades" in rep
+    assert "model_stats" in rep
+    assert "decisions" in rep

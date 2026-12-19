@@ -15,12 +15,14 @@ import gzip
 import json
 import math
 import os
+import socket
 import sqlite3
 import sys
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Sequence
+from urllib.parse import urlsplit
 
 import pandas as pd
 
@@ -42,6 +44,23 @@ from config import SYMBOLS
 from scripts.archive_alt_data import extract_alt_data_features
 from scripts.f09_counterfactual_outcomes import simulate_trade
 from scripts.run_a01_replay_bakeoff import fetch_deribit_mainnet_4h_bars, first_hit_1r_label
+
+
+def _resolve_ipv4_doh(hostname: str) -> str | None:
+    try:
+        import requests
+        r = requests.get(
+            "https://1.1.1.1/dns-query",
+            params={"name": hostname, "type": "A"},
+            headers={"accept": "application/dns-json"},
+            timeout=10,
+        ).json()
+        for ans in (r.get("Answer") or []):
+            if ans.get("type") == 1 and ans.get("data"):
+                return str(ans["data"]).strip()
+    except Exception:
+        return None
+    return None
 
 
 def verify_a01_postgres_isolation(conn: Any) -> dict[str, Any]:
@@ -71,6 +90,14 @@ class A01ShadowStore:
                     kwargs["sslrootcert"] = certifi.where()
                 except Exception:
                     pass
+            host = urlsplit(self.dsn).hostname or ""
+            if host:
+                try:
+                    socket.getaddrinfo(host, 5432)
+                except OSError:
+                    ip = _resolve_ipv4_doh(host)
+                    if ip:
+                        kwargs["hostaddr"] = ip
             self._conn = psycopg.connect(self.dsn, **kwargs)
             verify_a01_postgres_isolation(self._conn)
             ddl = (REPO_ROOT / "migrations" / "013_a01_shadow_tables.sql").read_text(encoding="utf-8")

@@ -2885,6 +2885,184 @@ def api_f10_telemetry():
     return jsonify(rep)
 
 
+def _query_a01_readonly() -> dict:
+    """Strictly read-only A01 AI Shadow telemetry from A01_NEON_DSN (never neondb or f10db) or local fallback."""
+    out: dict[str, Any] = {
+        "ok": False,
+        "source": "NONE",
+        "decisions": [],
+        "open_shadow_trades": [],
+        "resolved_history": [],
+        "model_stats": [],
+        "cycles": [],
+        "weekly_report_md": "",
+        "replay_summary": None,
+    }
+    root = Path(__file__).resolve().parent
+    rep_md = root / "reports" / "a01_weekly_report.md"
+    if rep_md.exists():
+        try:
+            out["weekly_report_md"] = rep_md.read_text(encoding="utf-8")[:12000]
+        except Exception:
+            pass
+    replay_json = root / "reports" / "a01_replay_bakeoff_latest.json"
+    if replay_json.exists():
+        try:
+            out["replay_summary"] = json.loads(replay_json.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+
+    a01_dsn = (os.getenv("A01_NEON_DSN") or "").strip()
+    sslmode = os.getenv("EXECUTION_LEDGER_SSLMODE", "verify-full").strip().lower()
+    rows: list[dict[str, Any]] = []
+    cycles: list[dict[str, Any]] = []
+    try:
+        if a01_dsn:
+            import psycopg
+            from psycopg.rows import dict_row
+            kw: dict[str, Any] = {"sslmode": sslmode, "connect_timeout": 10, "row_factory": dict_row}
+            if sslmode in {"verify-ca", "verify-full"} and "sslrootcert=" not in a01_dsn.lower():
+                try:
+                    import certifi
+                    kw["sslrootcert"] = certifi.where()
+                except Exception:
+                    pass
+            with psycopg.connect(a01_dsn, **kw) as conn:
+                conn.execute("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY;")
+                with conn.cursor() as cur:
+                    cur.execute("SELECT current_database() AS db_name")
+                    db_name = str((cur.fetchone() or {}).get("db_name") or "").lower()
+                    if db_name in {"neondb", "f10db"}:
+                        out["reason"] = f"ISOLATION_REFUSED:{db_name}"
+                        return out
+                    cur.execute("SELECT * FROM a01_shadow_cycles ORDER BY created_at DESC LIMIT 20")
+                    cycles = [dict(r) for r in cur.fetchall()]
+                    cur.execute("SELECT * FROM a01_shadow_decisions ORDER BY created_at DESC LIMIT 250")
+                    rows = [dict(r) for r in cur.fetchall()]
+            out["source"] = "A01_NEON_POSTGRES"
+            out["ok"] = True
+        else:
+            sq = root / "artifacts" / "a01_shadow.sqlite3"
+            if sq.exists():
+                import sqlite3
+                with sqlite3.connect(f"file:{sq}?mode=ro", uri=True) as conn:
+                    conn.row_factory = sqlite3.Row
+                    cycles = [dict(r) for r in conn.execute("SELECT * FROM a01_shadow_cycles ORDER BY created_at DESC LIMIT 20").fetchall()]
+                    rows = [dict(r) for r in conn.execute("SELECT * FROM a01_shadow_decisions ORDER BY created_at DESC LIMIT 250").fetchall()]
+                out["source"] = "LOCAL_SQLITE"
+                out["ok"] = True
+            elif out["weekly_report_md"] or out["replay_summary"]:
+                out["source"] = "LOCAL_REPORTS"
+                out["ok"] = True
+            else:
+                out["reason"] = "NO_A01_NEON_DSN"
+    except Exception as exc:
+        out["reason"] = f"QUERY_ERROR:{type(exc).__name__}"
+
+    syms = {str(r.get("symbol") or "").upper() for r in rows if not r.get("resolved")}
+    px_map = _fetch_f10_live_prices(syms) if syms else {}
+    mstats: dict[str, dict[str, Any]] = {}
+    for r in rows:
+        mkey = str(r.get("model_key") or "unknown")
+        ms = mstats.setdefault(
+            mkey,
+            {
+                "model_key": mkey,
+                "family": str(r.get("family") or ""),
+                "total": 0,
+                "open": 0,
+                "resolved": 0,
+                "pass_cnt": 0,
+                "half_cnt": 0,
+                "veto_cnt": 0,
+                "sum_r": 0.0,
+                "sum_brier": 0.0,
+                "brier_n": 0,
+            },
+        )
+        ms["total"] += 1
+        act = str(r.get("action") or "HALF").upper()
+        if act == "PASS":
+            ms["pass_cnt"] += 1
+        elif act == "HALF":
+            ms["half_cnt"] += 1
+        else:
+            ms["veto_cnt"] += 1
+
+        sym = str(r.get("symbol") or "").upper()
+        side_up = str(r.get("side") or "BUY").upper()
+        entry_px = float(r.get("entry_price") or 0.0)
+        atr_val = float(r.get("atr") or 0.0)
+        risk_dist = 2.0 * atr_val
+        sl_px = (entry_px - risk_dist) if side_up == "BUY" else (entry_px + risk_dist)
+        tp1_px = (entry_px + risk_dist) if side_up == "BUY" else max(0.0, entry_px - risk_dist)
+        tp2_px = (entry_px + 2.0 * risk_dist) if side_up == "BUY" else max(0.0, entry_px - 2.0 * risk_dist)
+        cur_px = float(px_map.get(sym) or entry_px)
+        signed_move = (cur_px - entry_px) if side_up == "BUY" else (entry_px - cur_px)
+        unrl_r = round(signed_move / risk_dist, 4) if risk_dist > 0 else 0.0
+        pnl_pct = round((signed_move / entry_px) * 100.0, 2) if entry_px > 0 else 0.0
+        ts_open = datetime.fromtimestamp(float(r.get("bar_ts_ms") or 0) / 1000.0, tz=timezone.utc).isoformat()
+
+        item = {
+            "decision_id": r.get("decision_id"),
+            "symbol": sym,
+            "signal": side_up,
+            "timeframe": r.get("timeframe"),
+            "model_key": mkey,
+            "family": r.get("family"),
+            "lane_badge": f"A01 SHADOW · {mkey}",
+            "p_win": float(r.get("p_win") or 0.0),
+            "action": act,
+            "reason_code": r.get("reason_code"),
+            "entry": entry_px,
+            "live_price": cur_px,
+            "initial_stop": round(sl_px, 6),
+            "stop": round(sl_px, 6),
+            "tp1": round(tp1_px, 6),
+            "tp2": round(tp2_px, 6),
+            "unrealised_r": unrl_r,
+            "pnl_pct": pnl_pct,
+            "resolved": bool(r.get("resolved")),
+            "y_win": r.get("y_win"),
+            "realized_r": r.get("realized_r"),
+            "resolved_reason": r.get("resolved_reason"),
+            "opened_at": ts_open,
+        }
+        out["decisions"].append(item)
+        if r.get("resolved"):
+            ms["resolved"] += 1
+            if r.get("realized_r") is not None and act in {"PASS", "HALF"}:
+                w = 1.0 if act == "PASS" else 0.5
+                ms["sum_r"] += float(r["realized_r"]) * w
+            if r.get("y_win") is not None:
+                ms["sum_brier"] += (float(r.get("p_win") or 0.0) - float(r["y_win"])) ** 2
+                ms["brier_n"] += 1
+            out["resolved_history"].append(item)
+        else:
+            ms["open"] += 1
+            out["open_shadow_trades"].append(item)
+
+    for ms in mstats.values():
+        bn = ms.pop("brier_n")
+        sb = ms.pop("sum_brier")
+        ms["brier_score"] = round(sb / bn, 4) if bn else None
+        ms["net_accepted_r"] = round(ms.pop("sum_r"), 3)
+        out["model_stats"].append(ms)
+    out["cycles"] = cycles
+    return out
+
+
+@app.route("/api/a01/shadow", methods=["GET"])
+def api_a01_shadow():
+    now = time.time()
+    if "a01_shadow_cache" in _cache and (now - _cache_ts.get("a01_shadow_cache", 0)) < 30:
+        return jsonify(_cache["a01_shadow_cache"])
+    rep = _query_a01_readonly()
+    _cache["a01_shadow_cache"] = rep
+    _cache_ts["a01_shadow_cache"] = now
+    return jsonify(rep)
+
+
 @app.route("/api/lanes/overview", methods=["GET"])
 def api_lanes_overview():
     now = time.time()
