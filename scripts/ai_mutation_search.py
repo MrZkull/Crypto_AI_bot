@@ -357,6 +357,13 @@ def run_mutation_search(registry_path: Path, feature_registry_path: Path) -> int
 
 
 def run_pr_audit(base_ref: str) -> int:
+    changed_proc = subprocess.run(
+        ["git", "diff", "--name-only", f"{base_ref}...HEAD"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    changed_files = {line.strip() for line in changed_proc.stdout.splitlines() if line.strip()}
     diff_proc = subprocess.run(
         ["git", "diff", f"{base_ref}...HEAD"],
         capture_output=True,
@@ -366,6 +373,10 @@ def run_pr_audit(base_ref: str) -> int:
     diff_text = diff_proc.stdout[:18000]
     violations: list[str] = []
 
+    if "config/f10_spec_v1.json" in changed_files:
+        violations.append(
+            "Frozen config/f10_spec_v1.json was modified during the pre-registered F10 study (parameter edits are prohibited)."
+        )
     if "initialize_postgres_schema=True" in diff_text and "tests/" not in diff_text:
         violations.append("Detected initialize_postgres_schema=True outside tests.")
     if "UPDATE order_intents SET required_protection_quantity=filled_quantity" in diff_text and "FLAT_VERIFIED" not in diff_text:

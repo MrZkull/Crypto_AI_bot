@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import os
+import uuid
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -17,6 +19,7 @@ from f09_run_contract import compute_exec_code_hash
 from f10_daily_ensemble import (
     DAY_MS,
     FOUR_HOURS_MS,
+    PINNED_F10_SPEC_HASH,
     check_manual_halt_required,
     compute_drawdown_r_and_pct,
     compute_f10_spec_hash,
@@ -25,6 +28,7 @@ from f10_daily_ensemble import (
     load_f10_spec,
     resample_closed_4h_to_1d,
     size_testnet_order_without_clipping,
+    verify_f10_spec_freeze,
 )
 from scripts.run_f10_testnet_live import (
     F10_ACCOUNT_ID,
@@ -479,3 +483,291 @@ def test_f10_reads_equity_from_deribit_snapshot_and_summary() -> None:
 
     assert _read_testnet_equity_usdc(_SnapClient()) == pytest.approx(10000.0)
     assert _read_testnet_equity_usdc(_SummaryClient()) == pytest.approx(9985.25)
+
+
+def test_f10_spec_matches_pinned_hash_and_refuses_tamper(tmp_path: Path, monkeypatch) -> None:
+    import scripts.run_f10_testnet_live as mod
+
+    spec = load_f10_spec()
+    assert compute_f10_spec_hash(spec) == PINNED_F10_SPEC_HASH
+    assert verify_f10_spec_freeze(spec) == PINNED_F10_SPEC_HASH
+
+    tampered = json.loads(json.dumps(spec))
+    tampered["shadow_variants"][0]["trailing_atr_mult"] = 2.5
+    with pytest.raises(RuntimeError, match="F10_SPEC_FREEZE_VIOLATION"):
+        verify_f10_spec_freeze(tampered)
+
+    ledger = ExecutionLedger(str(tmp_path / "f10_freeze.sqlite3"), require_writer_fence=True)
+    try:
+        with pytest.raises(RuntimeError, match="F10_SPEC_FREEZE_VIOLATION"):
+            execute_f10_cycle(
+                ledger=ledger,
+                gateway=None,
+                client=None,
+                mode="shadow-only",
+                spec=tampered,
+                bars_1d_by_inst={"BTC_USDC-PERPETUAL": _make_1d_bars(100)},
+            )
+    finally:
+        ledger.close()
+
+    monkeypatch.delenv("F10_NEON_DSN", raising=False)
+    monkeypatch.setattr(mod, "load_f10_spec", lambda *a, **kw: tampered)
+    # verify_f10_spec_freeze in mod reads f10_daily_ensemble.load_f10_spec unless patched cleanly
+    import f10_daily_ensemble as f10_mod
+    monkeypatch.setattr(f10_mod, "load_f10_spec", lambda *a, **kw: tampered)
+    with pytest.raises(RuntimeError, match="F10_SPEC_FREEZE_VIOLATION"):
+        mod.main(["--mode", "shadow-only", "--shadow-sqlite-path", str(tmp_path / "cli_freeze.sqlite3")])
+
+
+def test_f10_live_cycle_halts_on_10r_drawdown_and_protection_breach_until_manual_ack(tmp_path: Path) -> None:
+    from scripts.run_f10_testnet_live import _exec_write
+
+    # 1) Prove -10R / -5% halt refuses entries and clears ONLY with explicit MANUAL_RESET_ACK + actor
+    db1 = tmp_path / "f10_halt_10r.sqlite3"
+    ledger1 = ExecutionLedger(str(db1), require_writer_fence=True)
+    ensure_sqlite_f10_tables(ledger1)
+    now_dt = datetime(2026, 6, 1, 0, 10, tzinfo=timezone.utc)
+    try:
+        # Insert 2 closed losses totaling -10.5R (-5.25% at 0.5% risk)
+        for idx_s, wr in enumerate((-5.0, -5.5), start=1):
+            _exec_write(
+                ledger1,
+                """
+                INSERT INTO f10_shadow_positions
+                (shadow_id, variant_id, symbol, side, entry_day_ms, entry_price, initial_stop_price,
+                 current_stop_price, risk_distance, weight, state, accrued_funding_r, last_funding_ms,
+                 exit_ts_ms, exit_price, exit_reason, gross_r, fee_r, net_r, weighted_r, payload_json, created_at, updated_at)
+                VALUES (?, '1D_ENS_20_40_60_ALIGNED', ?, 'BUY', ?, '100', '90', '90', '10', '1.0', 'CLOSED',
+                        '0', 0, ?, '50', 'STOP_HIT', ?, '0.02', ?, ?, '{}', 1.0, 1.0)
+                """,
+                (f"sh_loss_{idx_s}", f"SYM{idx_s}USDT", 1000 + idx_s, 2000 + idx_s, str(wr), str(wr), str(wr)),
+            )
+
+        class _NoTradeClient:
+            allow_mutations = True
+
+            def get_positions(self):
+                return []
+
+            def get_all_open_orders(self):
+                return []
+
+            def get_account_balance(self):
+                return 8000.0
+
+            def place_market_order(self, *a, **kw):
+                raise AssertionError("No live order may be sent while halted on -10R/-5%")
+
+        gw1 = create_deribit_execution_gateway(
+            ledger1, CircuitBreaker(), account_id=F10_ACCOUNT_ID, owner_id="halt-test-1", close_ledger=False
+        )
+        btc = _make_1d_bars(120, start_px=40000.0, breakout_last=True, trend_up=True)
+        res_halt = execute_f10_cycle(
+            ledger=ledger1,
+            gateway=gw1,
+            client=_NoTradeClient(),
+            mode="live-testnet",
+            bars_1d_by_inst={"BTC_USDC-PERPETUAL": btc},
+            now_utc=now_dt,
+            funding_fetcher=lambda *a, **kw: [],
+        )
+        assert res_halt["halted"] is True
+        assert "DRAWDOWN_R_LIMIT_BREACHED" in str(res_halt["halt_reason"])
+        assert res_halt["live_actions"] == []
+
+        with pytest.raises(ValueError):
+            clear_f10_manual_halt(ledger1, ack="WRONG_ACK", actor="op")
+        with pytest.raises(ValueError):
+            clear_f10_manual_halt(ledger1, ack=MANUAL_RESET_ACK, actor="")
+        cleared = clear_f10_manual_halt(ledger1, ack=MANUAL_RESET_ACK, actor="mentor_halt_proof")
+        assert cleared["halted"] is False
+        assert cleared["cleared_by"] == "mentor_halt_proof"
+        gw1.close()
+    finally:
+        ledger1.close()
+
+    # 2) Prove protection_breach (gateway not ready / blockers) trips sticky halt until manual reset
+    db2 = tmp_path / "f10_halt_prot.sqlite3"
+    ledger2 = ExecutionLedger(str(db2), require_writer_fence=True)
+    ensure_sqlite_f10_tables(ledger2)
+    try:
+        gw2 = create_deribit_execution_gateway(
+            ledger2, CircuitBreaker(), account_id=F10_ACCOUNT_ID, owner_id="halt-test-2", close_ledger=False
+        )
+        # Seed an unexplained open position on exchange with empty ledger -> recover_account_state returns ready=False
+        class _UnexplainedPosClient:
+            allow_mutations = True
+
+            def get_positions(self):
+                return [{"instrument_name": "ETH_USDC-PERPETUAL", "size": 0.1}]
+
+            def position_size_from_record(self, rec):
+                return float(rec.get("size") or 0.0)
+
+            def get_all_open_orders(self):
+                return []
+
+            def get_account_balance(self):
+                return 8000.0
+
+            def place_market_order(self, *a, **kw):
+                raise AssertionError("No live order may be sent on protection_breach halt")
+
+        btc = _make_1d_bars(120, start_px=40000.0, breakout_last=True, trend_up=True)
+        res_prot = execute_f10_cycle(
+            ledger=ledger2,
+            gateway=gw2,
+            client=_UnexplainedPosClient(),
+            mode="live-testnet",
+            bars_1d_by_inst={"BTC_USDC-PERPETUAL": btc},
+            now_utc=now_dt,
+            funding_fetcher=lambda *a, **kw: [],
+        )
+        assert res_prot["halted"] is True
+        assert "PROTECTION_INVARIANT_BREACH" in str(res_prot["halt_reason"])
+
+        # Even when position disappears later, halt remains sticky (manual-restart-only) until clear_f10_manual_halt
+        class _CleanClient(_UnexplainedPosClient):
+            def get_positions(self):
+                return []
+
+        res_sticky = execute_f10_cycle(
+            ledger=ledger2,
+            gateway=gw2,
+            client=_CleanClient(),
+            mode="live-testnet",
+            bars_1d_by_inst={"BTC_USDC-PERPETUAL": btc},
+            now_utc=now_dt + timedelta(hours=4),
+            funding_fetcher=lambda *a, **kw: [],
+        )
+        assert res_sticky["halted"] is True
+        assert res_sticky["live_actions"] == []
+        gw2.close()
+    finally:
+        ledger2.close()
+
+
+def test_f10_audit_summarize_trades_reports_sum_m2_for_kish_eff_n() -> None:
+    from research.f10_strategy_audit import summarize_trades
+
+    t0 = datetime(2025, 1, 1, tzinfo=timezone.utc)
+    # Day 1: 3 exits; Day 2: 2 exits -> sum_m2 = 9 + 4 = 13, eff_n = 25 / 13 = 1.9
+    trades = [
+        {"exit_ts": t0, "weighted_r": 1.0},
+        {"exit_ts": t0, "weighted_r": 1.0},
+        {"exit_ts": t0, "weighted_r": 1.0},
+        {"exit_ts": t0 + timedelta(days=1), "weighted_r": -0.5},
+        {"exit_ts": t0 + timedelta(days=1), "weighted_r": 0.5},
+    ]
+    summary = summarize_trades(trades)
+    assert summary["trades"] == 5
+    assert summary["exit_days"] == 2
+    assert summary["sum_m2"] == 13
+    assert summary["eff_n_kish"] == pytest.approx(1.9, abs=0.05)
+
+
+@pytest.mark.skipif(
+    not os.getenv("EXECUTION_LEDGER_TEST_DSN", "").strip(),
+    reason="Set EXECUTION_LEDGER_TEST_DSN to run real PostgreSQL negative role isolation test",
+)
+def test_real_postgres_verify_f10_isolation_rejects_excess_privileges_and_accepts_least_privilege() -> None:
+    import psycopg
+    from psycopg import sql as pg_sql
+    from psycopg.conninfo import conninfo_to_dict, make_conninfo
+    from postgres_execution_ledger import PostgresExecutionLedger
+    from scripts.run_f10_testnet_live import verify_f10_postgres_isolation
+
+    admin_dsn = (os.getenv("DB_ADMIN_DSN") or os.getenv("EXECUTION_LEDGER_TEST_DSN") or "").strip()
+    sslmode = (os.getenv("EXECUTION_LEDGER_TEST_SSLMODE") or os.getenv("EXECUTION_LEDGER_SSLMODE") or "require").strip().lower()
+
+    # Ensure base ledger tables + F10 migration tables exist in the CI PostgreSQL database
+    boot = PostgresExecutionLedger(admin_dsn, sslmode=sslmode, initialize_schema=True)
+    try:
+        ddl = Path("migrations/012_f10_shadow_and_telemetry.sql").read_text(encoding="utf-8")
+        with boot._connect() as conn:
+            conn.execute(ddl)
+            conn.commit()
+    finally:
+        boot.close()
+
+    base_info = conninfo_to_dict(admin_dsn)
+    tag = uuid.uuid4().hex[:10]
+    excess_role = f"f10_ci_excess_{tag}"
+    clean_role = f"f10_ci_clean_{tag}"
+    role_pw = f"ci_{uuid.uuid4().hex[:16]}"
+
+    with psycopg.connect(admin_dsn, sslmode=sslmode, autocommit=True) as aconn:
+        cap = aconn.execute(
+            "SELECT rolsuper, rolcreaterole FROM pg_roles WHERE rolname = current_user"
+        ).fetchone()
+        if not cap or not (cap[0] or cap[1]):
+            pytest.skip("Current PostgreSQL role lacks SUPERUSER/CREATEROLE needed to provision negative test roles")
+
+        try:
+            for rname in (excess_role, clean_role):
+                aconn.execute(
+                    pg_sql.SQL(
+                        "CREATE ROLE {} LOGIN PASSWORD {} NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT"
+                    ).format(pg_sql.Identifier(rname), pg_sql.Literal(role_pw))
+                )
+
+            # Excess role: explicitly granted DELETE on order_intents & UPDATE on order_events
+            aconn.execute(pg_sql.SQL("GRANT USAGE ON SCHEMA public TO {}").format(pg_sql.Identifier(excess_role)))
+            aconn.execute(
+                pg_sql.SQL("GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO {}").format(
+                    pg_sql.Identifier(excess_role)
+                )
+            )
+            aconn.execute(
+                pg_sql.SQL("GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO {}").format(pg_sql.Identifier(excess_role))
+            )
+
+            # Clean least-privilege role: append-only events + no DELETE on order_intents
+            aconn.execute(pg_sql.SQL("GRANT USAGE ON SCHEMA public TO {}").format(pg_sql.Identifier(clean_role)))
+            aconn.execute(
+                pg_sql.SQL("GRANT SELECT ON ALL TABLES IN SCHEMA public TO {}").format(pg_sql.Identifier(clean_role))
+            )
+            aconn.execute(
+                pg_sql.SQL("GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO {}").format(pg_sql.Identifier(clean_role))
+            )
+            for tbl in ("order_intents", "run_leases", "execution_mutations", "execution_protection_links", "execution_exit_links", "f10_forward_cycles", "f10_shadow_positions", "f10_halt_state"):
+                aconn.execute(
+                    pg_sql.SQL("GRANT INSERT, UPDATE ON TABLE public.{} TO {}").format(
+                        pg_sql.Identifier(tbl), pg_sql.Identifier(clean_role)
+                    )
+                )
+            for tbl in ("order_events", "execution_mutation_events", "f10_shadow_decisions"):
+                aconn.execute(
+                    pg_sql.SQL("GRANT INSERT ON TABLE public.{} TO {}").format(
+                        pg_sql.Identifier(tbl), pg_sql.Identifier(clean_role)
+                    )
+                )
+
+            excess_dsn = make_conninfo(**{**base_info, "user": excess_role, "password": role_pw})
+            clean_dsn = make_conninfo(**{**base_info, "user": clean_role, "password": role_pw})
+
+            excess_ledger = PostgresExecutionLedger(excess_dsn, sslmode=sslmode, initialize_schema=False)
+            try:
+                with pytest.raises(RuntimeError, match="DELETE on order_intents or UPDATE on order_events"):
+                    verify_f10_postgres_isolation(excess_ledger)
+            finally:
+                excess_ledger.close()
+
+            clean_ledger = PostgresExecutionLedger(clean_dsn, sslmode=sslmode, initialize_schema=False)
+            try:
+                res = verify_f10_postgres_isolation(clean_ledger)
+                assert res["isolated"] is True
+                assert res["db_user"] == clean_role
+            finally:
+                clean_ledger.close()
+        finally:
+            for rname in (excess_role, clean_role):
+                try:
+                    aconn.execute(pg_sql.SQL("DROP OWNED BY {}").format(pg_sql.Identifier(rname)))
+                except Exception:
+                    pass
+                try:
+                    aconn.execute(pg_sql.SQL("DROP ROLE IF EXISTS {}").format(pg_sql.Identifier(rname)))
+                except Exception:
+                    pass

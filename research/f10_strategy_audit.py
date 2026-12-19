@@ -335,11 +335,13 @@ def summarize_trades(trades: list[dict[str, Any]], *, risk_per_unit: float = 0.0
 
     # Kish effective sample size from day cluster sizes: (sum m_c)^2 / sum m_c^2
     sizes = np.array([len(v) for v in day_groups.values()], dtype=float)
-    n_eff_kish = float((np.sum(sizes) ** 2) / np.sum(sizes ** 2)) if len(sizes) else 0.0
+    sum_m2 = float(np.sum(sizes ** 2)) if len(sizes) else 0.0
+    n_eff_kish = float((np.sum(sizes) ** 2) / sum_m2) if sum_m2 > 0 else 0.0
 
     return {
         "trades": int(n_tot),
         "exit_days": int(n_clust),
+        "sum_m2": int(round(sum_m2)),
         "eff_n_kish": round(n_eff_kish, 1),
         "wr_pct": round(100.0 * len(wins) / n_tot, 1),
         "mean_r": round(mean_r, 3),

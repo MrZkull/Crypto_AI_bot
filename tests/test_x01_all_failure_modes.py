@@ -7,6 +7,8 @@ from scripts.run_x01_testnet_exercise import (
     _book_is_healthy_for_mark,
     _clamp_stop_trigger_to_mark,
     _heal_stale_protected_parents_if_flat,
+    _reconcile_x01_unresolved_mutations,
+    _release_x01_startup_breaker_if_verified,
     _safe_reduce_only_exit,
     execute_x01_live_cycle,
     reconcile_and_flatten_x01_account,
@@ -239,3 +241,164 @@ def test_execute_x01_live_cycle_widens_stop_on_10034_retry() -> None:
     assert len(attempts) == 2
     assert attempts[1] < attempts[0]
     assert res["stop_breaches"] == []
+
+
+def test_reconcile_x01_unresolved_mutations_clears_submitting_and_unknown_and_is_x01_only(tmp_path) -> None:
+    from deribit_execution_gateway import create_deribit_execution_gateway
+    from exchange_reliability import CircuitBreaker, ExecutionLedger
+
+    ledger = ExecutionLedger(str(tmp_path / "x01_mut.sqlite3"), require_writer_fence=True)
+    gw = create_deribit_execution_gateway(
+        ledger, CircuitBreaker(), account_id="deribit_testnet_x01", owner_id="x01-owner", close_ledger=False,
+    )
+    try:
+        lease_kw = gw._lease_kwargs()
+        # 1) Stuck SUBMITTING CANCEL where order is already cancelled on Deribit
+        ledger.begin_mutation(
+            mutation_id="mut-sub-cancel",
+            exchange="DERIBIT",
+            environment="testnet",
+            account_id="deribit_testnet_x01",
+            operation="CANCEL",
+            resource_id="ord-cancelled-1",
+            request_hash="h1",
+            payload={"request": {"order_id": "ord-cancelled-1"}},
+            **lease_kw,
+        )
+        # Cannot start another mutation until mut-sub-cancel resolves; resolve it directly via ledger for test #2?
+        # Wait: begin_mutation enforces one unresolved mutation per account at a time, so verify resolve_all in sequence.
+        class _ReadClient:
+            def get_all_open_orders(self):
+                return [{"order_id": "ord-edit-open-1", "order_state": "untriggered", "trigger_price": 1950.0, "label": "x01_sl"}]
+
+            def get_order(self, oid):
+                if oid == "ord-cancelled-1":
+                    return {"order_id": oid, "order_state": "cancelled"}
+                if oid == "ord-edit-open-1":
+                    return {"order_id": oid, "order_state": "untriggered", "trigger_price": 1950.0}
+                return {"order_id": oid, "order_state": "not_found"}
+
+        rc = _ReadClient()
+        with pytest.raises(PermissionError):
+            _reconcile_x01_unresolved_mutations(rc, gw, ledger, "deribit_testnet_f09", lane="X01")
+        with pytest.raises(PermissionError):
+            _reconcile_x01_unresolved_mutations(rc, gw, ledger, "deribit_testnet_f10", lane="X01")
+
+        healed1 = _reconcile_x01_unresolved_mutations(rc, gw, ledger, "deribit_testnet_x01")
+        assert len(healed1) == 1
+        assert healed1[0]["prior_state"] == "SUBMITTING"
+        assert healed1[0]["resolved_state"] == "ACKNOWLEDGED"
+        assert ledger.unresolved_mutations(exchange="DERIBIT", environment="testnet", account_id="deribit_testnet_x01") == []
+
+        # 2) Stuck UNKNOWN EDIT where stop trigger did NOT change on exchange -> REJECTED + still unblocks begin_mutation
+        ledger.begin_mutation(
+            mutation_id="mut-unk-edit",
+            exchange="DERIBIT",
+            environment="testnet",
+            account_id="deribit_testnet_x01",
+            operation="EDIT",
+            resource_id="ord-edit-open-1",
+            request_hash="h2",
+            payload={"request": {"order_id": "ord-edit-open-1", "trigger_price": 1960.0}},
+            **lease_kw,
+        )
+        ledger.finish_mutation("mut-unk-edit", state="UNKNOWN", payload={"err": "timeout"}, **lease_kw)
+
+        # Verify breaker release blocks while unresolved mutation exists
+        rel_blocked = _release_x01_startup_breaker_if_verified(rc, gw, ledger, "deribit_testnet_x01")
+        assert rel_blocked["released"] is False
+        assert rel_blocked["reason"] == "remaining_unresolved_mutations"
+
+        healed2 = _reconcile_x01_unresolved_mutations(rc, gw, ledger, "deribit_testnet_x01")
+        assert len(healed2) == 1
+        assert healed2[0]["prior_state"] == "UNKNOWN"
+        assert healed2[0]["resolved_state"] == "REJECTED"
+        assert ledger.unresolved_mutations(exchange="DERIBIT", environment="testnet", account_id="deribit_testnet_x01") == []
+
+        # Now a new control mutation succeeds instead of failing with UnresolvedExecutionState
+        res = gw.execute_control_mutation(
+            "/private/cancel",
+            {"order_id": "ord-cancelled-1"},
+            lambda: {"order_id": "ord-cancelled-1", "order_state": "cancelled"},
+        )
+        assert res["order_id"] == "ord-cancelled-1"
+    finally:
+        gw.close()
+        ledger.close()
+
+
+def test_execute_x01_live_cycle_trailing_edit_records_attempt_and_flattens_on_error() -> None:
+    calls: list[str] = []
+
+    class FailingEditClient:
+        def __init__(self) -> None:
+            self.pos_size = 0.0
+
+        def get_positions(self):
+            return [{"instrument_name": "ETH_USDC-PERPETUAL", "size": self.pos_size}] if self.pos_size else []
+
+        def position_size_from_record(self, rec):
+            return float(rec.get("size") or 0.0)
+
+        def get_all_open_orders(self):
+            return []
+
+        def get_instrument_info(self, sym):
+            return {"is_active": True}
+
+        def get_instrument_name(self, sym):
+            return "ETH_USDC-PERPETUAL"
+
+        def get_order_book_spread(self, sym):
+            return {"best_bid": 1999.5, "best_ask": 2000.5, "spread_pct": 0.0005}
+
+        def _get(self, path, params):
+            return {"mark_price": 2000.0, "min_price": 1500.0, "max_price": 2500.0}
+
+        def get_min_trade_amount(self, sym):
+            return 0.001
+
+        def get_tick_size(self, sym):
+            return 0.05
+
+        def round_price(self, sym, px):
+            return round(float(px), 2)
+
+        def place_market_order(self, sym, side, qty, reduce_only=False, client_label=None):
+            calls.append(f"mkt:{side}:{reduce_only}")
+            if str(side).upper() == "BUY" and not reduce_only:
+                self.pos_size = float(qty)
+            elif reduce_only:
+                self.pos_size = 0.0
+            return {"order": {"order_id": f"m_{side}", "order_state": "filled", "filled_amount": qty, "average_price": 2000.0}}
+
+        def place_stop_loss(self, sym, side, qty, stop_price, client_label=None):
+            calls.append(f"sl:{side}:{stop_price}")
+            return {"order": {"order_id": "sl_1", "order_state": "untriggered", "trigger_price": stop_price}}
+
+        def edit_stop_loss_trigger(self, *args, **kwargs):
+            raise RuntimeError("Stop edit outcome is unknown (ExecutionGatewayBlocked); reconcile the existing order ID")
+
+        def cancel_order(self, oid):
+            calls.append(f"cancel:{oid}")
+            return {"order_state": "cancelled"}
+
+    partial: dict = {}
+    with pytest.raises(RuntimeError, match="ExecutionGatewayBlocked"):
+        execute_x01_live_cycle(
+            FailingEditClient(),
+            [{
+                "action_type": "ENTRY_BRACKET",
+                "client_order_id": "x01_88_edit",
+                "instrument_name": "ETH_USDC-PERPETUAL",
+                "side": "BUY",
+                "max_notional_usdc": "25",
+            }],
+            chaos_mode="NONE",
+            cycle_index=88,
+            exercise_path="TRAILING_EDIT",
+            _partial_out=partial,
+        )
+    assert "trailing_edit" in partial["native_scenarios_attempted"]
+    assert "mkt:SELL:True" in calls
+    assert "cancel:sl_1" in calls
