@@ -223,6 +223,7 @@ def resolve_open_a01_decisions(
     unresolved = store.fetchall("SELECT * FROM a01_shadow_decisions WHERE resolved = ?", (False if store.is_pg else 0,))
     if not unresolved:
         return 0
+    horizon_bars = int((spec_horizon := 20))
     stop_mult = float(f09_spec.get("exit_rule", {}).get("initial_stop_atr_mult", 2.0))
     resolved_cnt = 0
     for row in unresolved:
@@ -235,37 +236,42 @@ def resolve_open_a01_decisions(
         if fut.empty:
             continue
         fut_recs = fut[["open", "high", "low", "close"]].to_dict("records")
+        # Entry executes on the next closed 4H bar open (per pre-registered labeling rule)
+        entry_px = float(fut_recs[0].get("open") or row["entry_price"])
         y_win, y_tag = first_hit_1r_label(
             side=str(row["side"]),
-            entry=float(row["entry_price"]),
+            entry=entry_px,
             atr=float(row["atr"]),
             bars=fut_recs,
             stop_mult=stop_mult,
-            max_bars=120,
+            max_bars=horizon_bars,
             round_trip_cost_bps=21.0,
         )
         sim = simulate_trade(
             side=str(row["side"]),
-            entry=float(row["entry_price"]),
+            entry=entry_px,
             atr=float(row["atr"]),
             bars=fut_recs,
             spec=f09_spec,
-            max_bars=120,
+            max_bars=horizon_bars,
             round_trip_cost_bps=21.0,
         )
-        # Only mark resolved once a true terminal exit or 120-bar timeout occurred (never resolve while still open mid-trade!)
         bars_held = int(sim.get("bars_held") or 0)
         resolved_bar_ts = int(fut["timestamp_ms"].iloc[max(0, min(len(fut) - 1, bars_held - 1))]) if bars_held > 0 else bar_ts
-        if resolved_bar_ts <= bar_ts:
+        if resolved_bar_ts <= bar_ts or sim.get("r") is None:
             continue
-        if y_tag in {"TP_1R_FIRST", "SL_FIRST"} and sim.get("reason") in {"STOP", "TIME_STOP_OPEN"} and (sim.get("reason") == "STOP" or len(fut_recs) >= 120):
+        hit_stop = sim.get("reason") == "STOP"
+        hit_horizon = len(fut_recs) >= horizon_bars
+        if hit_stop or hit_horizon:
+            res_reason = "STOP" if hit_stop else f"TIME_STOP_{horizon_bars}BAR_CENSORED"
+            final_y = int(y_win) if y_tag in {"TP_1R_FIRST", "SL_FIRST"} else (1 if float(sim["r"]) > 0.0 else 0)
             store.execute(
                 """
                 UPDATE a01_shadow_decisions
                 SET resolved = ?, y_win = ?, realized_r = ?, resolved_reason = ?, resolved_bar_ts_ms = ?, resolved_at = ?
                 WHERE decision_id = ?
                 """,
-                (True if store.is_pg else 1, int(y_win), float(sim["r"]), str(sim["reason"]), resolved_bar_ts, float(now_ts), str(row["decision_id"])),
+                (True if store.is_pg else 1, final_y, float(sim["r"]), res_reason, resolved_bar_ts, float(now_ts), str(row["decision_id"])),
             )
             resolved_cnt += 1
     return resolved_cnt

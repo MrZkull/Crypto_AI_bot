@@ -413,9 +413,14 @@ def test_resample_1h_to_closed_4h_and_f09_isolation() -> None:
 def test_a01_pre_clock_invariants_spec_lock_pass_fallback_logs_leakage_and_canary(tmp_path: Path, monkeypatch) -> None:
     import a01_llm_shadow as mod
 
-    # 1. Spec lock succeeds cleanly on repo config and refuses tampering
+    # 1. Spec lock succeeds cleanly on repo config, verifies 3 blocking conditions, and refuses tampering
     cfg = mod.load_and_verify_a01_spec()
     assert cfg["spec_id"] == "A01_LLM_SHADOW_META_V1"
+    assert cfg["primary_hypothesis_arm"]["members"] == ["gemini_flash", "groq_gpt_oss"]
+    assert cfg["paired_statistic"]["weights"] == {"PASS": 1.0, "HALF": 0.5, "VETO": 0.0}
+    assert cfg["labeling_and_schedule"]["horizon_bars"] == 20
+    assert cfg["labeling_and_schedule"]["entry_price_rule"] == "NEXT_4H_BAR_OPEN"
+    assert cfg["labeling_and_schedule"]["projected_250_clusters_utc"] == "2027-06-05"
     bad_spec = tmp_path / "bad_a01.json"
     bad_spec.write_text(json.dumps({**cfg, "exclude_routers": False}), encoding="utf-8")
     with pytest.raises(RuntimeError, match="A01_SPEC_HASH_MISMATCH"):

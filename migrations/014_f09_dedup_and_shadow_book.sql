@@ -5,7 +5,7 @@ SELECT DISTINCT ON (account_id, instrument_name, bar_timestamp_ms)
     *
 FROM f09_forward_symbol_decisions
 WHERE bar_timestamp_ms IS NOT NULL
-ORDER BY account_id, instrument_name, bar_timestamp_ms, cycle_id DESC;
+ORDER BY account_id, instrument_name, bar_timestamp_ms, decision_id ASC;
 
 CREATE TABLE IF NOT EXISTS f09_funnel_shadow_book (
     record_id TEXT PRIMARY KEY,

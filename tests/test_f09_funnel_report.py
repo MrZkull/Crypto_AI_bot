@@ -101,9 +101,11 @@ def test_dedup_works_without_created_at_utc_column():
         _r(decision_id=1, cycle_id="f09c_a", instrument_name="BTC_USDC-PERPETUAL", bar_timestamp_ms=t0, decision="SKIP", reason_code="SKIP_NO_BREAKOUT"),
         _r(decision_id=2, cycle_id="f09c_b", instrument_name="BTC_USDC-PERPETUAL", bar_timestamp_ms=t0, mainnet_close=115.0, decision="SIGNAL_BUY", reason_code="DONCHIAN_BREAKOUT_REGIME_ALIGNED"),
     ]
-    from scripts.f09_funnel_report import deduplicate_decisions, diagnose_post_signal_blockers
+    from scripts.f09_funnel_report import deduplicate_decisions, diagnose_post_signal_blockers, measure_duplicate_disagreements
     ded = deduplicate_decisions(rows)
-    assert len(ded) == 1 and ded[0]["decision_id"] == 2 and ded[0]["decision"] == "SIGNAL_BUY"
+    assert len(ded) == 1 and ded[0]["decision_id"] == 1 and ded[0]["decision"] == "SKIP"
+    dis = measure_duplicate_disagreements(rows)
+    assert dis["duplicate_symbol_bars"] == 1 and dis["decision_disagreements"] == 1 and dis["disagreement_rate_pct"] == 100.0
 
     # Match real run_f09_testnet_live.py payload keys: planned_orders + daily_risk_guard
     sig_row = _r(cycle_id="c_live", symbol="NEARUSDT", instrument_name="NEAR_USDC-PERPETUAL", bar_timestamp_ms=t0, decision="SIGNAL_SELL", reason_code="DONCHIAN_BREAKOUT_REGIME_ALIGNED")
