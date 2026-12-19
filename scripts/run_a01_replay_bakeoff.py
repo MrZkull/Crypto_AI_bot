@@ -80,17 +80,24 @@ def first_hit_1r_label(
 
 
 def fetch_deribit_mainnet_4h_bars(symbol: str, *, start_ms: int, end_ms: int) -> pd.DataFrame:
-    """Best-effort public Deribit Mainnet 4H bar fetch to extend July-Dec 2026 history cleanly."""
+    """Fetch public Deribit Mainnet 1H bars ('resolution=60') and aggregate into closed 4H UTC bars."""
     import requests
 
-    inst = symbol[:-4] + "_USDC-PERPETUAL" if symbol.endswith("USDT") else symbol
+    try:
+        from deribit_client import SYMBOL_MAP
+        _mapped = SYMBOL_MAP.get(symbol)
+        inst = str(_mapped["instrument"]) if isinstance(_mapped, dict) and "instrument" in _mapped else (str(_mapped) if _mapped else (symbol[:-4] + "_USDC-PERPETUAL" if symbol.endswith("USDT") else symbol))
+    except Exception:
+        inst = symbol[:-4] + "_USDC-PERPETUAL" if symbol.endswith("USDT") else symbol
+
+    four_h_ms = 4 * 3600 * 1000
     resp = requests.get(
         "https://www.deribit.com/api/v2/public/get_tradingview_chart_data",
         params={
             "instrument_name": inst,
             "start_timestamp": int(start_ms),
             "end_timestamp": int(end_ms),
-            "resolution": "240",
+            "resolution": "60",
         },
         timeout=20,
     )
@@ -99,15 +106,35 @@ def fetch_deribit_mainnet_4h_bars(symbol: str, *, start_ms: int, end_ms: int) ->
     if res.get("status") != "ok":
         return pd.DataFrame()
     ticks = res.get("ticks") or []
-    df = pd.DataFrame({
-        "timestamp_ms": ticks,
-        "open": res.get("open") or [],
-        "high": res.get("high") or [],
-        "low": res.get("low") or [],
-        "close": res.get("close") or [],
-        "volume": res.get("volume") or [],
-    })
-    return df.sort_values("timestamp_ms").drop_duplicates("timestamp_ms").reset_index(drop=True)
+    if not ticks:
+        return pd.DataFrame()
+    df_1h = pd.DataFrame({
+        "timestamp_ms": [int(t) for t in ticks],
+        "open": [float(x) for x in (res.get("open") or [])],
+        "high": [float(x) for x in (res.get("high") or [])],
+        "low": [float(x) for x in (res.get("low") or [])],
+        "close": [float(x) for x in (res.get("close") or [])],
+        "volume": [float(x) for x in (res.get("volume") or [])],
+    }).sort_values("timestamp_ms").drop_duplicates("timestamp_ms", keep="last")
+    df_1h["bar_4h_ms"] = (df_1h["timestamp_ms"] // four_h_ms) * four_h_ms
+    df_4h = (
+        df_1h.groupby("bar_4h_ms", as_index=False, sort=True)
+        .agg(
+            open=("open", "first"),
+            high=("high", "max"),
+            low=("low", "min"),
+            close=("close", "last"),
+            volume=("volume", "sum"),
+            bar_count=("timestamp_ms", "count"),
+        )
+    )
+    df_4h = df_4h[(df_4h["bar_count"] == 4) & ((df_4h["bar_4h_ms"] + four_h_ms) <= int(end_ms))].copy()
+    if df_4h.empty:
+        return pd.DataFrame()
+    df_4h = df_4h.rename(columns={"bar_4h_ms": "timestamp_ms"})[
+        ["timestamp_ms", "open", "high", "low", "close", "volume"]
+    ]
+    return df_4h.sort_values("timestamp_ms").reset_index(drop=True)
 
 
 def extract_raw_breakout_candidates(
