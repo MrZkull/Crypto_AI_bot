@@ -5,12 +5,54 @@
   "prompt_version": "a01_meta_v1.0.0",
   "prompt_hash": "11adb747656ebff8d7d57c8c899626b37272d5b9be0c8a29b8450b3f9a605604",
   "exclude_routers": true,
+  "primary_hypothesis_arm": {
+    "arm_id": "ENSEMBLE_2FAM_GEMINI_FLASH_PLUS_GROQ_GPT_OSS",
+    "members": ["gemini_flash", "groq_gpt_oss"],
+    "combination_rule": "equal_weight_mean_p_win",
+    "action_thresholds": {
+      "veto_below": 0.42,
+      "half_below": 0.52,
+      "pass_gte": 0.52
+    },
+    "exploratory_only_models": [
+      "gemini_flash_lite",
+      "groq_qwen3",
+      "openrouter_nemotron_free",
+      "openrouter_glm_free",
+      "openrouter_gemma_free",
+      "logistic_baseline"
+    ]
+  },
+  "paired_statistic": {
+    "formula": "(weight - 1.0) * R_realized_or_20bar_censored",
+    "weights": {
+      "PASS": 1.0,
+      "HALF": 0.5,
+      "VETO": 0.0
+    },
+    "cluster_unit": "4h_bar_timestamp_ms",
+    "cluster_aggregation": "within_bar_mean",
+    "test": "one_sample_two_sided_z_on_cluster_means",
+    "null_hypothesis": "mean(cluster_delta_r) == 0.0"
+  },
+  "labeling_and_schedule": {
+    "candidate_set": "ALL_RAW_4H_DONCHIAN_BREAKOUTS_26_MAINNET_PAIRS",
+    "entry_price_rule": "NEXT_4H_BAR_OPEN",
+    "horizon_bars": 20,
+    "horizon_hours": 80,
+    "open_trade_censoring_rule": "EXIT_STOP_IF_TRIGGERED_ELSE_MARK_TO_MARKET_AT_BAR_20_CLOSE_LESS_21BPS",
+    "clock_start_utc": "2026-12-20",
+    "estimated_cluster_rate_per_day": 1.5,
+    "projected_250_clusters_utc": "2027-06-05",
+    "projected_range_utc": ["2027-04-20", "2027-08-25"]
+  },
   "pinned_models": [
     {
       "model_key": "gemini_flash",
       "provider": "gemini",
       "model_id": "gemini-2.5-flash",
       "family": "google_gemini",
+      "role": "PRIMARY_MEMBER",
       "cutoff_pre_2026_07_01": true,
       "forward_only": false,
       "vendor_cutoff_doc": "Google Gemini 2.5 GA mid-2025 (< 2026-07-01)"
@@ -20,6 +62,7 @@
       "provider": "gemini",
       "model_id": "gemini-3.5-flash-lite",
       "family": "google_gemini",
+      "role": "EXPLORATORY_ONLY",
       "cutoff_pre_2026_07_01": false,
       "forward_only": true,
       "vendor_cutoff_doc": "Unverified pre-2026-07-01 cutoff -> forward-only"
@@ -29,6 +72,7 @@
       "provider": "groq",
       "model_id": "qwen/qwen3.8-27b",
       "family": "alibaba_qwen",
+      "role": "EXPLORATORY_ONLY",
       "cutoff_pre_2026_07_01": false,
       "forward_only": true,
       "vendor_cutoff_doc": "Unverified pre-2026-07-01 cutoff -> forward-only"
@@ -38,6 +82,7 @@
       "provider": "groq",
       "model_id": "openai/gpt-oss-120b",
       "family": "open_weight_gpt_oss",
+      "role": "PRIMARY_MEMBER",
       "cutoff_pre_2026_07_01": true,
       "forward_only": false,
       "vendor_cutoff_doc": "OpenAI gpt-oss-120b released Aug 2025 (< 2026-07-01)"
@@ -47,6 +92,7 @@
       "provider": "openrouter",
       "model_id": "nvidia/nemotron-3-ultra-550b-a55b:free",
       "family": "nvidia_nemotron",
+      "role": "EXPLORATORY_ONLY",
       "cutoff_pre_2026_07_01": false,
       "forward_only": true,
       "vendor_cutoff_doc": "Forward-only :free pinned slug"
@@ -56,6 +102,7 @@
       "provider": "openrouter",
       "model_id": "z-ai/glm-5.3:free",
       "family": "zai_glm",
+      "role": "EXPLORATORY_ONLY",
       "cutoff_pre_2026_07_01": false,
       "forward_only": true,
       "vendor_cutoff_doc": "Forward-only :free pinned slug"
@@ -65,6 +112,7 @@
       "provider": "openrouter",
       "model_id": "google/gemma-4-31b-it:free",
       "family": "google_gemma",
+      "role": "EXPLORATORY_ONLY",
       "cutoff_pre_2026_07_01": false,
       "forward_only": true,
       "vendor_cutoff_doc": "Forward-only :free pinned slug"
@@ -91,7 +139,7 @@
     "daily_call_cap": 150,
     "cost_cap_usd": 0.0,
     "kill_switch_env": "A01_KILL_SWITCH",
-    "horizon_bars": 120,
+    "horizon_bars": 20,
     "bar_ms": 14400000,
     "clean_trades_view": "a01_clean_trades_view",
     "canary_model_change_action": "HALT_AND_RESTART_CLOCK",

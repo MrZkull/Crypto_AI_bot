@@ -49,7 +49,7 @@ def compute_a01_prompt_hash() -> str:
 
 
 A01_PROMPT_HASH = compute_a01_prompt_hash()
-PINNED_A01_SPEC_HASH = "18f2277fa29bc3cc55b736c4856ac31bb7ecdcbf0537f47d9ed935d90ce2efa5"
+PINNED_A01_SPEC_HASH = "6a292a953fcc17fc83f556aec936061566a7677ab96fa2a7133f03d799d83914"
 
 
 def compute_a01_spec_hash(spec: Mapping[str, Any]) -> str:

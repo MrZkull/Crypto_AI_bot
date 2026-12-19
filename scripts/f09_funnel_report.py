@@ -45,10 +45,11 @@ def infer_max_fz(rows: Iterable[Mapping[str, Any]]) -> float | None:
     return None
 
 
-def deduplicate_decisions(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """De-duplicate logged symbol-decisions by (instrument_name/symbol, bar_timestamp_ms), keeping latest row."""
+def deduplicate_decisions(rows: Sequence[Mapping[str, Any]], *, keep: str = "earliest") -> list[dict[str, Any]]:
+    """De-duplicate logged symbol-decisions by (instrument_name/symbol, bar_timestamp_ms), keeping earliest row by default."""
     seen: dict[tuple[str, int], dict[str, Any]] = {}
     passthrough: list[dict[str, Any]] = []
+    keep_earliest = str(keep).lower() != "latest"
     for r in rows:
         item = dict(r)
         inst = str(item.get("instrument_name") or item.get("symbol") or "").strip()
@@ -63,10 +64,41 @@ def deduplicate_decisions(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, A
         prev = seen.get(key)
         cur_ord = (str(item.get("created_at_utc") or ""), int(item.get("decision_id") or 0), str(item.get("cycle_id") or ""))
         prev_ord = (str(prev.get("created_at_utc") or ""), int(prev.get("decision_id") or 0), str(prev.get("cycle_id") or "")) if prev is not None else ()
-        if prev is None or cur_ord >= prev_ord:
+        if prev is None or (cur_ord < prev_ord if keep_earliest else cur_ord >= prev_ord):
             seen[key] = item
     out = sorted(seen.values(), key=lambda x: (int(x.get("bar_timestamp_ms") or 0), str(x.get("symbol") or "")))
     return out + passthrough
+
+
+def measure_duplicate_disagreements(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Count how often duplicate evaluations of the same closed (instrument, bar) disagree on decision/reason."""
+    by_key: dict[tuple[str, int], list[Mapping[str, Any]]] = {}
+    for r in rows:
+        inst = str(r.get("instrument_name") or r.get("symbol") or "").strip()
+        try:
+            bts = int(r.get("bar_timestamp_ms") or 0)
+        except (TypeError, ValueError):
+            bts = 0
+        if inst and bts > 0:
+            by_key.setdefault((inst, bts), []).append(r)
+
+    dup_keys = 0
+    dec_disagreements = 0
+    rc_disagreements = 0
+    for key, grp in by_key.items():
+        if len(grp) < 2:
+            continue
+        dup_keys += 1
+        if len({str(g.get("decision") or "") for g in grp}) > 1:
+            dec_disagreements += 1
+        if len({str(g.get("reason_code") or "") for g in grp}) > 1:
+            rc_disagreements += 1
+    return {
+        "duplicate_symbol_bars": dup_keys,
+        "decision_disagreements": dec_disagreements,
+        "reason_code_disagreements": rc_disagreements,
+        "disagreement_rate_pct": round(100.0 * dec_disagreements / dup_keys, 2) if dup_keys else 0.0,
+    }
 
 
 def diagnose_post_signal_blockers(
@@ -530,11 +562,13 @@ def main() -> int:
             raw_rows = list(csv.DictReader(fh))
     else:
         raw_rows, cycles_by_id = _load_db(a.days, a.account_id, a.dsn_env)
-    rows = deduplicate_decisions(raw_rows)
+    rows = deduplicate_decisions(raw_rows, keep="earliest")
+    dup_disagree = measure_duplicate_disagreements(raw_rows)
     funnel = compute_funnel(rows, max_fz=a.max_fz, dedup=False)
     funnel["raw_rows"] = len(raw_rows)
     funnel["unique_rows"] = len(rows)
     funnel["duplicate_rows_removed"] = len(raw_rows) - len(rows)
+    funnel["duplicate_disagreements"] = dup_disagree
     post_sig = diagnose_post_signal_blockers(rows, cycles_by_id)
     baseline_streak = verify_daily_risk_baseline_streak(cycles_by_id)
     cf_outcomes: list[dict[str, Any]] = []
@@ -569,7 +603,7 @@ def main() -> int:
         print(json.dumps(out, indent=2, default=str))
         return 0
     s = funnel["stages"]
-    print(f"\nF09 funnel (DE-DUPLICATED), last {a.days:g} days  ({len(rows)} unique symbol-bars from {len(raw_rows)} raw rows; {funnel['duplicate_rows_removed']} dupes dropped)")
+    print(f"\nF09 funnel (DE-DUPLICATED keep=earliest), last {a.days:g} days  ({len(rows)} unique symbol-bars from {len(raw_rows)} raw rows; {funnel['duplicate_rows_removed']} dupes dropped; decision_disagreements={dup_disagree['decision_disagreements']}/{dup_disagree['duplicate_symbol_bars']})")
     for k in ("eligible", "raw_breakout", "after_coin_ema", "after_btc_regime", "signals"):
         print(f"  {k:<22}{s.get(k, 0):>7}")
     print(f"  logged SIGNAL_* rows  {funnel['logged_signals']:>7}   (should equal 'signals' unless the spec/threshold differs)")
