@@ -46,11 +46,11 @@ def verify_all_free_apis() -> dict[str, Any]:
     }
 
     catalogs: dict[str, list[str]] = {}
-    for prov in ("groq", "openrouter"):
+    for prov in ("gemini", "groq", "openrouter"):
         try:
             catalogs[prov] = fetch_provider_free_model_ids(prov)[:25]
         except Exception as exc:
-            catalogs[prov] = [f"ERROR:{type(exc).__name__}:{exc}"]
+            catalogs[prov] = [f"ERROR:{type(exc).__name__}:{str(exc)[:140]}"]
 
     models = available_free_models(DEFAULT_FREE_MODEL_REGISTRY)
     results: list[dict[str, Any]] = []

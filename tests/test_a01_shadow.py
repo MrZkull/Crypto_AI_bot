@@ -294,3 +294,34 @@ def test_dashboard_a01_shadow_endpoint_reads_isolated_payload(tmp_path: Path, mo
     assert "open_shadow_trades" in rep
     assert "model_stats" in rep
     assert "decisions" in rep
+
+
+def test_parse_strips_think_tags_and_429_retries(monkeypatch) -> None:
+    import a01_llm_shadow as mod
+
+    parsed = mod.parse_a01_llm_response('<think>reasoning step</think>\n{"p_win": 0.62, "action": "PASS", "reason_code": "OK"}')
+    assert parsed["p_win"] == 0.62
+    assert parsed["action"] == "PASS"
+
+    attempts = {"n": 0}
+
+    class _Resp:
+        def __init__(self, code, payload, text=""):
+            self.status_code = code
+            self._p = payload
+            self.text = text
+            self.headers = {"Retry-After": "0.01"}
+
+        def json(self):
+            return self._p
+
+    def _fake_post(url, headers=None, json=None, timeout=25.0):
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            return _Resp(429, {}, "rate_limited")
+        return _Resp(200, {"ok": True})
+
+    monkeypatch.setattr(mod.requests, "post", _fake_post)
+    monkeypatch.setattr(mod.time, "sleep", lambda s: None)
+    assert mod._post_with_free_retry("https://example.com?key=secret123", headers=None, body={}, timeout=5.0) == {"ok": True}
+    assert attempts["n"] == 2

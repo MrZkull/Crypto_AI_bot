@@ -133,6 +133,23 @@ def available_free_models(
 def fetch_provider_free_model_ids(provider: str, *, api_key: str = "", timeout: float = 12.0) -> list[str]:
     """Query live active free-tier model IDs from Groq or OpenRouter so rotated slugs resolve cleanly."""
     p = str(provider).strip().lower()
+    if p == "gemini":
+        key = (api_key or os.getenv("GEMINI_API_KEY") or "").strip()
+        if not key:
+            return []
+        resp = requests.get(
+            f"https://generativelanguage.googleapis.com/v1beta/models?key={requests.utils.quote(key)}",
+            timeout=timeout,
+        )
+        resp.raise_for_status()
+        data = resp.json().get("models") or []
+        return [
+            str(m["name"]).replace("models/", "")
+            for m in data
+            if isinstance(m, Mapping)
+            and m.get("name")
+            and "generateContent" in (m.get("supportedGenerationMethods") or [])
+        ]
     if p == "groq":
         key = (api_key or os.getenv("GROQ_API_KEY") or "").strip()
         if not key:
@@ -217,6 +234,7 @@ def parse_a01_llm_response(raw_text: str) -> dict[str, Any]:
     text = str(raw_text or "").strip()
     if not text:
         raise ValueError("Empty LLM response")
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL | re.IGNORECASE).strip()
     if "```" in text:
         parts = text.split("```")
         for p in parts:
@@ -250,6 +268,32 @@ def parse_a01_llm_response(raw_text: str) -> dict[str, Any]:
     }
 
 
+def _post_with_free_retry(
+    url: str,
+    *,
+    headers: Mapping[str, str] | None,
+    body: Mapping[str, Any],
+    timeout: float,
+    max_retries: int = 2,
+) -> dict[str, Any]:
+    """POST JSON with bounded 429/503 backoff and redacted error context (never leaks URL query keys)."""
+    last_exc: Exception | None = None
+    for attempt in range(max_retries + 1):
+        resp = requests.post(url, headers=headers, json=body, timeout=timeout)
+        if resp.status_code in {429, 503} and attempt < max_retries:
+            wait_s = min(8.0, float(resp.headers.get("Retry-After") or (2.0 * (attempt + 1))))
+            time.sleep(max(0.5, wait_s))
+            continue
+        if resp.status_code >= 400:
+            snippet = re.sub(r"key=[^&\s]+", "key=REDACTED", str(resp.text or "")[:220])
+            err = requests.HTTPError(f"HTTP {resp.status_code}: {snippet}", response=resp)
+            last_exc = err
+            raise err
+        return resp.json()
+    assert last_exc is not None
+    raise last_exc
+
+
 def call_free_llm_model(
     spec: ModelSpec,
     blinded_packet: Mapping[str, Any],
@@ -281,13 +325,11 @@ def call_free_llm_model(
             "contents": [{"role": "user", "parts": [{"text": user_content}]}],
             "generationConfig": {
                 "temperature": 0.0,
-                "maxOutputTokens": 256,
+                "maxOutputTokens": 1024,
                 "responseMimeType": "application/json",
             },
         }
-        resp = requests.post(url, json=body, timeout=timeout)
-        resp.raise_for_status()
-        raw = resp.json()
+        raw = _post_with_free_retry(url, headers=None, body=body, timeout=timeout)
         raw_text = raw["candidates"][0]["content"]["parts"][0]["text"]
     elif spec.provider in {"groq", "openrouter"}:
         endpoint = (
@@ -301,15 +343,13 @@ def call_free_llm_model(
         body = {
             "model": spec.model_id,
             "temperature": 0.0,
-            "max_tokens": 256,
+            "max_tokens": 1024,
             "messages": [
                 {"role": "system", "content": A01_SYSTEM_PROMPT},
                 {"role": "user", "content": user_content},
             ],
         }
-        resp = requests.post(endpoint, headers=headers, json=body, timeout=timeout)
-        resp.raise_for_status()
-        raw = resp.json()
+        raw = _post_with_free_retry(endpoint, headers=headers, body=body, timeout=timeout)
         raw_text = raw["choices"][0]["message"]["content"]
     else:
         raise ValueError(f"Unsupported provider: {spec.provider}")
