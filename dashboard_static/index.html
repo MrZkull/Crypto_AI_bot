@@ -2355,14 +2355,18 @@ async function fetchA01Telemetry() {
   setText('a01-source-sub', rep.source || 'awaiting A01 runs');
   setText('a01-open-cnt', String(openList.length));
   setText('a01-res-cnt', String(resList.length));
-  const validBriers = ms.map(x => x.brier_score).filter(x => x != null);
-  setText('a01-best-brier', validBriers.length ? Math.min(...validBriers).toFixed(4) : '—');
+  const validBriers = rep.efficacy_blinded ? [] : ms.map(x => x.brier_score).filter(x => x != null);
+  setText('a01-best-brier', rep.efficacy_blinded ? `${rep.effective_clusters ?? 0}/125` : (validBriers.length ? Math.min(...validBriers).toFixed(4) : '—'));
 
   const mt = document.getElementById('a01ModelsTable');
   if (mt) {
-    mt.innerHTML = ms.length ? ms.map(m =>
-      `<div style="padding:6px 0;border-bottom:1px solid var(--border);"><b>${paperEsc(m.model_key)}</b> (${paperEsc(m.family)}) · evals=${m.total} · open=${m.open} · resolved=${m.resolved} · PASS=${m.pass_cnt} HALF=${m.half_cnt} VETO=${m.veto_cnt} · Brier=${m.brier_score ?? '—'} · NetAccR=${m.net_accepted_r}</div>`
-    ).join('') : 'No forward A01 shadow decisions yet (schedule runs 20 */4 * * * on main).';
+    mt.innerHTML = ms.length ? ms.map(m => {
+      const effStr = rep.efficacy_blinded
+        ? 'Efficacy=BLINDED (<125 clusters)'
+        : `Brier=${m.brier_score ?? '—'} · NetAccR=${m.net_accepted_r}`;
+      const retModel = Array.isArray(m.returned_models) && m.returned_models.length ? m.returned_models.join(',') : '—';
+      return `<div style="padding:6px 0;border-bottom:1px solid var(--border);"><b>${paperEsc(m.model_key)}</b> (${paperEsc(m.family)}) · evals=${m.total} · open=${m.open} · resolved=${m.resolved} · ParseFail=${m.parse_failure_pct ?? 0}% · Throttled=${m.throttled_calls ?? 0} · Lat=${m.avg_latency_ms ?? '—'}ms · Cost=$${Number(m.cost_usd || 0).toFixed(2)} · Returned=<code>${paperEsc(retModel)}</code> · ${effStr}</div>`;
+    }).join('') : 'No forward A01 shadow decisions yet (schedule runs 20 */4 * * * on main).';
   }
 
   const oc = document.getElementById('a01OpenCards');

@@ -49,7 +49,7 @@ def compute_a01_prompt_hash() -> str:
 
 
 A01_PROMPT_HASH = compute_a01_prompt_hash()
-PINNED_A01_SPEC_HASH = "6a292a953fcc17fc83f556aec936061566a7677ab96fa2a7133f03d799d83914"
+PINNED_A01_SPEC_HASH = "a2f7fbe1245a84a6bec55e0e2ddf015f4a8c8be747bf338bc8cf4e10bff74bf1"
 
 
 def compute_a01_spec_hash(spec: Mapping[str, Any]) -> str:
@@ -93,10 +93,10 @@ DEFAULT_FREE_MODEL_REGISTRY: tuple[ModelSpec, ...] = (
     ModelSpec(
         model_key="gemini_flash",
         provider="gemini",
-        model_id="gemini-2.5-flash",
+        model_id="gemini-3.5-flash",
         family="google_gemini",
         env_key="GEMINI_API_KEY",
-        cutoff_pre_2026_07_01=True,
+        cutoff_pre_2026_07_01=False,
     ),
     ModelSpec(
         model_key="gemini_flash_lite",

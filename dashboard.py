@@ -2943,6 +2943,7 @@ def _query_a01_readonly() -> dict:
     sslmode = os.getenv("EXECUTION_LEDGER_SSLMODE", "verify-full").strip().lower()
     rows: list[dict[str, Any]] = []
     cycles: list[dict[str, Any]] = []
+    a01_call_rows: list[dict[str, Any]] = []
     try:
         if a01_dsn:
             import psycopg
@@ -2972,6 +2973,10 @@ def _query_a01_readonly() -> dict:
                     cycles = [dict(r) for r in cur.fetchall()]
                     cur.execute("SELECT * FROM a01_shadow_decisions ORDER BY created_at DESC LIMIT 250")
                     rows = [dict(r) for r in cur.fetchall()]
+                    cur.execute("SELECT to_regclass('public.a01_call_logs') AS cl_reg")
+                    if (cur.fetchone() or {}).get("cl_reg"):
+                        cur.execute("SELECT model_key, returned_model, latency_ms, throttled, parse_failed, cost_usd FROM a01_call_logs ORDER BY created_at DESC LIMIT 1000")
+                        a01_call_rows = [dict(r) for r in cur.fetchall()]
             out["source"] = "A01_NEON_POSTGRES"
             out["ok"] = True
         else:
@@ -2982,6 +2987,9 @@ def _query_a01_readonly() -> dict:
                     conn.row_factory = sqlite3.Row
                     cycles = [dict(r) for r in conn.execute("SELECT * FROM a01_shadow_cycles ORDER BY created_at DESC LIMIT 20").fetchall()]
                     rows = [dict(r) for r in conn.execute("SELECT * FROM a01_shadow_decisions ORDER BY created_at DESC LIMIT 250").fetchall()]
+                    has_cl = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='a01_call_logs'").fetchone()
+                    if has_cl:
+                        a01_call_rows = [dict(r) for r in conn.execute("SELECT model_key, returned_model, latency_ms, throttled, parse_failed, cost_usd FROM a01_call_logs ORDER BY created_at DESC LIMIT 1000").fetchall()]
                 out["source"] = "LOCAL_SQLITE"
                 out["ok"] = True
             elif out["weekly_report_md"] or out["replay_summary"]:
@@ -3082,12 +3090,53 @@ def _query_a01_readonly() -> dict:
             ms["open"] += 1
             out["open_shadow_trades"].append(item)
 
+    call_meta: dict[str, dict[str, Any]] = {}
+    for cl in a01_call_rows:
+        mk = str(cl.get("model_key") or "unknown")
+        cm = call_meta.setdefault(mk, {"calls": 0, "throttled": 0, "parse_failed": 0, "latencies": [], "returned_models": set(), "cost_usd": 0.0})
+        cm["calls"] += 1
+        cm["throttled"] += 1 if cl.get("throttled") else 0
+        cm["parse_failed"] += 1 if cl.get("parse_failed") else 0
+        if cl.get("latency_ms") is not None:
+            cm["latencies"].append(float(cl["latency_ms"]))
+        if cl.get("returned_model"):
+            cm["returned_models"].add(str(cl["returned_model"]))
+        cm["cost_usd"] += float(cl.get("cost_usd") or 0.0)
+
+    resolved_clusters = len({int(r.get("bar_ts_ms") or 0) for r in rows if r.get("resolved") and r.get("bar_ts_ms")})
+    efficacy_blinded = resolved_clusters < 125
+    out["effective_clusters"] = resolved_clusters
+    out["interim_target_clusters"] = 125
+    out["final_target_clusters"] = 250
+    out["efficacy_blinded"] = efficacy_blinded
+
     for ms in mstats.values():
+        mk = ms["model_key"]
         bn = ms.pop("brier_n")
         sb = ms.pop("sum_brier")
-        ms["brier_score"] = round(sb / bn, 4) if bn else None
-        ms["net_accepted_r"] = round(ms.pop("sum_r"), 3)
+        sr = ms.pop("sum_r")
+        cm = call_meta.get(mk, {})
+        n_c = int(cm.get("calls") or 0)
+        ms["parse_failure_pct"] = round(100.0 * int(cm.get("parse_failed") or 0) / n_c, 2) if n_c else 0.0
+        ms["throttled_calls"] = int(cm.get("throttled") or 0)
+        lats = cm.get("latencies") or []
+        ms["avg_latency_ms"] = round(sum(lats) / len(lats), 1) if lats else None
+        ms["cost_usd"] = round(float(cm.get("cost_usd") or 0.0), 4)
+        ms["returned_models"] = sorted(cm.get("returned_models") or [])
+        if efficacy_blinded:
+            # Mentor operating rule: hide cumulative R / Brier until OBF interim look (N=125 clusters)
+            ms["brier_score"] = None
+            ms["net_accepted_r"] = None
+        else:
+            ms["brier_score"] = round(sb / bn, 4) if bn else None
+            ms["net_accepted_r"] = round(sr, 3)
         out["model_stats"].append(ms)
+
+    if efficacy_blinded:
+        for item in out["resolved_history"]:
+            item["y_win"] = None
+            item["realized_r"] = None
+            item["resolved_reason"] = "PRE_INTERIM_BLINDED (<125 clusters)"
     out["cycles"] = cycles
     return out
 

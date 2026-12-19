@@ -183,14 +183,18 @@ def diagnose_post_signal_blockers(
 
     n_sig = len(signal_rows)
     conv_pct = round(100.0 * executed_total / n_sig, 2) if n_sig else None
-    infra_prefixes = ("DAILY_RISK_BLOCKED", "STALE", "SCHEDULER_GAP", "LEDGER_", "MISSED_ENTRY_WINDOW")
+    infra_prefixes = ("DAILY_RISK_BLOCKED", "STALE", "SCHEDULER_GAP", "LEDGER_")
     infra_rows = [
         r for r in signal_rows if str(r.get("post_signal_blocker") or "").startswith(infra_prefixes)
+    ]
+    window_rows = [
+        r for r in signal_rows if str(r.get("post_signal_blocker") or "") == "MISSED_ENTRY_WINDOW"
     ]
     return {
         "signals_total": n_sig,
         "signals_executed": executed_total,
         "signals_blocked_by_infra": len(infra_rows),
+        "signals_missed_entry_window": len(window_rows),
         "infra_blockers": dict(Counter(r["post_signal_blocker"] for r in infra_rows).most_common()),
         "conversion_rate_pct": conv_pct,
         "conversion_target_pct": conversion_target_pct,
@@ -504,8 +508,12 @@ def summarize_counterfactual_clusters_and_portfolio_cap(
     active: list[dict[str, Any]] = []  # {exit_ms, side, sector}
     capped_outcomes: list[float] = []
     rejected_by_cap: dict[str, int] = {}
+    excluded_window = 0
 
     for o in sorted(outcomes, key=lambda x: (int(x.get("bar_timestamp_ms") or 0), str(x.get("symbol") or ""))):
+        if str(o.get("post_signal_blocker") or o.get("reason_code") or "") == "MISSED_ENTRY_WINDOW":
+            excluded_window += 1
+            continue
         r_v = _f(o.get("counterfactual_r"))
         if r_v is None:
             continue
@@ -536,6 +544,7 @@ def summarize_counterfactual_clusters_and_portfolio_cap(
     cluster_means = [sum(v) / len(v) for v in by_cluster.values() if v]
     return {
         "n_clusters": len(cluster_means),
+        "excluded_missed_entry_window": excluded_window,
         "per_cluster_mean_r": round(sum(cluster_means) / len(cluster_means), 4) if cluster_means else None,
         "per_cluster_total_r": round(sum(cluster_means), 4) if cluster_means else 0.0,
         "portfolio_capped_n": len(capped_outcomes),
@@ -607,7 +616,7 @@ def main() -> int:
     for k in ("eligible", "raw_breakout", "after_coin_ema", "after_btc_regime", "signals"):
         print(f"  {k:<22}{s.get(k, 0):>7}")
     print(f"  logged SIGNAL_* rows  {funnel['logged_signals']:>7}   (should equal 'signals' unless the spec/threshold differs)")
-    print(f"\nPost-Signal Conversion: {post_sig['signals_executed']} / {post_sig['signals_total']} executed ({post_sig['conversion_rate_pct']}%; target >= {post_sig['conversion_target_pct']}%) | signals_blocked_by_infra={post_sig['signals_blocked_by_infra']}")
+    print(f"\nPost-Signal Conversion: {post_sig['signals_executed']} / {post_sig['signals_total']} executed ({post_sig['conversion_rate_pct']}%; target >= {post_sig['conversion_target_pct']}%) | signals_blocked_by_infra={post_sig['signals_blocked_by_infra']} | missed_entry_window={post_sig['signals_missed_entry_window']}")
     if post_sig["signals_blocked_by_infra"] > 0:
         print(f"  [INFRA_ALERT] {post_sig['signals_blocked_by_infra']} aligned signal(s) blocked by infrastructure gate: {post_sig['infra_blockers']}")
     print(f"  Daily-Risk Clean Baseline Streak: {baseline_streak['trailing_clean_days']} / {baseline_streak['min_required_days']} days (meets_5d={baseline_streak['meets_criterion']})")

@@ -374,33 +374,40 @@ def generate_weekly_markdown_report(store: A01ShadowStore) -> str:
         st["parse_failed"] += 1 if cl.get("parse_failed") else 0
 
     clean_clusters = len({int(r["bar_ts_ms"]) for r in clean_rows if r.get("bar_ts_ms") is not None})
+    efficacy_blinded = clean_clusters < 125
     lines = [
         "# A01 Forward Shadow Weekly Summary (Zero Orders / Real Mainnet Telemetry)",
         "",
         f"- **Generated (UTC):** `{datetime.now(timezone.utc).isoformat()}`",
         f"- **Prompt Hash:** `{A01_PROMPT_HASH}`",
-        f"- **Clean Resolved View (`a01_clean_trades_view`):** `{len(clean_rows)}` rows across **`{clean_clusters}`** effective bar clusters (Interim O'Brien-Fleming look at `125` clusters [`|z| >= 2.96`]; Target `250` clusters; non-rejection = `INCONCLUSIVE`)",
+        f"- **Effective Bar Clusters (`a01_clean_trades_view`):** `{clean_clusters} / 125` interim (`250` target; `{len(clean_rows)}` total resolved rows; non-rejection = `INCONCLUSIVE`)",
+        f"- **Pre-Interim Operational Mode:** `{'BLINDED_OPS_ONLY (efficacy hidden until N=125 clusters)' if efficacy_blinded else 'INTERIM_UNBLINDED'}`",
         "",
-        "| Model | Family | Total | Clean Resolved | ParseFail% | Throttled | Brier | BSS vs Logistic | ECE | Accepted R | Vetoed R | Delta R |",
-        "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Model | Family | Total | Clean Resolved | ParseFail% | Throttled | Avg Latency | Cost | Brier | BSS vs Logistic | ECE | Accepted R | Vetoed R | Delta R |",
+        "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
+    call_lat: dict[str, list[float]] = {}
+    for cl in store.fetchall("SELECT model_key, latency_ms FROM a01_call_logs"):
+        call_lat.setdefault(str(cl["model_key"]), []).append(float(cl.get("latency_ms") or 0.0))
     base_rows = by_model_clean.get("logistic_baseline") or []
     base_bs = compute_brier_score([int(r["y_win"]) for r in base_rows], [float(r["p_win"]) for r in base_rows]) if base_rows else float("nan")
     for mkey in sorted(total_counts):
         res_rows = by_model_clean.get(mkey) or []
         cs = call_stats.get(mkey, {"calls": 0, "throttled": 0, "parse_failed": 0})
         pf_pct = f"{(100.0 * cs['parse_failed'] / cs['calls']):.1f}%" if cs["calls"] else "0.0%"
+        lats = call_lat.get(mkey) or []
+        avg_lat = f"{(sum(lats) / len(lats)):.0f}ms" if lats else "—"
         fam = fam_by_model.get(mkey, "")
         tot_n = total_counts[mkey]
-        if res_rows and math.isfinite(base_bs):
+        if (not efficacy_blinded) and res_rows and math.isfinite(base_bs):
             sc = score_replay_predictions(res_rows, res_rows, baseline_brier=base_bs)
             lines.append(
-                f"| `{mkey}` | `{fam}` | {tot_n} | {len(res_rows)} | {pf_pct} | {cs['throttled']} | "
+                f"| `{mkey}` | `{fam}` | {tot_n} | {len(res_rows)} | {pf_pct} | {cs['throttled']} | {avg_lat} | $0.00 | "
                 f"{sc['brier_score']} | {sc['brier_skill_vs_logistic']} | {sc['ece']} | "
                 f"{sc['paired_accepted_mean_r']} | {sc['paired_vetoed_mean_r']} | {sc['paired_delta_mean_r']} |"
             )
         else:
-            lines.append(f"| `{mkey}` | `{fam}` | {tot_n} | {len(res_rows)} | {pf_pct} | {cs['throttled']} | - | - | - | - | - | - |")
+            lines.append(f"| `{mkey}` | `{fam}` | {tot_n} | {len(res_rows)} | {pf_pct} | {cs['throttled']} | {avg_lat} | $0.00 | BLINDED | BLINDED | BLINDED | BLINDED | BLINDED | BLINDED |")
     return "\n".join(lines) + "\n"
 
 
@@ -521,6 +528,27 @@ def run_a01_shadow_cycle(
                     ),
                 )
             preds.append((spec.model_key, spec.family, spec.cutoff_pre_2026_07_01, out))
+
+        # Primary Hypothesis Arm: equal-weight 2-family ensemble (gemini_flash_lite + groq_gpt_oss)
+        by_mk = {mk: p for mk, _, _, p in preds}
+        if "gemini_flash_lite" in by_mk and "groq_gpt_oss" in by_mk:
+            p_gem = 0.50 if by_mk["gemini_flash_lite"].get("parse_failed") else float(by_mk["gemini_flash_lite"]["p_win"])
+            p_groq = 0.50 if by_mk["groq_gpt_oss"].get("parse_failed") else float(by_mk["groq_gpt_oss"]["p_win"])
+            p_ens = round(0.5 * (p_gem + p_groq), 4)
+            ens_act = "VETO" if p_ens < 0.42 else ("HALF" if p_ens < 0.50 else "PASS")
+            preds.append((
+                "ensemble_primary_v1",
+                "primary_2fam_ensemble",
+                False,
+                {
+                    "p_win": p_ens,
+                    "action": ens_act,
+                    "reason_code": "PRIMARY_2FAM_EQUAL_AVG",
+                    "returned_model": f"{by_mk['gemini_flash_lite'].get('returned_model','')}+{by_mk['groq_gpt_oss'].get('returned_model','')}",
+                    "cost_usd": 0.0,
+                    "latency_ms": round(float(by_mk["gemini_flash_lite"].get("latency_ms") or 0.0) + float(by_mk["groq_gpt_oss"].get("latency_ms") or 0.0), 1),
+                },
+            ))
 
         feats_json = json.dumps({"options_surface": cand.get("options_surface", {}), "btc_dist_ema200_atr": cand["btc_dist_ema200_atr"]})
         for mkey, fam, pre_cut, pred in preds:
