@@ -271,6 +271,20 @@ def agent_a_ledger_auditor(dsn: str) -> dict[str, Any]:
                 if has_f09_tbl:
                     cur.execute(
                         """
+                        SELECT column_name
+                        FROM information_schema.columns
+                        WHERE table_schema = current_schema()
+                          AND table_name = 'f09_forward_symbol_decisions'
+                        """
+                    )
+                    f09_cols = {str(r.get("column_name") or "").lower() for r in cur.fetchall()}
+                    order_col = next(
+                        (col for col in ("decision_id", "id", "created_at_utc", "cycle_id") if col in f09_cols),
+                        None,
+                    )
+                    order_clause = f", d.{order_col} ASC" if order_col else ""
+                    cur.execute(
+                        f"""
                         SELECT DISTINCT ON (d.account_id, d.instrument_name, d.bar_timestamp_ms)
                                d.symbol, d.bar_timestamp_ms, d.decision, d.reason_code, c.status AS cycle_status, c.payload_json
                         FROM f09_forward_symbol_decisions d
@@ -278,7 +292,7 @@ def agent_a_ledger_auditor(dsn: str) -> dict[str, Any]:
                         WHERE d.bar_timestamp_ms >= (EXTRACT(EPOCH FROM NOW()) * 1000)::bigint - 86400000
                           AND (d.decision LIKE 'SIGNAL_%' OR d.reason_code = 'MISSED_ENTRY_WINDOW')
                           AND c.executed_count = 0
-                        ORDER BY d.account_id, d.instrument_name, d.bar_timestamp_ms, d.decision_id DESC
+                        ORDER BY d.account_id, d.instrument_name, d.bar_timestamp_ms{order_clause}
                         """
                     )
                     for r in cur.fetchall():
