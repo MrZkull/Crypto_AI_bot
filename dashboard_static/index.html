@@ -1889,7 +1889,7 @@ const ALL_LANES_GUIDE_HTML = `
           <tr style="border-bottom:1px solid rgba(255,255,255,0.06);">
             <td style="padding:8px;font-weight:800;color:var(--purple);">X01 Plumbing</td>
             <td style="padding:8px;"><span class="tag" style="color:var(--purple);border-color:var(--purple);">INFRA CANARY</span></td>
-            <td style="padding:8px;">Fault-injection &amp; exchange-mechanics probe on <code>deribit_testnet_x01</code> (prefix <code>x01_</code>) testing stops, partial fills, cancels, and lease fencing. <b>Never counted as strategy PnL.</b> Throttled to every 6 hours (4×/day) to protect Neon free-tier transfer quota.</td>
+            <td style="padding:8px;">Fault-injection &amp; exchange-mechanics probe on <code>deribit_testnet_x01</code> (prefix <code>x01_</code>) testing stops, partial fills, cancels, and lease fencing. <b>Never counted as strategy PnL.</b> Runs every 30 min (48×/day) for Gate O (≥43/48 distinct cycles/day) on its own isolated Neon project so it cannot starve F09 or F10.</td>
           </tr>
           <tr>
             <td style="padding:8px;font-weight:700;color:var(--text3);">Legacy Paper / Scanner</td>
@@ -2000,7 +2000,7 @@ const TAB_GUIDES = {
     c: 'var(--purple)',
     s: 'Neon neondb (deribit_testnet_x01)',
     how: 'Opens tiny synthetic test orders on its isolated x01_ subaccount, injects simulated faults/cancels, verifies protection and flat reconciliation, and cleans up.',
-    expect: 'Never counted as strategy PnL. Scheduled every 6 hours (4×/day) instead of every 30 minutes to conserve Neon free-tier monthly network transfer quota.'
+    expect: 'Never counted as strategy PnL. Runs every 30 min (48×/day) on its own dedicated Neon project (cryptobot-x01) to satisfy Gate O (≥43/48 distinct cycles/day) without touching F09 or F10 quota.'
   },
   execution: {
     t: 'Execution Microstructure',

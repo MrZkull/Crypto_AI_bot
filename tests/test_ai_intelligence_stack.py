@@ -114,5 +114,4 @@ def test_watchtower_and_dashboard_schema_guard_readme_and_a01_verdict():
         assert tok in html
 
     wf = Path(".github/workflows/pipeline_x01_testnet_exercise.yml").read_text(encoding="utf-8")
-    assert 'cron: "17 */6 * * *"' in wf
-    assert 'cron: "7,37 * * * *"' not in wf
+    assert 'cron: "7,37 * * * *"' in wf
