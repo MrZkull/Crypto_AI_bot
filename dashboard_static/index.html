@@ -727,6 +727,7 @@ nav {
       <span class="top-stat"><span style="color:var(--blue)" id="topMonitoredCount">—</span> pairs · <span style="color:var(--cyan)" id="topTiersCount">—</span></span>
       <span class="last-upd" id="lastUpd">—</span>
       <span class="live-badge offline" id="liveBadge">OFFLINE</span>
+      <button class="fbtn" id="globalReadmeBtn" onclick="openTabReadme(currentActivePageId())" title="Full Guide &amp; Trading Methods README" style="font-weight:700;border-color:var(--cyan);color:var(--cyan);padding:6px 11px;">📘 README / Guide</button>
       <button class="btn-scan" id="scanBtn" onclick="triggerScan()">▶ Scan</button>
       <button class="btn-kill" onclick="openKillModal()">🚨 Kill Switch</button>
     </div>
@@ -1281,7 +1282,7 @@ nav {
           <div class="stat-card c-cyan"><div class="stat-label">Models Tracked</div><div class="stat-value cyan" id="a01-models-cnt">0</div><div class="stat-sub" id="a01-source-sub">awaiting A01 runs</div></div>
           <div class="stat-card c-green"><div class="stat-label">Open Shadow Evals</div><div class="stat-value green" id="a01-open-cnt">0</div><div class="stat-sub">live Mainnet price tracked</div></div>
           <div class="stat-card c-purple"><div class="stat-label">Resolved Evals</div><div class="stat-value purple" id="a01-res-cnt">0</div><div class="stat-sub">+1R before -1R counterfactuals</div></div>
-          <div class="stat-card c-amber"><div class="stat-label">Best Brier Score</div><div class="stat-value amber" id="a01-best-brier">—</div><div class="stat-sub">lower is better (vs logistic)</div></div>
+          <div class="stat-card c-amber"><div class="stat-label" id="a01-best-brier-label">Best Brier Score</div><div class="stat-value amber" id="a01-best-brier">—</div><div class="stat-sub" id="a01-best-brier-sub">lower is better (vs logistic)</div></div>
         </div>
         <div style="margin-top:14px;display:grid;grid-template-columns:1fr;gap:14px;">
           <div>
@@ -1776,6 +1777,20 @@ nav {
   </div>
 </div>
 
+<!-- TAB README / ABOUT MODAL -->
+<div class="modal-overlay" id="tabReadmeModal" onclick="if(event.target===this) closeTabReadme()">
+  <div class="modal-box" style="max-width:780px;max-height:86vh;overflow-y:auto;border-color:var(--cyan);box-shadow:0 24px 48px rgba(0,0,0,0.65);">
+    <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:14px;border-bottom:1px solid var(--border);padding-bottom:12px;">
+      <div>
+        <div id="readmeModalTitle" style="font-size:20px;font-weight:800;color:var(--text);">Tab Guide</div>
+        <div id="readmeModalBadge" style="display:inline-block;margin-top:6px;padding:3px 10px;border-radius:999px;font-size:11px;font-weight:800;letter-spacing:0.04em;border:1px solid var(--cyan);color:var(--cyan);background:rgba(34,211,238,0.08);">LANE</div>
+      </div>
+      <button onclick="closeTabReadme()" class="fbtn" style="font-size:13px;font-weight:800;padding:5px 12px;">✕ Close</button>
+    </div>
+    <div id="readmeModalBody" style="font-size:14px;line-height:1.65;color:var(--text2);"></div>
+  </div>
+</div>
+
 <!-- EMAIL DISPATCH MODAL -->
 <div class="modal-overlay" id="emailModal">
   <div class="modal-box" style="border-color:var(--purple);box-shadow:0 10px 30px rgba(139,92,246,0.25)">
@@ -1843,35 +1858,270 @@ function toggleTheme() {
   if (allDailyPnlPoints.length) renderDailyPnlChart(allDailyPnlPoints);
 }
 
+const ALL_LANES_GUIDE_HTML = `
+  <div style="margin-top:18px;padding-top:14px;border-top:1px solid var(--border);">
+    <div style="font-size:15px;font-weight:800;color:var(--text);margin-bottom:8px;">🧭 All Trading Methods &amp; Lanes (Which One Is MAIN?)</div>
+    <div style="overflow-x:auto;">
+      <table style="width:100%;border-collapse:collapse;font-size:13px;line-height:1.5;">
+        <thead>
+          <tr style="text-align:left;border-bottom:1px solid var(--border);color:var(--text3);">
+            <th style="padding:7px 8px;">Lane / Method</th>
+            <th style="padding:7px 8px;">Role</th>
+            <th style="padding:7px 8px;">How It Works &amp; Why It Is Quiet or Open</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr style="border-bottom:1px solid rgba(255,255,255,0.06);">
+            <td style="padding:8px;font-weight:800;color:var(--green);">★ F09 4H Swing (MAIN)</td>
+            <td style="padding:8px;"><span class="tag win">MAIN LIVE TESTNET</span></td>
+            <td style="padding:8px;">Runs every <b>4H closed candle</b> on Deribit Mainnet data and executes on <code>deribit_testnet_f09</code> (<code>neondb</code>). Requires Top-10 liquidity, coin age ≥ 180d, Donchian(40) breakout, Coin + BTC EMA200 regime alignment, and uncapped funding z-score (|z| &lt; 2.2). Quiet periods with 0 trades happen when no coin breaks out of its 40-bar channel.</td>
+          </tr>
+          <tr style="border-bottom:1px solid rgba(255,255,255,0.06);">
+            <td style="padding:8px;font-weight:800;color:#fb923c;">F10 1D Zarattini</td>
+            <td style="padding:8px;"><span class="tag" style="color:#fb923c;border-color:#fb923c;">SECONDARY STUDY</span></td>
+            <td style="padding:8px;">Runs once daily (<b>1D candles</b>) on isolated <code>f10db</code> + <code>deribit_testnet_f10</code>. Live arm is frozen to <b>20_40_60_ALIGNED</b> (slower). 3 shadow books track faster 10_20_40 variants with real funding. Uses an <b>ATR 3.0× trailing stop and NO fixed Take-Profit</b>, so positions naturally stay open for <b>days to weeks</b> until stopped out.</td>
+          </tr>
+          <tr style="border-bottom:1px solid rgba(255,255,255,0.06);">
+            <td style="padding:8px;font-weight:800;color:var(--cyan);">A01 AI Shadow</td>
+            <td style="padding:8px;"><span class="tag" style="color:var(--cyan);border-color:var(--cyan);">SHADOW ONLY (0 ORDERS)</span></td>
+            <td style="padding:8px;">Runs $0 free-tier LLM families (Gemini, Groq Qwen/GPT-OSS, OpenRouter) on blinded raw 4H breakout packets in isolated <code>a01db</code>. <b>Places zero orders.</b> Grades every raw breakout across all 9 model rows (e.g., 2 breakouts × 9 models = 18 rows). Always compare <b>Raw Trade</b> vs <b>AI Verdict</b>: a <b>VETO</b> on a losing breakout is a <b>🛡️ AVOIDED LOSS</b>!</td>
+          </tr>
+          <tr style="border-bottom:1px solid rgba(255,255,255,0.06);">
+            <td style="padding:8px;font-weight:800;color:var(--purple);">X01 Plumbing</td>
+            <td style="padding:8px;"><span class="tag" style="color:var(--purple);border-color:var(--purple);">INFRA CANARY</span></td>
+            <td style="padding:8px;">Fault-injection &amp; exchange-mechanics probe on <code>deribit_testnet_x01</code> (prefix <code>x01_</code>) testing stops, partial fills, cancels, and lease fencing. <b>Never counted as strategy PnL.</b> Throttled to every 6 hours (4×/day) to protect Neon free-tier transfer quota.</td>
+          </tr>
+          <tr>
+            <td style="padding:8px;font-weight:700;color:var(--text3);">Legacy Paper / Scanner</td>
+            <td style="padding:8px;"><span class="tag" style="color:var(--text3);border-color:var(--border);">ARCHIVED / SANDBOX</span></td>
+            <td style="padding:8px;">Older 15m/ML scanner and paper sandbox JSON views kept strictly separate for reference and ad-hoc checks. Does <b>not</b> govern F09, F10, or A01 live execution.</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+`;
+
 const TAB_GUIDES = {
-  dashboard: { t: 'Overview Dashboard', d: 'High-level status of live F09 testnet balance, open positions, recent signals, and system health.', s: 'Deribit Testnet (f09_) + Signals cache', m: 'Live Monitoring' },
-  signals: { t: 'Scanner Signals', d: 'Latest 15m/4H technical & ML scan candidates scored for trend alignment and liquidity.', s: 'signals.json / live market scan', m: 'Read-only Feed' },
-  market: { t: 'Market Screener', d: 'Live 24h gainers/losers and volatility overview across the monitored crypto perpetual universe.', s: 'Deribit / Mainnet public tickers', m: 'Market Data' },
-  trades: { t: 'Open Trades (Lane-Isolated)', d: 'Active positions strictly separated by lane (F09, F10, A01 Shadow, X01, Legacy) — never pooled together.', s: 'Neon Postgres (neondb, f10db, a01db)', m: 'Live + Shadow Switcher' },
-  paper: { t: 'Paper Trading Sandbox', d: 'Simulated paper portfolio for manual/automated sandbox testing without touching testnet/mainnet orders.', s: 'Render / repo paper state JSON', m: 'Simulated Paper' },
-  history: { t: 'Trade History & Attribution', d: 'Closed trade & resolved shadow history with filters by lane (including A01 AI Shadow), symbol, direction, and reason.', s: 'Neon Postgres / lane-specific ledger', m: 'Audited History' },
-  performance: { t: 'Performance Breakdown', d: 'Win/loss distribution, coin-by-coin PnL cards, best/worst trade, and realized equity progression.', s: 'Active History Lane selection', m: 'Post-Trade Stats' },
-  f10: { t: 'F10 1D Zarattini Ensemble', d: 'Daily (1D) breakout study: 20_40_60_ALIGNED live on deribit_testnet_f10 plus 3 Mainnet shadow books with real funding.', s: 'Neon f10db (readonly) + Mainnet quotes', m: 'Pre-Registered Live + Shadow' },
-  a01: { t: 'A01 AI Shadow Meta-Filter', d: 'Multi-family $0 free-tier LLM probability filter (Gemini, Groq, OpenRouter) grading blinded breakout packets with zero orders.', s: 'Neon a01db (readonly) + Mainnet prices', m: 'Shadow Only (0 Orders)' },
-  x01: { t: 'X01 Plumbing & Chaos Harness', d: 'Daily exchange mechanics & fault-injection probe (stops, partial fills, orphan cancels, lease fencing) validating Deribit reliability.', s: 'Neon neondb (x01_ account)', m: 'Testnet Plumbing Canary' },
-  quant: { t: 'F09 Shadow & Gates (Quant Analytics)', d: 'Live Neon F09 forward cycles, gate funnel decisions, equity/drawdown curves, and 3.6-year Mainnet baseline comparisons.', s: 'Neon neondb (f09_forward_cycles) or Legacy toggle', m: 'Forward Study & Gates' },
-  execution: { t: 'Execution Microstructure', d: 'Order slippage, fee drag, volume traded, and gross-vs-net attribution across executed trades.', s: 'Execution analytics JSON', m: 'Fill Quality' },
-  intel: { t: 'AI Intelligence & Autopsy', d: 'AI Watchtower alerts, post-trade forensic autopsy summaries, CUSUM drift tracking, and research findings.', s: 'eye_history / autopsy webhooks', m: 'System Intelligence' },
-  watchtower: { t: 'AI Watchtower Ledger', d: 'Grouped lifecycle issue tracker (Open vs Auto-Resolved) covering workflow failures, protection gaps, and ledger invariants.', s: 'Watchtower persistent JSON + Gist', m: 'Ops Diagnostics' },
-  modelhealth: { t: 'Model Health & Calibration', d: 'Calibration accuracy buckets and hurdle thresholds for legacy ML predictors.', s: '/api/model_health', m: 'Diagnostics' },
-  config: { t: 'Configuration & Guardrails', d: 'Read-only runtime strategy parameters, risk caps, and monitored coin universe settings.', s: 'Bot config state', m: 'Settings' },
-  monitor: { t: 'System Monitor', d: 'Real-time service latency, scheduler heartbeats, and API connectivity diagnostics.', s: '/api/monitor', m: 'Live Healthcheck' }
+  dashboard: {
+    t: 'Overview Dashboard',
+    d: 'High-level status of the MAIN F09 testnet account, open positions, recent signals, and live health.',
+    m: '★ MAIN OVERVIEW',
+    c: 'var(--green)',
+    s: 'Deribit Testnet (deribit_testnet_f09) + signals cache',
+    how: 'Combines your live F09 testnet balance, active trade counts, latest scanner signals, and connectivity badges so you can check system status in one glance.',
+    expect: '0 open trades is normal during quiet/choppy markets when no coin satisfies Donchian(40) + EMA200 + funding filters. Always inspect the F09 Shadow & Gates tab for the exact per-coin SKIP reason.'
+  },
+  signals: {
+    t: 'Scanner Signals',
+    d: 'Technical & ML scan candidates from the legacy/ad-hoc market scanner (read-only reference feed).',
+    m: 'REFERENCE FEED (NON-MAIN)',
+    c: 'var(--blue)',
+    s: 'signals.json / live market scan',
+    how: 'Scores pairs for directional momentum, confidence, and liquidity. This feed is observational and is separate from the MAIN F09 4H Donchian execution rule.',
+    expect: 'Signals appearing here do NOT automatically place F09 or F10 orders — only the F09 (4H) and F10 (1D) engines execute on their isolated Deribit Testnet subaccounts.'
+  },
+  market: {
+    t: 'Market Screener',
+    d: 'Live 24h price changes, movers, and volatility snapshot across the monitored crypto perpetual universe.',
+    m: 'PUBLIC MARKET DATA',
+    c: 'var(--blue)',
+    s: 'Deribit / Mainnet public tickers',
+    how: 'Shows real-time price action and 24h movers to give context on whether crypto is trending (favorable for Donchian breakouts) or ranging sideways.',
+    expect: 'Strong directional breakouts across Top-10 liquid pairs are required before F09 or F10 trigger new entries.'
+  },
+  trades: {
+    t: 'Open Trades (Lane-Isolated)',
+    d: 'Active open positions strictly separated by lane so F09, F10, A01 Shadow, X01, and Legacy never mix.',
+    m: 'LANE SWITCHER',
+    c: 'var(--cyan)',
+    s: 'Neon Postgres (neondb, f10db, a01db)',
+    how: 'Use the lane buttons at the top to switch between ★ MAIN F09 Live, F10 1D Live/Shadow, A01 Shadow (0 orders), X01 Plumbing, and Legacy Archive.',
+    expect: 'Positions in F10 Shadow stay open for days or weeks because F10 trails with ATR 3.0× and has no fixed Take-Profit target.'
+  },
+  paper: {
+    t: 'Paper Trading Sandbox',
+    d: 'Simulated sandbox portfolio for testing ideas without placing Deribit Testnet or Mainnet orders.',
+    m: 'SIMULATED SANDBOX',
+    c: 'var(--text3)',
+    s: 'Paper state JSON',
+    how: 'Tracks hypothetical fills, exits, and PnL in isolation from the Neon execution ledger.',
+    expect: 'Paper trades are NOT counted in F09/F10 qualification metrics.'
+  },
+  history: {
+    t: 'Trade History & Attribution',
+    d: 'Closed live trades and resolved shadow evaluations filtered by lane, symbol, direction, and result.',
+    m: 'AUDITED LEDGER',
+    c: 'var(--cyan)',
+    s: 'Neon Postgres lane-specific tables',
+    how: 'Switch lane buttons to inspect closed F09 executions, F10 live/shadow exits, A01 resolved breakout evaluations, or Legacy archived trades.',
+    expect: 'In A01 Shadow, multiple rows can share the same symbol and bar timestamp because each raw breakout is graded by all 9 models independently.'
+  },
+  performance: {
+    t: 'Performance Breakdown',
+    d: 'Win/loss distribution, per-coin PnL cards, best/worst trade, and equity curve for the selected history lane.',
+    m: 'POST-TRADE STATS',
+    c: 'var(--green)',
+    s: 'Active History Lane selection',
+    how: 'Aggregates realized PnL, win rate, and symbol attribution solely for the currently selected lane.',
+    expect: 'Do not judge trend-following strategies (F09/F10) on tiny sample sizes; small drawdowns followed by occasional big runners are expected.'
+  },
+  quant: {
+    t: 'F09 Shadow & Gates (★ MAIN Strategy)',
+    d: 'Forward telemetry, gate-by-gate SKIP reasons, equity/drawdown curves, and baseline comparison for MAIN F09.',
+    m: '★ MAIN LIVE STRATEGY',
+    c: 'var(--green)',
+    s: 'Neon neondb (f09_forward_cycles, f09_forward_symbol_decisions)',
+    how: 'Evaluates all 32 Deribit USDC pairs every closed 4H bar: filters by Top-10 liquidity, coin age ≥ 180d, Donchian(40) breakout, coin vs EMA200, BTC vs EMA200, and |funding_z72h| < 2.2.',
+    expect: 'When you see 0 trades, check the decision table below: usually 14 coins are skipped for age (<180d), 8 for liquidity rank (>10), and the remaining 10 either had NO_BREAKOUT or crowded funding.'
+  },
+  f10: {
+    t: 'F10 1D Zarattini Ensemble',
+    d: 'Isolated daily (1D) breakout study: frozen 20_40_60_ALIGNED live plus 3 Mainnet shadow books with real funding.',
+    m: 'SECONDARY LIVE + SHADOW',
+    c: '#fb923c',
+    s: 'Neon f10db (readonly) + live Mainnet prices',
+    how: 'Runs once per day at 1D candle close. Only the slower 20_40_60_ALIGNED variant trades live on deribit_testnet_f10; the 3 shadow books track faster 10_20_40 variants side-by-side with accrued Deribit funding.',
+    expect: 'Open trades stay open for 4–30+ days because the exit rule is an ATR 3.0× trailing stop with NO fixed Take-Profit. 0 live trades while 3 shadow trades are open is normal because the live variant is slower (and 9 Testnet instruments are currently state=locked).'
+  },
+  a01: {
+    t: 'A01 AI Shadow Meta-Filter',
+    d: 'Multi-family $0 free-tier LLM probability filter grading blinded 4H breakout packets (zero orders placed).',
+    m: 'SHADOW ONLY · 0 ORDERS',
+    c: 'var(--cyan)',
+    s: 'Neon a01db (readonly) + live Mainnet prices',
+    how: 'Whenever a raw 4H Donchian breakout occurs on the 26-symbol universe, 9 slots (primary 2-family ensemble gemini-3.5-flash-lite + openai/gpt-oss-120b, plus exploratory free LLMs and logistic baseline) output P(+1R before -1R) and PASS / HALF / VETO.',
+    expect: 'IMPORTANT: Each raw breakout produces ~9 rows (1 per model). The "Raw Trade" badge shows what the market did (WIN/LOSS). Check the "AI Verdict" column — if a model said VETO on a losing raw trade, it scored 🛡️ AVOIDED LOSS (a win for the filter!). Efficacy metrics stay blinded until 125 independent bar clusters.'
+  },
+  x01: {
+    t: 'X01 Plumbing & Chaos Harness',
+    d: 'Exchange mechanics & fault-injection canary verifying Deribit stops, partial fills, cancels, and lease fencing.',
+    m: 'TESTNET PLUMBING CANARY',
+    c: 'var(--purple)',
+    s: 'Neon neondb (deribit_testnet_x01)',
+    how: 'Opens tiny synthetic test orders on its isolated x01_ subaccount, injects simulated faults/cancels, verifies protection and flat reconciliation, and cleans up.',
+    expect: 'Never counted as strategy PnL. Scheduled every 6 hours (4×/day) instead of every 30 minutes to conserve Neon free-tier monthly network transfer quota.'
+  },
+  execution: {
+    t: 'Execution Microstructure',
+    d: 'Fill slippage, fee drag, volume traded, and gross-vs-net execution quality metrics.',
+    m: 'FILL QUALITY',
+    c: 'var(--amber)',
+    s: 'Execution analytics JSON',
+    how: 'Breaks down realized vs expected fill prices to detect thin-book slippage or exchange fee drift.',
+    expect: 'CUSUM drift alerts trigger if live slippage materially exceeds historical assumptions.'
+  },
+  intel: {
+    t: 'AI Intelligence & Autopsy',
+    d: 'Post-trade forensic autopsies, Watchtower summaries, CUSUM drift checks, and R&D findings.',
+    m: 'SYSTEM INTELLIGENCE',
+    c: 'var(--purple)',
+    s: 'eye_history / autopsy webhooks',
+    how: 'Aggregates automated root-cause summaries emitted after closed trades and periodic Eye audits.',
+    expect: 'Use alongside AI Watchtower to separate genuine strategy behavior from infrastructure defects.'
+  },
+  watchtower: {
+    t: 'AI Watchtower Ledger',
+    d: 'Grouped issue lifecycle tracker (OPEN vs RESOLVED) for workflows, DB audits, protections, and healthchecks.',
+    m: 'OPS DIAGNOSTICS',
+    c: 'var(--red)',
+    s: 'Watchtower persistent JSON + Gist',
+    how: 'Audits Neon ledger invariants, GitHub Actions workflow runs, daily alt-data archives, and Render HTTP health, automatically resolving fixed issues once clean runs succeed.',
+    expect: 'CRITICAL issues signal broken DB schema, Neon quota limits, unprotected positions, or blocked gates — address those first before evaluating trading performance.'
+  },
+  modelhealth: {
+    t: 'Model Health & Calibration',
+    d: 'Calibration accuracy buckets and hurdle thresholds for legacy ML predictors.',
+    m: 'LEGACY ML DIAGNOSTICS',
+    c: 'var(--text3)',
+    s: '/api/model_health',
+    how: 'Compares predicted win probabilities against realized hit rates across confidence buckets.',
+    expect: 'Reference tool for legacy models; A01 LLM Brier calibration is tracked separately on the A01 AI Shadow tab.'
+  },
+  config: {
+    t: 'Configuration & Guardrails',
+    d: 'Read-only runtime strategy parameters, risk caps, and monitored coin universe settings.',
+    m: 'SETTINGS & SAFETY CAPS',
+    c: 'var(--text2)',
+    s: 'Bot config state',
+    how: 'Displays active exposure caps, daily risk limits, and monitored instrument lists.',
+    expect: 'Locked strategies (F09/F10/A01) enforce pinned spec hashes in code so parameters cannot drift silently mid-study.'
+  },
+  monitor: {
+    t: 'System Monitor',
+    d: 'Real-time service latency, scheduler heartbeats, and API connectivity diagnostics.',
+    m: 'LIVE HEALTHCHECK',
+    c: 'var(--green)',
+    s: '/api/monitor',
+    how: 'Polls backend endpoints and tracks response latencies and recent system events.',
+    expect: 'Healthy runs show HTTP 200 and live telemetry heartbeats.'
+  }
 };
+
+function currentActivePageId() {
+  const act = document.querySelector('.page.active');
+  return act ? act.id.replace(/^page-/, '') : 'dashboard';
+}
+
+function openTabReadme(id) {
+  const g = TAB_GUIDES[id] || TAB_GUIDES.dashboard;
+  const modal = document.getElementById('tabReadmeModal');
+  if (!modal) return;
+  const titleEl = document.getElementById('readmeModalTitle');
+  const badgeEl = document.getElementById('readmeModalBadge');
+  const bodyEl = document.getElementById('readmeModalBody');
+  if (titleEl) titleEl.textContent = `📘 ${g.t} — README & Guide`;
+  if (badgeEl) {
+    badgeEl.textContent = g.m;
+    badgeEl.style.color = g.c || 'var(--cyan)';
+    badgeEl.style.borderColor = g.c || 'var(--cyan)';
+  }
+  if (bodyEl) {
+    bodyEl.innerHTML = `
+      <div style="margin-bottom:12px;">
+        <div style="font-size:15px;font-weight:800;color:var(--text);margin-bottom:4px;">What This Tab Is</div>
+        <div>${paperEsc(g.d)}</div>
+      </div>
+      <div style="margin-bottom:12px;">
+        <div style="font-size:15px;font-weight:800;color:var(--text);margin-bottom:4px;">How It Works</div>
+        <div>${paperEsc(g.how)}</div>
+      </div>
+      <div style="margin-bottom:12px;padding:10px 12px;border-radius:8px;background:rgba(34,211,238,0.06);border:1px solid rgba(34,211,238,0.25);">
+        <div style="font-size:14px;font-weight:800;color:var(--cyan);margin-bottom:3px;">What To Expect / Key Notes</div>
+        <div>${paperEsc(g.expect)}</div>
+      </div>
+      <div style="font-size:13px;color:var(--text3);"><b>Data Source:</b> ${paperEsc(g.s)}</div>
+      ${ALL_LANES_GUIDE_HTML}
+    `;
+  }
+  modal.classList.add('active');
+}
+
+function closeTabReadme() {
+  const modal = document.getElementById('tabReadmeModal');
+  if (modal) modal.classList.remove('active');
+}
+
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') closeTabReadme();
+});
 
 function injectTabGuides() {
   Object.entries(TAB_GUIDES).forEach(([id, g]) => {
     const pg = document.getElementById('page-' + id);
     if (!pg || pg.querySelector('.tab-guide-box')) return;
-    const box = document.createElement('details');
-    box.className = 'tab-guide-box';
-    box.style.cssText = 'margin-bottom:12px;border:1px solid var(--border,#243044);border-radius:8px;background:rgba(15,23,42,0.55);padding:7px 12px;font-size:11px;color:var(--text3);';
-    box.innerHTML = `<summary style="cursor:pointer;list-style:none;display:flex;align-items:center;justify-content:space-between;gap:8px;color:var(--text2);font-weight:600;"><span>ℹ️ <b>${paperEsc(g.t)}</b> — ${paperEsc(g.d)}</span><span style="font-size:10px;color:var(--cyan);white-space:nowrap;">[${paperEsc(g.m)}] ▾</span></summary><div style="margin-top:6px;padding-top:6px;border-top:1px solid var(--border,#243044);line-height:1.5;"><div><b>Data Source:</b> ${paperEsc(g.s)} · <b>Scope:</b> ${paperEsc(g.m)}</div></div>`;
-    pg.insertBefore(box, pg.firstChild);
+    const bar = document.createElement('div');
+    bar.className = 'tab-guide-box';
+    bar.style.cssText = 'margin-bottom:14px;border:1px solid var(--border,#243044);border-left:4px solid ' + (g.c || 'var(--cyan)') + ';border-radius:10px;background:rgba(15,23,42,0.72);padding:10px 14px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;';
+    bar.innerHTML = `
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;min-width:0;flex:1;">
+        <span style="font-size:11px;font-weight:800;letter-spacing:0.04em;padding:3px 9px;border-radius:999px;border:1px solid ${g.c || 'var(--cyan)'};color:${g.c || 'var(--cyan)'};background:rgba(15,23,42,0.9);white-space:nowrap;">${paperEsc(g.m)}</span>
+        <span style="font-size:14px;font-weight:800;color:var(--text);">${paperEsc(g.t)}</span>
+        <span style="font-size:13px;font-weight:600;color:var(--text2);">${paperEsc(g.d)}</span>
+      </div>
+      <button onclick="openTabReadme('${id}')" class="fbtn" style="font-size:12px;font-weight:800;padding:6px 12px;border-color:${g.c || 'var(--cyan)'};color:${g.c || 'var(--cyan)'};white-space:nowrap;cursor:pointer;">📘 README / About</button>
+    `;
+    pg.insertBefore(bar, pg.firstChild);
   });
 }
 
@@ -2356,7 +2606,9 @@ async function fetchA01Telemetry() {
   setText('a01-open-cnt', String(openList.length));
   setText('a01-res-cnt', String(resList.length));
   const validBriers = rep.efficacy_blinded ? [] : ms.map(x => x.brier_score).filter(x => x != null);
-  setText('a01-best-brier', rep.efficacy_blinded ? `${rep.effective_clusters ?? 0}/125` : (validBriers.length ? Math.min(...validBriers).toFixed(4) : '—'));
+  setText('a01-best-brier-label', rep.efficacy_blinded ? 'Interim Cluster Progress' : 'Best Brier Score');
+  setText('a01-best-brier-sub', rep.efficacy_blinded ? 'efficacy blinded until 125 bar clusters' : 'lower is better (vs logistic)');
+  setText('a01-best-brier', rep.efficacy_blinded ? `${rep.effective_clusters ?? 0} / 125` : (validBriers.length ? Math.min(...validBriers).toFixed(4) : '—'));
 
   const mt = document.getElementById('a01ModelsTable');
   if (mt) {
@@ -2382,21 +2634,32 @@ async function fetchA01Telemetry() {
   const rt = document.getElementById('a01ResolvedTable');
   if (rt) {
     if (resList.length) {
-      rt.innerHTML = `<div style="overflow-x:auto;"><table class="htable"><thead><tr><th>#</th><th>Symbol</th><th>Model</th><th>Dir</th><th>Action</th><th>P(+1R)</th><th>Entry</th><th>Stop / +1R</th><th>Realized R</th><th>Result</th><th>Opened</th><th>Reason</th></tr></thead><tbody>${resList.slice(0, 60).map((r, i) => {
+      const uniqBars = new Set(resList.map(r => `${r.symbol}|${r.opened_at || ''}`)).size;
+      const summaryLine = `<div style="font-size:12px;font-weight:600;color:var(--text2);margin-bottom:8px;padding:8px 10px;border-radius:8px;background:rgba(34,211,238,0.06);border:1px solid rgba(34,211,238,0.2);">Showing <b>${resList.length}</b> model evaluation rows from <b>${uniqBars}</b> unique breakout(s) × ${ms.length || 'N'} model slots. <b>Raw Trade</b> = what the market did; <b>AI Verdict</b> = whether that model avoided a loss (VETO) or took it (PASS/HALF).</div>`;
+      rt.innerHTML = summaryLine + `<div style="overflow-x:auto;"><table class="htable"><thead><tr><th>#</th><th>Symbol</th><th>Model</th><th>Dir</th><th>Action</th><th>P(+1R)</th><th>Entry</th><th>Stop / +1R</th><th>Realized R</th><th>Raw Trade</th><th>AI Verdict</th><th>Opened</th><th>Reason</th></tr></thead><tbody>${resList.slice(0, 60).map((r, i) => {
         const dec = (Number(r.entry || 1) < 10) ? 4 : 2;
         const win = Number(r.y_win || 0) > 0 || Number(r.realized_r || 0) > 0;
+        const act = String(r.action || 'PASS').toUpperCase();
         const rr = r.realized_r != null ? ((Number(r.realized_r) >= 0 ? '+' : '') + Number(r.realized_r).toFixed(3) + ' R') : '—';
+        let verdictTxt = '', verdictCls = '', verdictStyle = '';
+        if (act === 'VETO' && !win) { verdictTxt = '🛡️ AVOIDED LOSS'; verdictCls = 'win'; }
+        else if (act === 'VETO' && win) { verdictTxt = '⚠️ MISSED WIN'; verdictCls = ''; verdictStyle = 'background:rgba(245,158,11,0.18);color:var(--amber);border:1px solid var(--amber);'; }
+        else if (act === 'HALF' && !win) { verdictTxt = '⚖️ HALF LOSS'; verdictCls = ''; verdictStyle = 'background:rgba(245,158,11,0.15);color:var(--amber);border:1px solid var(--amber);'; }
+        else if (act === 'HALF' && win) { verdictTxt = '⚖️ HALF WIN'; verdictCls = ''; verdictStyle = 'background:rgba(34,211,238,0.15);color:var(--cyan);border:1px solid var(--cyan);'; }
+        else if (!win) { verdictTxt = '✕ TOOK LOSS'; verdictCls = 'loss'; }
+        else { verdictTxt = '✓ TOOK WIN'; verdictCls = 'win'; }
         return `<tr>
           <td style="color:var(--text3);font-size:10px">${i + 1}</td>
           <td style="color:var(--text);font-weight:700">${paperEsc(r.symbol)}</td>
           <td style="color:var(--text3);font-size:10px">${paperEsc(r.model_key)}</td>
           <td><span class="tag ${r.signal === 'BUY' ? 'buy' : 'sell'}">${paperEsc(r.signal)}</span></td>
-          <td style="font-weight:700">${paperEsc(r.action)}</td>
+          <td style="font-weight:700">${paperEsc(act)}</td>
           <td style="font-family:var(--mono);">${(Number(r.p_win || 0) * 100).toFixed(1)}%</td>
           <td style="color:var(--blue)">${fp(r.entry, dec)}</td>
           <td style="color:var(--text3);font-size:10px">${fp(r.stop, dec)} / ${fp(r.tp1, dec)}</td>
           <td style="color:${win ? 'var(--green)' : 'var(--red)'};font-weight:700">${rr}</td>
-          <td><span class="tag ${win ? 'win' : 'loss'}">${win ? 'WIN' : 'LOSS'}</span></td>
+          <td><span class="tag ${win ? 'win' : 'loss'}">${win ? 'RAW WIN' : 'RAW LOSS'}</span></td>
+          <td><span class="tag ${verdictCls}" style="${verdictStyle}white-space:nowrap;">${verdictTxt}</span></td>
           <td style="color:var(--text3);font-size:10px">${r.opened_at ? new Date(r.opened_at).toLocaleDateString() : '—'}</td>
           <td style="color:var(--text3);font-size:10px">${paperEsc(r.resolved_reason || '—')}</td>
         </tr>`;

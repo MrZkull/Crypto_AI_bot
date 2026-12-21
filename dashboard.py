@@ -2369,6 +2369,20 @@ def _query_f09_neon_telemetry() -> dict:
                     latest_cid = cycles[0]["cycle_id"]
                     cur.execute(
                         """
+                        SELECT column_name
+                        FROM information_schema.columns
+                        WHERE table_schema = current_schema()
+                          AND table_name = 'f09_forward_symbol_decisions'
+                        """
+                    )
+                    f09_cols = {str(r.get("column_name") or "").lower() for r in cur.fetchall()}
+                    order_col = next(
+                        (col for col in ("decision_id", "id", "created_at_utc", "cycle_id") if col in f09_cols),
+                        None,
+                    )
+                    order_clause = f", {order_col} ASC" if order_col else ""
+                    cur.execute(
+                        f"""
                         SELECT DISTINCT ON (instrument_name, bar_timestamp_ms)
                                symbol, instrument_name, liq_rank, coin_age_days,
                                mainnet_close, testnet_mark, basis_drift_pct,
@@ -2376,7 +2390,7 @@ def _query_f09_neon_telemetry() -> dict:
                                btc_ema200, atr, funding_zscore_72h, decision, reason_code
                         FROM f09_forward_symbol_decisions
                         WHERE cycle_id = %s
-                        ORDER BY instrument_name, bar_timestamp_ms, decision_id DESC
+                        ORDER BY instrument_name, bar_timestamp_ms{order_clause}
                         """,
                         (latest_cid,),
                     )

@@ -98,3 +98,21 @@ def test_deterministic_judge_flags_stale_mutations_and_intents_over_30m():
     keys = {s["issue_key"] for s in verdict["structured_issues"]}
     assert "ledger:stale_mutation_30m:mut-1234" in keys
     assert "ledger:stale_intent_30m:int-9999" in keys
+
+
+def test_watchtower_and_dashboard_schema_guard_readme_and_a01_verdict():
+    eye_src = Path("scripts/ai_system_eye.py").read_text(encoding="utf-8")
+    assert "information_schema.columns" in eye_src
+    assert "d.decision_id DESC" not in eye_src
+
+    dash_src = Path("dashboard.py").read_text(encoding="utf-8")
+    assert "ORDER BY instrument_name, bar_timestamp_ms{order_clause}" in dash_src
+    assert "decision_id DESC" not in dash_src
+
+    html = Path("dashboard_static/index.html").read_text(encoding="utf-8")
+    for tok in ("tabReadmeModal", "openTabReadme", "ALL_LANES_GUIDE_HTML", "AI Verdict", "AVOIDED LOSS", "Interim Cluster Progress"):
+        assert tok in html
+
+    wf = Path(".github/workflows/pipeline_x01_testnet_exercise.yml").read_text(encoding="utf-8")
+    assert 'cron: "17 */6 * * *"' in wf
+    assert 'cron: "7,37 * * * *"' not in wf
