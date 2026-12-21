@@ -16,6 +16,7 @@ import argparse
 import getpass
 import os
 import re
+import secrets
 import socket
 import sys
 from pathlib import Path
@@ -86,6 +87,42 @@ def _replace_db_in_dsn(dsn: str, new_db: str) -> str:
     return urlunsplit((parts.scheme, parts.netloc, f"/{new_db}", parts.query, parts.fragment))
 
 
+def _prompt_masked(prompt: str) -> str:
+    if os.name == "nt" and sys.stdin.isatty():
+        import msvcrt
+
+        sys.stdout.write(prompt)
+        sys.stdout.flush()
+        chars: list[str] = []
+        while True:
+            ch = msvcrt.getwch()
+            if ch in ("\r", "\n"):
+                sys.stdout.write("\n")
+                sys.stdout.flush()
+                break
+            if ch == "\x03":
+                sys.stdout.write("\n")
+                raise KeyboardInterrupt
+            if ch == "\b":
+                if chars:
+                    chars.pop()
+                    sys.stdout.write("\b \b")
+                    sys.stdout.flush()
+                continue
+            if ch in ("\x00", "\xe0"):
+                msvcrt.getwch()
+                continue
+            chars.append(ch)
+            sys.stdout.write("*")
+            sys.stdout.flush()
+        val = "".join(chars)
+        print(f"  [input received: {len(val)} chars]")
+        return val
+    val = getpass.getpass(prompt)
+    print(f"  [input received: {len(val)} chars]")
+    return val
+
+
 def _ensure_ssl_cert_env() -> None:
     ca = certifi.where()
     os.environ.setdefault("SSL_CERT_FILE", ca)
@@ -114,10 +151,13 @@ def main() -> int:
 
     admin_dsn = _sanitize_dsn_input(os.getenv("NEON_ADMIN_DSN") or "")
     if not admin_dsn:
-        admin_dsn = _sanitize_dsn_input(getpass.getpass("Enter Neon owner/admin DSN (input hidden): "))
+        admin_dsn = _sanitize_dsn_input(
+            _prompt_masked("Paste OWNER DSN from Neon project 'cryptobot-f10_New' (Database: neondb, Role: neondb_owner): ")
+        )
     if not admin_dsn:
         raise SystemExit("ERROR: Empty admin DSN.")
 
+    generated_pws: dict[str, str] = {}
     base_dsn = _replace_db_in_dsn(admin_dsn, source_db)
     print(f"[1/5] Connecting to {source_db} as owner to verify roles & create database `{db_name}`...")
     with _connect_neon(base_dsn) as conn:
@@ -128,16 +168,16 @@ def main() -> int:
         else:
             print(f"  Database `{db_name}` already exists.")
 
-        for role_name, prompt_create in ((writer_role, True), (risk_role, args.create_risk_role)):
+        for role_name, prompt_create in ((writer_role, True), (risk_role, args.create_risk_role), (reader_role, True)):
             has_role = conn.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (role_name,)).fetchone()
             if not has_role and prompt_create:
-                pw = getpass.getpass(f"  Role `{role_name}` does not exist; enter new password (or empty to skip): ").strip()
-                if pw:
-                    conn.execute(
-                        sql.SQL("CREATE ROLE {} WITH LOGIN PASSWORD {} NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT")
-                        .format(sql.Identifier(role_name), sql.Literal(pw))
-                    )
-                    print(f"  Created least-privilege role `{role_name}`.")
+                pw = secrets.token_urlsafe(24)
+                conn.execute(
+                    sql.SQL("CREATE ROLE {} WITH LOGIN PASSWORD {} NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT")
+                    .format(sql.Identifier(role_name), sql.Literal(pw))
+                )
+                generated_pws[role_name] = pw
+                print(f"  Created least-privilege role `{role_name}` with auto-generated strong password.")
 
         if args.revoke_writer_on_source:
             has_writer = conn.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (writer_role,)).fetchone()
@@ -254,9 +294,13 @@ def main() -> int:
                 )
 
     host_part = urlsplit(admin_dsn).hostname or "<your-neon-host>"
-    print("\n[5/5] Done! Now create GitHub Environment 'deribit-testnet-f10' (main branch only) and add these 2 Neon secrets:")
-    print(f"  F10_NEON_DSN         = postgresql://{writer_role}:<YOUR_{writer_role.upper()}_PASSWORD>@{host_part}/{db_name}?sslmode=require")
-    print(f"  F10_RISK_CAPTURE_DSN = postgresql://{risk_role}:<YOUR_{risk_role.upper()}_PASSWORD>@{host_part}/{db_name}?sslmode=require")
+    w_pw = generated_pws.get(writer_role) or f"<YOUR_{writer_role.upper()}_PASSWORD>"
+    rk_pw = generated_pws.get(risk_role) or f"<YOUR_{risk_role.upper()}_PASSWORD>"
+    rd_pw = generated_pws.get(reader_role) or f"<YOUR_{reader_role.upper()}_PASSWORD>"
+    print("\n[5/5] Done for `cryptobot-f10_New`! Copy these straight into GitHub Environment 'deribit-testnet-f10' & Render:")
+    print(f"  GitHub F10_NEON_DSN         = postgresql://{writer_role}:{w_pw}@{host_part}/{db_name}?sslmode=require")
+    print(f"  GitHub F10_RISK_CAPTURE_DSN = postgresql://{risk_role}:{rk_pw}@{host_part}/{db_name}?sslmode=require")
+    print(f"  Render F10_LEDGER_READER_DSN = postgresql://{reader_role}:{rd_pw}@{host_part}/{db_name}?sslmode=require")
     return 0
 
 
