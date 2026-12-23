@@ -325,14 +325,28 @@ def agent_a_ledger_auditor(dsn: str) -> dict[str, Any]:
                 parity_hb: dict[str, Any] = {
                     "checked_at_utc": _utc_now().isoformat(),
                     "f09_ran": False,
+                    "x01_ran": False,
                     "f10_ran": False,
                     "a01_ran": False,
                 }
                 try:
+                    parity_results["x01"] = check_schema_parity_readonly(conn, lane="x01")
+                    parity_hb["x01_ran"] = True
+                except Exception as _sp_exc:
+                    parity_results["x01"] = {"ok": False, "status": "SCHEMA_CHECK_ERROR", "error": type(_sp_exc).__name__}
+
+                f09_ro_dsn = (os.getenv("EXECUTION_LEDGER_READONLY_DSN") or os.getenv("EXECUTION_LEDGER_DSN") or "").strip().strip("'").strip('"')
+                if f09_ro_dsn and f09_ro_dsn != clean_dsn:
+                    try:
+                        with psycopg.connect(f09_ro_dsn, row_factory=dict_row, connect_timeout=10) as f09_conn:
+                            f09_conn.read_only = True
+                            parity_results["f09"] = check_schema_parity_readonly(f09_conn, lane="f09")
+                            parity_hb["f09_ran"] = True
+                    except Exception as _f09_exc:
+                        parity_results["f09"] = {"ok": False, "status": "SCHEMA_CHECK_ERROR", "error": type(_f09_exc).__name__}
+                elif not f09_ro_dsn:
                     parity_results["f09"] = check_schema_parity_readonly(conn, lane="f09")
                     parity_hb["f09_ran"] = True
-                except Exception as _sp_exc:
-                    parity_results["f09"] = {"ok": False, "status": "SCHEMA_CHECK_ERROR", "error": type(_sp_exc).__name__}
 
                 f10_dsn = (os.getenv("F10_LEDGER_READER_DSN") or os.getenv("F10_NEON_DSN") or "").strip().strip("'").strip('"')
                 if f10_dsn:

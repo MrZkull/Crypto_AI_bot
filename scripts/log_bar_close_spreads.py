@@ -12,10 +12,13 @@ from datetime import datetime, timezone
 import gzip
 import json
 from pathlib import Path
+import sys
 from typing import Any, Iterable, Sequence
 import requests
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
 
 def compute_book_spread_and_depth_10bps(orderbook: dict[str, Any]) -> dict[str, Any]:
