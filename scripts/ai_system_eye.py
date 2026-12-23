@@ -315,6 +315,21 @@ def agent_a_ledger_auditor(dsn: str) -> dict[str, Any]:
                 findings["signals_blocked_by_infra"] = len(infra_blocked_list)
                 findings["infra_blocked_signals"] = infra_blocked_list[:10]
 
+                # Non-crashing schema parity audit (migrations 008–015)
+                try:
+                    import sys as _sys
+                    _repo_root = str(Path(__file__).resolve().parent.parent)
+                    if _repo_root not in _sys.path:
+                        _sys.path.insert(0, _repo_root)
+                    from scripts.check_schema_parity import check_schema_parity_readonly
+                    findings["schema_parity"] = check_schema_parity_readonly(conn, lane="f09")
+                except Exception as _sp_exc:
+                    findings["schema_parity"] = {
+                        "ok": False,
+                        "status": "SCHEMA_CHECK_ERROR",
+                        "error": type(_sp_exc).__name__,
+                    }
+
                 findings["stale_unresolved_mutations_30m"] = stale_muts
     except Exception as exc:
         return {"status": "ERROR", "reason": f"Neon read-only audit failed: {exc}"}
@@ -478,6 +493,17 @@ def deterministic_judge(bundle: dict[str, Any]) -> dict[str, Any]:
             "LEDGER",
             "CRITICAL",
             f"{infra_cnt} aligned F09 signal(s) blocked by infrastructure gate in last 24h (latest: {first_blk.get('symbol', '?')} -> {first_blk.get('blocker', 'INFRA_BLOCK')}).",
+        )
+
+    sp = ledger.get("schema_parity") or {}
+    if sp.get("status") == "SCHEMA_DRIFT":
+        if severity == "OK":
+            severity = "WARN"
+        _add_issue(
+            "ledger:schema_drift",
+            "LEDGER",
+            "WARN",
+            f"SCHEMA_DRIFT detected: missing_tables={sp.get('missing_tables') or []}, missing_columns={sp.get('missing_columns') or {}}.",
         )
 
     wf = bundle.get("agent_b_workflows", {}).get("latest_workflow_runs", {})
