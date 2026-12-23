@@ -3,17 +3,26 @@
 from __future__ import annotations
 
 import argparse
+import getpass
 import hashlib
 import json
 import os
+import socket
 import subprocess
+import sys
 import time
 import uuid
 from decimal import Decimal
+from pathlib import Path
 from typing import Any, Mapping
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import certifi
 import requests
+
+_REPO_ROOT = str(Path(__file__).resolve().parent.parent)
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
 
 os.environ.setdefault("SSL_CERT_FILE", certifi.where())
 os.environ.setdefault("PGSSLROOTCERT", certifi.where())
@@ -71,6 +80,89 @@ def _git_sha() -> str:
         return subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     except Exception:
         return "unknown"
+
+
+def _prompt_masked(prompt: str) -> str:
+    """Prompt for a secret string while echoing '*' per character (never prints plaintext)."""
+    if os.name == "nt" and sys.stdin.isatty():
+        import msvcrt
+
+        sys.stdout.write(prompt)
+        sys.stdout.flush()
+        chars: list[str] = []
+        while True:
+            ch = msvcrt.getwch()
+            if ch in ("\r", "\n"):
+                sys.stdout.write("\n")
+                sys.stdout.flush()
+                break
+            if ch == "\x03":
+                sys.stdout.write("\n")
+                raise KeyboardInterrupt
+            if ch == "\b":
+                if chars:
+                    chars.pop()
+                    sys.stdout.write("\b \b")
+                    sys.stdout.flush()
+                continue
+            if ch in ("\x00", "\xe0"):
+                msvcrt.getwch()
+                continue
+            chars.append(ch)
+            sys.stdout.write("*")
+            sys.stdout.flush()
+        return "".join(chars)
+    return getpass.getpass(prompt)
+
+
+def _sanitize_dsn(raw: str) -> str:
+    s = str(raw or "").strip()
+    if s.lower().startswith("psql "):
+        s = s[5:].strip()
+    if (s.startswith("'") and s.endswith("'")) or (s.startswith('"') and s.endswith('"')):
+        s = s[1:-1].strip()
+    return s
+
+
+def _resolve_ipv4_doh(hostname: str) -> str | None:
+    for url in ("https://1.1.1.1/dns-query", "https://dns.google/resolve"):
+        try:
+            r = requests.get(
+                url,
+                params={"name": hostname, "type": "A"},
+                headers={"accept": "application/dns-json"},
+                timeout=10,
+            ).json()
+            for ans in (r.get("Answer") or []):
+                if ans.get("type") == 1 and ans.get("data"):
+                    return str(ans["data"]).strip()
+        except Exception:
+            continue
+    return None
+
+
+def _apply_doh_hostaddr_if_needed(dsn: str) -> str:
+    """Resolve Neon hostname via DoH if ISP DNS fails and inject hostaddr= (keeps verify-full TLS SNI)."""
+    clean = _sanitize_dsn(dsn)
+    if not clean or "://" not in clean:
+        return clean
+    parts = urlsplit(clean)
+    host = parts.hostname or ""
+    if not host:
+        return clean
+    q = dict(parse_qsl(parts.query, keep_blank_values=True))
+    if "hostaddr" in q:
+        return clean
+    try:
+        socket.getaddrinfo(host, parts.port or 5432)
+        return clean
+    except OSError:
+        ip = _resolve_ipv4_doh(host)
+        if not ip:
+            return clean
+        print(f"  [DNS fallback] Local ISP DNS failed for {host}; using DoH-resolved {ip} with verify-full TLS SNI.", file=sys.stderr)
+        q["hostaddr"] = ip
+        return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(q), parts.fragment))
 
 
 def _canonical_hash(obj: Any) -> str:
@@ -276,6 +368,7 @@ def main() -> int:
     ap.add_argument("--mode", default="children", choices=["children", "flat_unexplained", "repair_inconsistent_flat", "all"])
     ap.add_argument("--reason-code", default="OPERATOR_RESOLVE")
     ap.add_argument("--inspect-intent", default="", help="Read-only: print intent + order_events history as JSON and exit")
+    ap.add_argument("--dsn-env", default="", help="Optional env var name overriding Neon DSN lookup")
     ap.add_argument("--actor", default=os.getenv("GITHUB_ACTOR") or "operator")
     ap.add_argument("--run-id", default=os.getenv("GITHUB_RUN_ID") or f"local-{int(time.time())}")
     ap.add_argument("--max-items", type=int, default=25)
@@ -287,11 +380,20 @@ def main() -> int:
         raise ValueError("--max-items must be between 1 and 100")
 
     if args.inspect_intent:
-        dsn = (
-            os.getenv("X01_NEON_DSN") or os.getenv("EXECUTION_LEDGER_DSN") or ""
-        ).strip() if args.account_id == "deribit_testnet_x01" else (os.getenv("EXECUTION_LEDGER_DSN") or "").strip()
+        override_dsn = _sanitize_dsn(os.getenv(args.dsn_env, "")) if args.dsn_env else ""
+        dsn = override_dsn or _sanitize_dsn(
+            (os.getenv("X01_LEDGER_READER_DSN") or os.getenv("X01_NEON_DSN") or os.getenv("EXECUTION_LEDGER_DSN") or "")
+            if args.account_id == "deribit_testnet_x01"
+            else (os.getenv("EXECUTION_LEDGER_READONLY_DSN") or os.getenv("EXECUTION_LEDGER_DSN") or "")
+        )
+        if not dsn:
+            _proj = "cryptobot-x01_New" if args.account_id == "deribit_testnet_x01" else "cryptobot-f09_New"
+            dsn = _sanitize_dsn(
+                _prompt_masked(f"Paste READ-ONLY DSN from Neon project '{_proj}' (Database: neondb, Role: cryptobot_ledger_reader): ")
+            )
         if not dsn:
             raise RuntimeError("Missing Neon DSN for --inspect-intent")
+        dsn = _apply_doh_hostaddr_if_needed(dsn)
         ledger = PostgresExecutionLedger(dsn, initialize_schema=False, sslmode="verify-full")
         try:
             print(json.dumps(_inspect_intent_events(ledger, args.inspect_intent.strip()), indent=2, default=str))
@@ -300,18 +402,35 @@ def main() -> int:
             ledger.close()
 
     if args.account_id == "deribit_testnet_x01":
-        dsn = (os.getenv("X01_NEON_DSN") or os.getenv("EXECUTION_LEDGER_DSN") or "").strip()
+        dsn = _sanitize_dsn(os.getenv("X01_NEON_DSN") or os.getenv("EXECUTION_LEDGER_DSN") or "")
         cid = (os.getenv("DERIBIT_TESTNET_X01_CLIENT_ID") or os.getenv("DERIBIT_TESTNET_READONLY_CLIENT_ID") or "").strip()
         csec = (os.getenv("DERIBIT_TESTNET_X01_CLIENT_SECRET") or os.getenv("DERIBIT_TESTNET_READONLY_CLIENT_SECRET") or "").strip()
+        _proj = "cryptobot-x01_New"
+        _wrole = "x01_writer"
     else:
-        dsn = (os.getenv("EXECUTION_LEDGER_DSN") or "").strip()
+        dsn = _sanitize_dsn(os.getenv("EXECUTION_LEDGER_DSN") or "")
         cid = (os.getenv("DERIBIT_TESTNET_READONLY_CLIENT_ID") or "").strip()
         csec = (os.getenv("DERIBIT_TESTNET_READONLY_CLIENT_SECRET") or "").strip()
+        _proj = "cryptobot-f09_New"
+        _wrole = "cryptobot_writer"
 
+    if not dsn:
+        dsn = _sanitize_dsn(_prompt_masked(f"Paste WRITER DSN from Neon project '{_proj}' (Database: neondb, Role: {_wrole}): "))
+    if not cid:
+        cid = _prompt_masked(f"Paste Deribit Testnet Client ID (Account: {args.account_id} -> API -> Client ID): ").strip()
+    if not csec:
+        csec = _prompt_masked(f"Paste Deribit Testnet Client Secret (Account: {args.account_id} -> API -> Client Secret): ").strip()
     if not dsn or not cid or not csec:
-        raise RuntimeError("Missing required Neon DSN or Deribit read-only credentials")
+        raise RuntimeError("Missing required Neon DSN or Deribit credentials")
 
-    mig_dsn = (os.getenv("EXECUTION_LEDGER_MIGRATION_DSN") or "").strip()
+    dsn = _apply_doh_hostaddr_if_needed(dsn)
+    mig_dsn = _sanitize_dsn(os.getenv("EXECUTION_LEDGER_MIGRATION_DSN") or "")
+    if args.mode == "repair_inconsistent_flat" and not mig_dsn:
+        mig_dsn = _sanitize_dsn(
+            _prompt_masked(f"Paste OWNER DSN from Neon project '{_proj}' (Database: neondb, Role: neondb_owner) [Enter to skip]: ")
+        )
+    if mig_dsn:
+        mig_dsn = _apply_doh_hostaddr_if_needed(mig_dsn)
     if mig_dsn:
         import psycopg
         with psycopg.connect(mig_dsn, sslmode="verify-full", autocommit=True) as mconn:
