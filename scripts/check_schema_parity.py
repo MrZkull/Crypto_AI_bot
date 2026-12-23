@@ -110,6 +110,23 @@ EXPECTED_SCHEMA_BY_LANE: dict[str, dict[str, tuple[str, ...]]] = {
         ),
         "a01_call_logs": ("log_id", "cycle_id", "model_key", "returned_model", "latency_ms", "throttled", "parse_failed"),
     },
+    "x01_extra": {
+        "x01_exercise_runs": (
+            "id",
+            "run_id",
+            "account_id",
+            "cycle_index",
+            "mode",
+            "chaos_mode",
+            "status",
+            "commit_sha",
+            "spec_hash",
+            "scenarios_json",
+            "breaches_json",
+            "payload_json",
+            "created_at_utc",
+        ),
+    },
 }
 
 EXPECTED_GRANTS_BY_ROLE: dict[str, dict[str, tuple[str, ...]]] = {
@@ -157,8 +174,11 @@ def check_schema_parity_readonly(
     role_names: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """Query information_schema.columns (+ optional has_table_privilege) read-only."""
-    key = "core" if lane in {"f09", "x01", "core"} else lane
-    expected = EXPECTED_SCHEMA_BY_LANE.get(key) or EXPECTED_SCHEMA_BY_LANE["core"]
+    if lane == "x01":
+        expected = {**EXPECTED_SCHEMA_BY_LANE["core"], **EXPECTED_SCHEMA_BY_LANE["x01_extra"]}
+    else:
+        key = "core" if lane in {"f09", "core"} else lane
+        expected = EXPECTED_SCHEMA_BY_LANE.get(key) or EXPECTED_SCHEMA_BY_LANE["core"]
     actual_columns: dict[str, set[str]] = {}
     missing_grants: dict[str, list[str]] = {}
     with conn.cursor() as cur:

@@ -69,8 +69,9 @@ _LANE_CONFIGS = {
             "011_daily_risk_tables.sql",
             "014_f09_dedup_and_shadow_book.sql",
             "015_f09_decision_audit.sql",
+            "016_x01_exercise_runs.sql",
         ),
-        "extra_rw_tables": ("daily_risk_halts",),
+        "extra_rw_tables": ("daily_risk_halts", "x01_exercise_runs"),
         "extra_append_tables": ("operator_resolutions", "f09_funnel_shadow_book"),
     },
 }

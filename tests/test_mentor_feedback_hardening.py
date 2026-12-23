@@ -423,3 +423,22 @@ def test_f10_locked_skip_summary_and_schema_parity():
     assert drift["status"] == "SCHEMA_DRIFT"
     assert drift["missing_tables"] == ["f09_decision_audit"]
     assert drift["missing_columns"] == {"order_intents": ["filled_quantity"]}
+
+
+def test_b5_spread_script_entrypoint_and_x01_migration_016():
+    import subprocess
+    import sys
+
+    proc = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "log_bar_close_spreads.py"), "--help"],
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0
+    assert "B5 Decision-Time Spread" in proc.stdout
+
+    from scripts.check_schema_parity import EXPECTED_SCHEMA_BY_LANE
+
+    assert "x01_exercise_runs" in EXPECTED_SCHEMA_BY_LANE["x01_extra"]
+    assert (ROOT / "migrations" / "016_x01_exercise_runs.sql").is_file()
+
