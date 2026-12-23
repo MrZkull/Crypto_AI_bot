@@ -115,3 +115,18 @@ def test_watchtower_and_dashboard_schema_guard_readme_and_a01_verdict():
 
     wf = Path(".github/workflows/pipeline_x01_testnet_exercise.yml").read_text(encoding="utf-8")
     assert 'cron: "7,37 * * * *"' in wf
+
+
+def test_a01_card_builder_hoisted_and_f09_exec_dedup_priority():
+    html = Path("dashboard_static/index.html").read_text(encoding="utf-8")
+    f10_start = html.index("async function fetchF10Telemetry()")
+    card_def = html.index("function buildF10OpenTradeCard(t, isShadow)")
+    cft_block = html.index("const cft = document.getElementById('f10CounterfactualsTable');")
+    # buildF10OpenTradeCard must be defined OUTSIDE (after) fetchF10Telemetry
+    assert f10_start < cft_block < card_def
+    assert "laneBtn-ALL" in html and "histLaneBtn-ALL" in html
+
+    dash = Path("dashboard.py").read_text(encoding="utf-8")
+    assert dash.count("executed_count DESC, created_at_utc ASC") >= 2
+    assert 'if lane == "ALL":' in dash
+    assert 'ex.get("average_fill_price")' in dash
