@@ -10,12 +10,13 @@ ALTER TABLE order_intents
     ADD COLUMN IF NOT EXISTS required_protection_quantity TEXT NOT NULL DEFAULT '0';
 
 -- Backfill legacy non-reduce-only entry fills as required protection.
--- Existing non-zero values are preserved.
+-- Existing non-zero values and FLAT_VERIFIED / FLAT_UNEXPLAINED rows are preserved.
 UPDATE order_intents
 SET required_protection_quantity = filled_quantity
 WHERE reduce_only = FALSE
   AND CAST(filled_quantity AS NUMERIC) > 0
-  AND CAST(required_protection_quantity AS NUMERIC) = 0;
+  AND CAST(required_protection_quantity AS NUMERIC) = 0
+  AND protection_state NOT IN ('FLAT_VERIFIED', 'FLAT_UNEXPLAINED');
 
 CREATE TABLE IF NOT EXISTS execution_mutations (
     mutation_id TEXT PRIMARY KEY,

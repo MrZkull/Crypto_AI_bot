@@ -16,6 +16,7 @@ import pandas as pd
 
 from feature_engineering import ALL_FEATURES
 from execution_policy import (
+    _file_hash as get_file_hash,
     get_policy_hash,
     get_feature_code_hash,
     get_feature_schema_hash,

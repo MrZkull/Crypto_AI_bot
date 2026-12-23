@@ -223,6 +223,7 @@ def evaluate_all_gates_readonly() -> dict[str, Any]:
     unprovoked_breaches = 0
     native_stop_fills = 0
     native_tp_fills = 0
+    data_inconsistency_runs: list[dict[str, str]] = []
     seen_run_ids: set[str] = set()
     deduped_x01_rows: list[dict[str, Any]] = []
 
@@ -264,6 +265,20 @@ def evaluate_all_gates_readonly() -> dict[str, Any]:
                 day_non_chaos_runs.setdefault(day_key, set()).add(run_id)
             else:
                 day_chaos_runs.setdefault(day_key, set()).add(run_id)
+        elif str(row.get("status")) == "LIVE_TESTNET_CHECK_FAILED":
+            live_err = str(payload.get("live_check_error") or "")
+            blockers = list(payload.get("blocking_intents") or [])
+            if (
+                "unresolved order/position intent" in live_err
+                and blockers
+                and all(str(b.get("protection_state") or "") == "FLAT_VERIFIED" for b in blockers)
+            ):
+                data_inconsistency_runs.append({
+                    "run_id": run_id,
+                    "day_utc": day_key,
+                    "window_tag": "DATA_INCONSISTENCY_009_BACKFILL",
+                    "cause": "009_execution_lifecycle.sql backfill overwrote required_protection_quantity on FLAT_VERIFIED rows",
+                })
 
     clean_dates: list[str] = []
     daily_cycle_breakdown: dict[str, dict[str, Any]] = {}
@@ -391,6 +406,12 @@ def evaluate_all_gates_readonly() -> dict[str, Any]:
             "sample_status": "INSUFFICIENT_DATA" if x01_n < min_x01_runs else "READY",
             "x01_clean_days": len(clean_dates),
             "x01_clean_dates": clean_dates,
+            "data_inconsistency_window": {
+                "tag": "DATA_INCONSISTENCY_009_BACKFILL",
+                "count": len(data_inconsistency_runs),
+                "runs": data_inconsistency_runs[:25],
+                "counted_as_strategy_failure": False,
+            },
             "daily_cycle_counts": {d: v["total_n"] for d, v in daily_cycle_breakdown.items()},
             "daily_cycle_breakdown": daily_cycle_breakdown,
             "unprovoked_breaches": unprovoked_breaches,

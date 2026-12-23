@@ -737,6 +737,7 @@ nav {
       <span class="top-stat"><span style="color:var(--blue)" id="topMonitoredCount">—</span> pairs · <span style="color:var(--cyan)" id="topTiersCount">—</span></span>
       <span class="last-upd" id="lastUpd">—</span>
       <span class="live-badge offline" id="liveBadge">OFFLINE</span>
+      <span class="panel-badge" id="quotesStaleBadge" style="display:none;background:rgba(245,158,11,0.18);color:var(--amber);border-color:var(--amber);font-weight:700;">QUOTES STALE</span>
       <button class="fbtn" id="globalReadmeBtn" onclick="openTabReadme(currentActivePageId())" title="Full Guide &amp; Trading Methods README" style="font-weight:700;border-color:var(--cyan);color:var(--cyan);padding:6px 11px;">📘 README / Guide</button>
       <button class="btn-scan" id="scanBtn" onclick="triggerScan()">▶ Scan</button>
       <button class="btn-kill" onclick="openKillModal()">🚨 Kill Switch</button>
@@ -1082,7 +1083,7 @@ nav {
         <button class="fbtn" id="histLaneBtn-F10_SHADOW_BOOK" onclick="selectTradeLane('F10_SHADOW_BOOK')">🟡 F10 Shadow Book (1D + Funding)</button>
         <button class="fbtn fbtn-lane-a01" id="histLaneBtn-A01_SHADOW" onclick="selectTradeLane('A01_SHADOW')">🤖 A01 AI Shadow</button>
         <button class="fbtn" id="histLaneBtn-LEGACY_SCANNER_ARCHIVED" onclick="selectTradeLane('LEGACY_SCANNER_ARCHIVED')">⚪ Legacy Scanner</button>
-        <button class="fbtn" onclick="fetchHistory(false, true)" style="margin-left:auto;border-color:var(--cyan);color:var(--cyan);font-weight:700;" title="Force sync Neon history">↻ Sync</button>
+        <button class="fbtn" onclick="fetchHistory(false, false)" style="margin-left:auto;border-color:var(--cyan);color:var(--cyan);font-weight:700;" title="Refresh lane history from 5m server cache">↻ Sync</button>
       </div>
 
       <div class="history-toolbar">
@@ -3747,9 +3748,19 @@ function getSymbolTier(symbol, explicitTier) {
   return '—';
 }
    
+function _inferHistoryLaneStatus(t) {
+  const lane = String(t.lane || t.tier || '').toUpperCase();
+  if (lane.includes('LEGACY')) return { label: 'ARCHIVED', color: 'var(--text3)', bg: 'rgba(148,163,184,0.14)' };
+  if (lane.includes('SHADOW') || String(t.pnl_unit || '').toUpperCase() === 'R') {
+    return { label: 'SHADOW', color: 'var(--cyan)', bg: 'rgba(34,211,238,0.14)' };
+  }
+  return { label: 'LIVE', color: 'var(--green)', bg: 'rgba(34,197,94,0.14)' };
+}
+
 function renderHistoryFiltered() {
   populateDynamicPicklists();
   const real  = getHistFiltered().filter(t => t.signal !== 'RECOVERED');
+  const isAllLanes = String(activeTradeLane || '').toUpperCase() === 'ALL';
   const isWin = t => (parseFloat(t.pnl || 0)) > 0 || ['TP1','TP2','WIN'].some(k => (t.close_reason || '').includes(k));
   const wins  = real.filter(t => isWin(t));
   const loss  = real.filter(t => !isWin(t));
@@ -3758,29 +3769,39 @@ function renderHistoryFiltered() {
   const tpnl  = real.reduce((s,t) => s + (parseFloat(t.pnl || 0)), 0);
 
   const el_t = document.getElementById('h-total');   if(el_t) el_t.textContent = total;
-  const el_w = document.getElementById('h-wins');    if(el_w) el_w.textContent = wins.length;
-  const el_l = document.getElementById('h-losses');  if(el_l) el_l.textContent = loss.length;
+  const el_w = document.getElementById('h-wins');    if(el_w) el_w.textContent = isAllLanes ? '—' : wins.length;
+  const el_l = document.getElementById('h-losses');  if(el_l) el_l.textContent = isAllLanes ? '—' : loss.length;
   const el_wr= document.getElementById('h-wr');
-  if(el_wr) { el_wr.textContent = wr ? (wr+'%') : '—'; el_wr.className = 'stat-value '+(parseFloat(wr)>=60?'green':parseFloat(wr)>=40?'amber':'red'); }
+  if(el_wr) {
+    if (isAllLanes) {
+      el_wr.textContent = '— (Mixed lanes)';
+      el_wr.className = 'stat-value';
+      el_wr.style.color = 'var(--text3)';
+    } else {
+      el_wr.style.color = '';
+      el_wr.textContent = wr ? (wr+'%') : '—';
+      el_wr.className = 'stat-value '+(parseFloat(wr)>=60?'green':parseFloat(wr)>=40?'amber':'red');
+    }
+  }
   const el_p = document.getElementById('h-pnl');
   const rTrades = real.filter(t => t.pnl_unit === 'R');
   const usdcTrades = real.filter(t => t.pnl_unit !== 'R');
   const isRUnit = real.length > 0 && rTrades.length === real.length;
-  const isMixedUnit = rTrades.length > 0 && usdcTrades.length > 0;
   if(el_p) {
-    if (isMixedUnit) {
-      const usdcSum = usdcTrades.reduce((s,t) => s + (parseFloat(t.pnl || 0)), 0);
-      const rSum = rTrades.reduce((s,t) => s + (parseFloat(t.pnl || 0)), 0);
-      el_p.textContent = `${usdcSum>=0?'+':''}${usdcSum.toFixed(2)}$ · ${rSum>=0?'+':''}${rSum.toFixed(2)}R`;
-      el_p.style.color = usdcSum>=0?'var(--green)':'var(--red)';
+    if (isAllLanes) {
+      el_p.textContent = '— (Mixed lanes)';
+      el_p.style.color = 'var(--text3)';
+    } else if (rTrades.length > 0 && usdcTrades.length > 0) {
+      el_p.textContent = '— (Mixed units)';
+      el_p.style.color = 'var(--text3)';
     } else {
-      el_p.textContent = (tpnl>0?'+':'')+tpnl.toFixed(isRUnit?3:4)+(isRUnit?' R':'');
+      el_p.textContent = (tpnl>0?'+':'')+tpnl.toFixed(isRUnit?3:4)+(isRUnit?' R':' USDC');
       el_p.style.color = tpnl>=0?'var(--green)':'var(--red)';
     }
   }
 
   const histBadge = document.getElementById('histBadge');
-  if (histBadge) histBadge.textContent = total + ' trades';
+  if (histBadge) histBadge.textContent = total + (isAllLanes ? ' rows (Mixed view)' : ' trades');
 
   const tbody = document.getElementById('histBody');
   if (!tbody) return;
@@ -3794,14 +3815,16 @@ function renderHistoryFiltered() {
     const dec = (t.entry || 1) < 10 ? 4 : 2;
     const dur = t.opened_at && t.closed_at ?
       Math.round((new Date(t.closed_at) - new Date(t.opened_at)) / 60000) + 'm' : '—';
+    const laneBadge = _inferHistoryLaneStatus(t);
+    const unitLabel = t.pnl_unit === 'R' ? ' R' : ' USDC';
     return `<tr>
       <td style="color:var(--text3);font-size:10px">${idx + 1}</td>
       <td style="color:var(--text);font-weight:700">${t.symbol}</td>
-      <td style="color:var(--text3);font-size:10px">${getSymbolTier(t.symbol, t.tier)}</td>
+      <td style="color:var(--text3);font-size:10px">${getSymbolTier(t.symbol, t.tier)} <span class="tag" style="color:${laneBadge.color};background:${laneBadge.bg};border-color:${laneBadge.color};font-size:9px;margin-left:4px;">${laneBadge.label}</span></td>
       <td><span class="tag ${t.signal==='BUY'?'buy':'sell'}">${t.signal||'—'}</span></td>
       <td style="color:var(--blue)">${fp(t.entry,dec)}</td>
       <td>${fp(t.close_price,dec)}</td>
-      <td style="color:${win?'var(--green)':'var(--red)'};font-weight:700">${(parseFloat(t.pnl || 0)>0?'+':'')}${(parseFloat(t.pnl || 0)).toFixed(t.pnl_unit==='R'?3:4)}${t.pnl_unit==='R'?' R':''}</td>
+      <td style="color:${win?'var(--green)':'var(--red)'};font-weight:700">${(parseFloat(t.pnl || 0)>0?'+':'')}${(parseFloat(t.pnl || 0)).toFixed(t.pnl_unit==='R'?3:4)}${unitLabel}</td>
       <td><span class="tag ${win?'win':'loss'}">${win?'WIN':'LOSS'}</span></td>
       <td style="color:var(--text3)">${t.opened_at?new Date(t.opened_at).toLocaleDateString():' —'}</td>
       <td style="color:var(--text3)">${dur}</td>
@@ -4656,6 +4679,14 @@ fetchA01Telemetry();
 async function refreshLiveQuotesForActiveTab() {
   if (document.hidden) return;
   const q = await apiFetch('/api/quotes/live', null);
+  const staleEl = document.getElementById('quotesStaleBadge');
+  if (staleEl) {
+    const isStale = Boolean(q && q.stale);
+    staleEl.style.display = isStale ? '' : 'none';
+    if (isStale) {
+      staleEl.title = `Showing cached live quotes (${q.age_sec != null ? q.age_sec + 's' : 'stale'})`;
+    }
+  }
   if (!q || !q.ok || !q.prices) return;
   const pageId = currentActivePageId();
   if (pageId === 'f10') fetchF10Telemetry();

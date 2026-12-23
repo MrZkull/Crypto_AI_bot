@@ -29,6 +29,59 @@ FOUR_H_MS = 4 * 3600 * 1000
 PRE_GATE_PREFIXES = ("SKIP_ZERO_VOLUME_BAR", "SKIP_YOUNG_COIN", "SKIP_OUTSIDE_TOP", "SKIP_INDICATORS_NOT_READY")
 
 
+def canonical_bar_open_ms(bar_timestamp_ms: int | str) -> int:
+    """Return canonical 4H bar open epoch ms (what f09_forward_symbol_decisions.bar_timestamp_ms stores)."""
+    return int(bar_timestamp_ms)
+
+
+def canonical_bar_close_ms(bar_open_ms: int | str, timeframe_ms: int = FOUR_H_MS) -> int:
+    """Convert canonical bar open ms (e.g. 04:00Z) to bar close ms (08:00Z, embedded in client_order_id)."""
+    return int(bar_open_ms) + int(timeframe_ms)
+
+
+def parse_f09_client_order_id(client_order_id: str) -> dict[str, Any] | None:
+    """Parse `f09e_<sym_lower>_<bar_close_ms>_<spec_tag>` into normalized join keys."""
+    m = re.match(r"^f09e_([a-z0-9]+)_(\d{10,16})(?:_([a-z0-9_]+))?$", str(client_order_id or "").strip(), re.I)
+    if not m:
+        return None
+    sym = m.group(1).upper()
+    close_ms = int(m.group(2))
+    return {
+        "symbol": sym,
+        "bar_close_ms": close_ms,
+        "bar_open_ms": close_ms - FOUR_H_MS,
+        "spec_tag": (m.group(3) or "").lower(),
+    }
+
+
+def join_decision_to_order_intent(
+    decision_row: Mapping[str, Any],
+    order_intent_row: Mapping[str, Any],
+) -> bool:
+    """Join an F09 decision row (keyed by bar_open_ms) to an order_intent (keyed by bar_close_ms)."""
+    dec_sym = str(decision_row.get("symbol") or "").strip().upper()
+    try:
+        dec_open_ms = canonical_bar_open_ms(decision_row.get("bar_timestamp_ms") or 0)
+    except (TypeError, ValueError):
+        return False
+    if not dec_sym or dec_open_ms <= 0:
+        return False
+    dec_close_ms = canonical_bar_close_ms(dec_open_ms)
+
+    parsed = parse_f09_client_order_id(
+        str(order_intent_row.get("client_order_id") or order_intent_row.get("client_label") or "")
+    )
+    if parsed is not None:
+        return parsed["symbol"] == dec_sym and parsed["bar_close_ms"] == dec_close_ms
+
+    try:
+        if order_intent_row.get("bar_close_ms") is not None:
+            return str(order_intent_row.get("symbol") or dec_sym).upper() == dec_sym and int(order_intent_row["bar_close_ms"]) == dec_close_ms
+    except (TypeError, ValueError):
+        pass
+    return False
+
+
 def _f(v: Any) -> float | None:
     try:
         x = float(v)

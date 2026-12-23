@@ -22,7 +22,10 @@ jobs:
           python-version: "3.11"
 
       - name: Install audit dependencies
-        run: python -m pip install --disable-pip-version-check numpy
+        run: python -m pip install --disable-pip-version-check numpy ruff
+
+      - name: Lint Undefined Names (F821)
+        run: ruff check --select F821 --extend-exclude train_model_v2_0.py,f09_run_contract.py,scripts/run_f09_testnet_live.py .
 
       - name: Run AI & Static Invariant Audit
         env:
