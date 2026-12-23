@@ -193,7 +193,7 @@ def _unauthorized_response():
 
 @app.before_request
 def enforce_dashboard_auth():
-    if request.endpoint == "health":
+    if request.endpoint == "health" or (request.endpoint == "api_deadman" and request.method == "GET"):
         return None
 
     # Allow GitHub Actions Watchtower/Autopsy POST pushes authenticated via EYE_WEBHOOK_SECRET
@@ -3646,6 +3646,47 @@ def health():
         "status": "ok" if ready else "not_ready",
         "time": datetime.now(timezone.utc).isoformat(),
     }), (200 if ready else 503)
+
+
+def _compute_deadman_status() -> dict:
+    """Minimal external dead-man probe (safe for free UptimeRobot/healthchecks.io, 5m cached)."""
+    now_dt = datetime.now(timezone.utc)
+    ov = _singleflight_cached("lanes_overview", _NEON_READ_CACHE_TTL_SEC, _query_all_lanes_readonly)
+    a01 = _singleflight_cached("a01_shadow_cache", _NEON_READ_CACHE_TTL_SEC, _query_a01_readonly)
+    lanes = ov.get("lanes") or {}
+
+    def _age_info(ts_raw, max_hours: float) -> dict:
+        if not ts_raw:
+            return {"age_hours": None, "max_hours": max_hours, "stale": True}
+        try:
+            if isinstance(ts_raw, (int, float)):
+                dt = datetime.fromtimestamp(float(ts_raw), tz=timezone.utc)
+            else:
+                dt = datetime.fromisoformat(str(ts_raw).replace("Z", "+00:00")).astimezone(timezone.utc)
+            age_h = round(max(0.0, (now_dt - dt).total_seconds() / 3600.0), 2)
+            return {"age_hours": age_h, "max_hours": max_hours, "stale": age_h > max_hours}
+        except Exception:
+            return {"age_hours": None, "max_hours": max_hours, "stale": True}
+
+    a01_ts = (a01.get("cycles") or [{}])[0].get("created_at") if a01.get("cycles") else None
+    lane_checks = {
+        "f09": _age_info((lanes.get("F09_LIVE_TESTNET") or {}).get("freshness_utc"), 6.0),
+        "f10": _age_info((lanes.get("F10_LIVE_TESTNET") or {}).get("freshness_utc"), 28.0),
+        "x01": _age_info((lanes.get("X01_PLUMBING_MONITOR") or {}).get("freshness_utc"), 3.0),
+        "a01": _age_info(a01_ts, 6.0),
+    }
+    all_ok = all(not v["stale"] for v in lane_checks.values())
+    return {
+        "ok": all_ok,
+        "checked_at_utc": now_dt.isoformat(),
+        "lanes": lane_checks,
+    }
+
+
+@app.route("/api/deadman", methods=["GET"])
+def api_deadman():
+    payload = _singleflight_cached("deadman_probe", _NEON_READ_CACHE_TTL_SEC, _compute_deadman_status)
+    return jsonify(payload), (200 if payload.get("ok") else 503)
 
 @app.route("/")
 def index(): return send_from_directory("dashboard_static", "index.html")

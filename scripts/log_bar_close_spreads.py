@@ -63,12 +63,28 @@ def append_weekly_spread_snapshot(
     *,
     archive_dir: Path | None = None,
     captured_at: datetime | None = None,
+    trigger_queued_at_utc: str | None = None,
 ) -> Path:
+    import os
+
     now = (captured_at or datetime.now(timezone.utc)).astimezone(timezone.utc)
     iso_year, iso_week, _ = now.isocalendar()
     out_dir = archive_dir or (REPO_ROOT / "data" / "spread_archives")
     out_dir.mkdir(parents=True, exist_ok=True)
     target = out_dir / f"{iso_year}-W{iso_week:02d}.json.gz"
+
+    queued_raw = (trigger_queued_at_utc if trigger_queued_at_utc is not None else os.getenv("F09_TRIGGER_QUEUED_AT_UTC", "")).strip()
+    queue_to_capture_gap_sec = None
+    if queued_raw:
+        try:
+            q_dt = datetime.fromisoformat(queued_raw.replace("Z", "+00:00")).astimezone(timezone.utc)
+            queue_to_capture_gap_sec = round((now - q_dt).total_seconds(), 2)
+        except Exception:
+            queue_to_capture_gap_sec = None
+
+    # Compute delay from most recent 4H boundary (00, 04, 08, 12, 16, 20 UTC)
+    bar_4h_close = now.replace(hour=(now.hour // 4) * 4, minute=0, second=0, microsecond=0)
+    capture_vs_bar_close_delay_sec = round((now - bar_4h_close).total_seconds(), 2)
 
     existing: list[dict[str, Any]] = []
     if target.exists():
@@ -78,7 +94,14 @@ def append_weekly_spread_snapshot(
         except Exception:
             existing = []
 
-    existing.append({"captured_at_utc": now.isoformat(), "instruments": list(rows)})
+    existing.append({
+        "captured_at_utc": now.isoformat(),
+        "f09_trigger_queued_at_utc": queued_raw or None,
+        "queue_to_capture_gap_sec": queue_to_capture_gap_sec,
+        "bar_close_utc": bar_4h_close.isoformat(),
+        "capture_vs_bar_close_delay_sec": capture_vs_bar_close_delay_sec,
+        "instruments": list(rows),
+    })
     with gzip.open(target, "wt", encoding="utf-8") as fh:
         json.dump(existing, fh, separators=(",", ":"))
     return target

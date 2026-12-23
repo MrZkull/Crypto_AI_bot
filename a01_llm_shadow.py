@@ -778,24 +778,54 @@ A01_BEHAVIORAL_CANARY_PACKETS: tuple[dict[str, Any], ...] = (
 )
 
 
+def evaluate_rolling_behavioral_drift(
+    daily_canary_history: Sequence[Mapping[str, Any]],
+    *,
+    window_days: int = 7,
+    min_agreement: float = 0.80,
+    min_breach_days: int = 3,
+    max_parse_failure_rate: float = 0.20,
+    min_parse_breach_days: int = 2,
+) -> dict[str, Any]:
+    """Evaluate 7-day rolling behavioral drift across daily canary snapshots.
+
+    Material drift requires sustained signal so one flipped free-tier response does NOT restart a 6-month clock:
+      - agreement_rate < min_agreement (0.80) on >= min_breach_days (3) in the trailing window_days (7) days, OR
+      - parse_failure_rate > max_parse_failure_rate (0.20) on >= min_parse_breach_days (2) days in the window.
+    """
+    trailing = list(daily_canary_history)[-int(window_days):]
+    agree_breach_days = sum(1 for d in trailing if float(d.get("agreement_rate") or 1.0) < float(min_agreement))
+    parse_breach_days = sum(1 for d in trailing if float(d.get("parse_failure_rate") or 0.0) > float(max_parse_failure_rate))
+    material_drift = (agree_breach_days >= int(min_breach_days)) or (parse_breach_days >= int(min_parse_breach_days))
+    return {
+        "window_days_evaluated": len(trailing),
+        "agreement_breach_days": agree_breach_days,
+        "parse_failure_breach_days": parse_breach_days,
+        "min_agreement_threshold": float(min_agreement),
+        "min_breach_days": int(min_breach_days),
+        "max_parse_failure_rate": float(max_parse_failure_rate),
+        "material_behavioral_drift": material_drift,
+    }
+
+
 def run_behavioral_drift_canary(
     specs: Sequence[ModelSpec],
     *,
     baseline_returned_models: Mapping[str, str] | None = None,
     baseline_actions: Mapping[str, Sequence[str]] | None = None,
+    prior_daily_history: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
     max_parse_failure_rate: float = 0.20,
-    min_action_agreement: float = 1.0,
+    min_action_agreement: float = 0.80,
     caller: Callable[[ModelSpec, Mapping[str, Any]], Mapping[str, Any]] = call_free_llm_model_safe,
 ) -> dict[str, Any]:
-    """Daily fixed-prompt behavioral drift canary tracking agreement, parse fails, fingerprints & returned_model.
+    """Daily fixed-prompt behavioral drift canary using rolling 7-day thresholds.
 
-    Pre-registered material drift threshold:
-      parse_failure_rate > max_parse_failure_rate (0.20) OR agreement_rate < min_action_agreement (1.0).
-    Trivial alias string flips alone set alias_changed=True without forcing an automatic clock reset unless
-    material_behavioral_drift=True.
+    Single-day isolated flips are logged (`daily_agreement_below_threshold`) without triggering clock reset;
+    `material_behavioral_drift` fires only when rolling 7-day agreement < 0.80 for >= 3 days OR sustained parse fails > 20%.
     """
     baseline_models = dict(baseline_returned_models or {})
     baseline_acts = dict(baseline_actions or {})
+    history_map = dict(prior_daily_history or {})
     packets = [
         (c["tag"], build_blinded_candidate_packet(c, asset_index=idx))
         for idx, c in enumerate(A01_BEHAVIORAL_CANARY_PACKETS, start=901)
@@ -833,13 +863,20 @@ def run_behavioral_drift_canary(
         if alias_changed:
             alias_changes.append({"model_key": sp.model_key, "expected": str(prev_model), "observed": returned_joined})
 
-        is_material = (pf_rate > max_parse_failure_rate) or (agreement < min_action_agreement)
+        today_entry = {"agreement_rate": round(agreement, 3), "parse_failure_rate": round(pf_rate, 3)}
+        rolling = evaluate_rolling_behavioral_drift(
+            list(history_map.get(sp.model_key) or ()) + [today_entry],
+            min_agreement=min_action_agreement,
+            max_parse_failure_rate=max_parse_failure_rate,
+        )
+        is_material = bool(rolling["material_behavioral_drift"])
         if is_material:
             material_drifts.append({
                 "model_key": sp.model_key,
                 "parse_failure_rate": round(pf_rate, 3),
                 "agreement_rate": round(agreement, 3),
                 "alias_changed": alias_changed,
+                "rolling": rolling,
             })
 
         per_model[sp.model_key] = {
@@ -849,6 +886,8 @@ def run_behavioral_drift_canary(
             "output_fingerprint": output_fp,
             "parse_failure_rate": round(pf_rate, 3),
             "agreement_rate": round(agreement, 3),
+            "daily_agreement_below_threshold": agreement < float(min_action_agreement),
+            "rolling": rolling,
             "material_behavioral_drift": is_material,
         }
 

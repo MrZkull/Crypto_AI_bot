@@ -21,6 +21,8 @@ jobs:
           cache: 'pip'
       - run: pip install -r requirements.txt
       - name: Capture Mainnet vs Testnet Spreads & +/-10 bps Depth (Zero Orders)
+        env:
+          F09_TRIGGER_QUEUED_AT_UTC: ${{ github.event.workflow_run.created_at }}
         run: python scripts/log_bar_close_spreads.py
       - name: Upload Weekly Spread Archive Artifact
         if: always()

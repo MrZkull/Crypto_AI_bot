@@ -14,12 +14,31 @@ from typing import Any, Mapping, Sequence
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
+ISOLATED_ALL_PAIRS_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS f09_all_pairs_shadow_decisions (
+    decision_id TEXT PRIMARY KEY,
+    bar_timestamp_ms BIGINT NOT NULL,
+    symbol TEXT NOT NULL,
+    instrument_name TEXT NOT NULL,
+    side TEXT NOT NULL CHECK (side IN ('BUY', 'SELL')),
+    testnet_locked BOOLEAN NOT NULL DEFAULT FALSE,
+    counts_toward_f09_strategy BOOLEAN NOT NULL DEFAULT FALSE CHECK (counts_toward_f09_strategy = FALSE),
+    spec_id TEXT NOT NULL,
+    created_at_utc TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+"""
+
+
 def evaluate_all_pairs_frozen_f09(
     decisions: Sequence[Mapping[str, Any]],
     *,
     locked_instruments: set[str] | frozenset[str] = frozenset({"ALGO_USDC-PERPETUAL", "DOGE_USDC-PERPETUAL"}),
 ) -> dict[str, Any]:
-    """Evaluate frozen-spec signals on all age-eligible pairs, tagging testnet locks separately."""
+    """Evaluate frozen-spec signals on all age-eligible pairs, tagging testnet locks separately.
+
+    Writes strictly to isolated `f09_all_pairs_shadow_decisions` with `counts_toward_f09_strategy=False`
+    so results never mix into `f09_forward_symbol_decisions` or Gate E counts.
+    """
     spec = json.loads((REPO_ROOT / "config" / "f09_spec_v1.json").read_text(encoding="utf-8"))
     max_fz = float(spec["signal_rule"]["max_abs_funding_zscore_72h"])
     min_age = float(spec["universe_rule"]["min_listing_age_days"])
@@ -52,6 +71,7 @@ def evaluate_all_pairs_frozen_f09(
             "bar_timestamp_ms": d.get("bar_timestamp_ms"),
             "side": side,
             "testnet_locked": inst in locked_instruments or str(d.get("reason_code") or "").startswith("TESTNET_UNAVAILABLE"),
+            "counts_toward_f09_strategy": False,
         }
         eligible_signals.append(row)
         if row["testnet_locked"]:
@@ -60,6 +80,8 @@ def evaluate_all_pairs_frozen_f09(
     return {
         "spec_id": spec["spec_id"],
         "mode": "ZERO_SPEC_CHANGE_ALL_AGE_ELIGIBLE_SHADOW",
+        "target_table": "f09_all_pairs_shadow_decisions",
+        "counts_toward_f09_strategy": False,
         "min_listing_age_days": min_age,
         "all_mature_signals": len(eligible_signals),
         "testnet_locked_extra_signals": len(locked_signals),

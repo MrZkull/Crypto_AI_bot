@@ -4,6 +4,7 @@ from __future__ import annotations
 import concurrent.futures
 import json
 from pathlib import Path
+import random
 import sqlite3
 import threading
 import time
@@ -11,7 +12,8 @@ import time
 import pandas as pd
 
 import dashboard
-from a01_llm_shadow import ModelSpec, load_and_verify_a01_spec, run_behavioral_drift_canary
+from a01_llm_shadow import ModelSpec, evaluate_rolling_behavioral_drift, load_and_verify_a01_spec, run_behavioral_drift_canary
+from scripts.archive_decision_inputs import verify_f09_decision_replay
 from scripts.check_schema_parity import compute_schema_parity_diff
 from scripts.f09_all_pairs_shadow import evaluate_all_pairs_frozen_f09
 from scripts.f09_funnel_report import (
@@ -22,7 +24,7 @@ from scripts.f09_funnel_report import (
     summarize_execution_sizing_and_spread,
 )
 from scripts.f10_locked_skip_report import summarize_f10_locked_skips
-from scripts.log_bar_close_spreads import compute_book_spread_and_depth_10bps
+from scripts.log_bar_close_spreads import append_weekly_spread_snapshot, compute_book_spread_and_depth_10bps
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -177,9 +179,20 @@ def test_b2_behavioral_drift_canary_separates_alias_from_material_drift():
     def broken_caller(_sp, _pkt):
         return {"action": "PASS", "p_win": 0.5, "returned_model": "gemini-3.5-flash-lite", "parse_failed": True}
 
-    rep_mat = run_behavioral_drift_canary([sp], baseline_actions={"gemini_flash_lite": acts_base}, caller=broken_caller)
+    rep_mat = run_behavioral_drift_canary(
+        [sp],
+        baseline_actions={"gemini_flash_lite": acts_base},
+        prior_daily_history={"gemini_flash_lite": [{"agreement_rate": 0.4, "parse_failure_rate": 0.0}] * 2},
+        caller=broken_caller,
+    )
     assert rep_mat["material_behavioral_drift"] is True
-    assert rep_mat["models"]["gemini_flash_lite"]["agreement_rate"] < 1.0
+    assert rep_mat["models"]["gemini_flash_lite"]["agreement_rate"] < 0.80
+
+    # Rolling check: 1 bad day in 7 (<3 days) must NOT trigger material drift; 3 bad days MUST trigger
+    single_blip = evaluate_rolling_behavioral_drift([{"agreement_rate": 0.6, "parse_failure_rate": 0.0}])
+    assert single_blip["material_behavioral_drift"] is False
+    three_bad = evaluate_rolling_behavioral_drift([{"agreement_rate": 0.6, "parse_failure_rate": 0.0}] * 3)
+    assert three_bad["material_behavioral_drift"] is True
 
 
 def test_b3_cron_delay_telemetry_flags_p90_over_10m():
@@ -294,6 +307,103 @@ def test_universe_covariates_sizing_spread_depth_and_all_pairs():
     ])
     assert ap["all_mature_signals"] == 1
     assert ap["testnet_locked_extra_signals"] == 1
+    assert ap["counts_toward_f09_strategy"] is False
+    assert ap["target_table"] == "f09_all_pairs_shadow_decisions"
+
+
+def test_pnl_join_randomized_property_invariants():
+    rng = random.Random(20261223)
+    for _ in range(50):
+        side = rng.choice(["BUY", "SELL"])
+        entry_px = round(rng.uniform(0.5, 5000.0), 4)
+        n_exits = rng.randint(1, 4)
+        parts = [round(rng.uniform(0.1, 10.0), 4) for _ in range(n_exits)]
+        total_qty = round(sum(parts), 4)
+        e_fee = round(rng.uniform(0.0, 2.0), 4)
+        e_fund = round(rng.uniform(-1.5, 1.5), 4)
+        exits = []
+        expected_gross = 0.0
+        expected_fee = e_fee
+        expected_fund = e_fund
+        for q in parts:
+            x_px = round(entry_px * rng.uniform(0.85, 1.15), 4)
+            x_fee = round(rng.uniform(0.0, 1.0), 4)
+            x_fund = round(rng.uniform(-0.5, 0.5), 4)
+            expected_gross += q * ((x_px - entry_px) if side == "BUY" else (entry_px - x_px))
+            expected_fee += x_fee
+            expected_fund += x_fund
+            exits.append({
+                "applied_filled_quantity": str(q),
+                "exit_average_fill_price": str(x_px),
+                "exit_payload_json": json.dumps({"fee_usdc": x_fee, "funding_usdc": x_fund}),
+            })
+        rec = dashboard._compute_live_intent_pnl_record(
+            {
+                "side": side,
+                "filled_quantity": str(total_qty),
+                "average_fill_price": str(entry_px),
+                "protection_state": "FLAT_VERIFIED",
+                "payload_json": json.dumps({"fee_usdc": e_fee, "funding_usdc": e_fund}),
+            },
+            exits,
+        )
+        assert rec["closed"] is True
+        assert abs(rec["net_realized_pnl_usdc"] - (expected_gross - expected_fee + expected_fund)) < 1e-4
+
+
+def test_deadman_spread_gap_and_input_replay(monkeypatch, tmp_path):
+    from datetime import datetime, timezone
+    import gzip
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    dashboard._cache.clear()
+    dashboard._cache_ts.clear()
+    monkeypatch.setattr(dashboard, "_query_all_lanes_readonly", lambda: {
+        "lanes": {
+            "F09_LIVE_TESTNET": {"freshness_utc": now_iso},
+            "F10_LIVE_TESTNET": {"freshness_utc": now_iso},
+            "X01_PLUMBING_MONITOR": {"freshness_utc": now_iso},
+        }
+    })
+    monkeypatch.setattr(dashboard, "_query_a01_readonly", lambda: {"cycles": [{"created_at": now_iso}]})
+    client = dashboard.app.test_client()
+    r_ok = client.get("/api/deadman")
+    assert r_ok.status_code == 200
+    assert r_ok.get_json()["ok"] is True
+
+    # Stale F09 -> 503
+    dashboard._cache.clear()
+    dashboard._cache_ts.clear()
+    monkeypatch.setattr(dashboard, "_query_all_lanes_readonly", lambda: {
+        "lanes": {
+            "F09_LIVE_TESTNET": {"freshness_utc": "2020-01-01T00:00:00+00:00"},
+            "F10_LIVE_TESTNET": {"freshness_utc": now_iso},
+            "X01_PLUMBING_MONITOR": {"freshness_utc": now_iso},
+        }
+    })
+    r_bad = client.get("/api/deadman")
+    assert r_bad.status_code == 503
+    assert r_bad.get_json()["lanes"]["f09"]["stale"] is True
+
+    # B5 queue-to-capture gap logging
+    p = append_weekly_spread_snapshot(
+        [{"instrument_name": "BTC_USDC-PERPETUAL"}],
+        archive_dir=tmp_path,
+        captured_at=datetime(2026, 12, 23, 8, 5, 30, tzinfo=timezone.utc),
+        trigger_queued_at_utc="2026-12-23T08:05:00+00:00",
+    )
+    with gzip.open(p, "rt", encoding="utf-8") as fh:
+        snap = json.load(fh)[-1]
+    assert snap["queue_to_capture_gap_sec"] == 30.0
+    assert snap["capture_vs_bar_close_delay_sec"] == 330.0
+
+    # Input replay determinism check
+    inp = [{"symbol": "BTCUSDT", "bar_timestamp_ms": 1000, "coin_age_days": 500, "liq_rank": 1, "volume": 10.0, "mainnet_close": 105.0, "donchian_high": 100.0, "donchian_low": 90.0, "price_vs_ema200": 2.0, "btc_ema200": 2.0, "funding_zscore_72h": 0.1}]
+    ok_rep = verify_f09_decision_replay(inp, [{"symbol": "BTCUSDT", "bar_timestamp_ms": 1000, "decision": "SIGNAL_BUY", "reason_code": "DONCHIAN_BREAKOUT_REGIME_ALIGNED"}])
+    assert ok_rep["ok"] is True
+    bad_rep = verify_f09_decision_replay(inp, [{"symbol": "BTCUSDT", "bar_timestamp_ms": 1000, "decision": "SKIP", "reason_code": "SKIP_NO_BREAKOUT"}])
+    assert bad_rep["ok"] is False
+    assert bad_rep["mismatches_count"] == 1
 
 
 def test_f10_locked_skip_summary_and_schema_parity():
