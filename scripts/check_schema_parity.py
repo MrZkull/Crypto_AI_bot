@@ -39,9 +39,9 @@ EXPECTED_SCHEMA_BY_LANE: dict[str, dict[str, tuple[str, ...]]] = {
         "execution_mutation_events": ("event_id", "mutation_id", "event_type", "state", "created_at"),
         "execution_protection_links": ("parent_intent_id", "protective_intent_id", "active", "updated_at"),
         "execution_exit_links": ("parent_intent_id", "exit_intent_id", "applied_filled_quantity", "updated_at"),
-        "account_risk_snapshots": ("account_id", "created_at_utc"),
-        "daily_risk_halts": ("account_id", "created_at_utc"),
-        "risk_capture_leases": ("account_id",),
+        "account_risk_snapshots": ("exchange", "environment", "account_id", "currency", "observed_at", "equity", "source"),
+        "daily_risk_halts": ("exchange", "environment", "account_id", "utc_day", "reason", "baseline_equity", "current_equity", "loss_fraction", "observed_at"),
+        "risk_capture_leases": ("lease_key", "owner_id", "expires_at", "updated_at", "fencing_token"),
         "f09_forward_cycles": (
             "cycle_id",
             "account_id",

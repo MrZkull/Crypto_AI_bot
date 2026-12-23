@@ -442,3 +442,11 @@ def test_b5_spread_script_entrypoint_and_x01_migration_016():
     assert "x01_exercise_runs" in EXPECTED_SCHEMA_BY_LANE["x01_extra"]
     assert (ROOT / "migrations" / "016_x01_exercise_runs.sql").is_file()
 
+    sql_011 = (ROOT / "migrations" / "011_daily_risk_tables.sql").read_text(encoding="utf-8")
+    for tbl in ("account_risk_snapshots", "daily_risk_halts", "risk_capture_leases"):
+        for col in EXPECTED_SCHEMA_BY_LANE["core"][tbl]:
+            assert col in sql_011, f"{col} missing from 011_daily_risk_tables.sql for {tbl}"
+    sql_016 = (ROOT / "migrations" / "016_x01_exercise_runs.sql").read_text(encoding="utf-8")
+    for col in EXPECTED_SCHEMA_BY_LANE["x01_extra"]["x01_exercise_runs"]:
+        assert col in sql_016, f"{col} missing from 016_x01_exercise_runs.sql"
+
