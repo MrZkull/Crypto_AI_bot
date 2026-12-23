@@ -727,14 +727,115 @@ def generate_pdf_bytes(scope: str, summary: dict, trades: list) -> bytes:
     buffer.seek(0)
     return buffer.getvalue()
 
-def check_deribit_health():
+def _deribit_health_probe() -> dict:
+    """Probe Deribit Testnet public & read-only availability to detect maintenance / paused trading."""
+    now_iso = datetime.now(timezone.utc).isoformat()
+    base = os.getenv("DERIBIT_BASE_URL", "https://test.deribit.com/api/v2").strip().rstrip("/")
     try:
-        r = requests.get("https://test.deribit.com/api/v2/public/test", timeout=3)
-        if r.status_code == 200:
-            return {"status": "ONLINE", "msg": "Deribit Operational", "code": 200}
-        return {"status": "MAINTENANCE", "msg": f"Deribit Code {r.status_code}", "code": r.status_code}
-    except Exception as e:
-        return {"status": "OFFLINE", "msg": "Deribit Unreachable", "code": 0}
+        r = requests.get(f"{base}/public/test", timeout=4)
+        if r.status_code != 200:
+            return {
+                "status": "MAINTENANCE",
+                "maintenance": True,
+                "msg": f"Deribit Testnet returned HTTP {r.status_code} (maintenance/degraded).",
+                "code": r.status_code,
+                "checked_at_utc": now_iso,
+            }
+        body_test = r.json() if r.content else {}
+        if "error" in body_test:
+            err = body_test["error"]
+            return {
+                "status": "MAINTENANCE",
+                "maintenance": True,
+                "msg": f"Deribit RPC error {err.get('code')}: {err.get('message')}",
+                "code": r.status_code,
+                "checked_at_utc": now_iso,
+            }
+    except Exception:
+        return {
+            "status": "OFFLINE",
+            "maintenance": True,
+            "msg": "Deribit Testnet unreachable (network timeout or maintenance).",
+            "code": 0,
+            "checked_at_utc": now_iso,
+        }
+
+    # Check exchange lock status & perpetual market state (public/test stays 200 even during paused trading)
+    try:
+        rs = requests.get(f"{base}/public/status", timeout=4)
+        if rs.status_code != 200:
+            return {
+                "status": "MAINTENANCE",
+                "maintenance": True,
+                "msg": f"Deribit /public/status HTTP {rs.status_code}.",
+                "code": rs.status_code,
+                "checked_at_utc": now_iso,
+            }
+        st_json = rs.json() or {}
+        if "error" in st_json:
+            err = st_json["error"]
+            return {
+                "status": "MAINTENANCE",
+                "maintenance": True,
+                "msg": f"Deribit /public/status error: {err.get('message') or err}",
+                "code": 503,
+                "checked_at_utc": now_iso,
+            }
+        st_res = st_json.get("result") or {}
+        locked_raw = st_res.get("locked")
+        locked_norm = str(locked_raw).strip().lower()
+        if locked_raw is True or locked_norm in {"true", "all", "yes"}:
+            return {
+                "status": "MAINTENANCE",
+                "maintenance": True,
+                "msg": "Deribit Testnet matching engine locked (maintenance).",
+                "code": 503,
+                "checked_at_utc": now_iso,
+            }
+    except Exception:
+        return {
+            "status": "MAINTENANCE",
+            "maintenance": True,
+            "msg": "Deribit /public/status check failed.",
+            "code": 0,
+            "checked_at_utc": now_iso,
+        }
+
+    try:
+        rt = requests.get(f"{base}/public/ticker", params={"instrument_name": "BTC_USDC-PERPETUAL"}, timeout=4)
+        tj = rt.json() or {}
+        if rt.status_code != 200 or "error" in tj:
+            err = tj.get("error") or {}
+            return {
+                "status": "MAINTENANCE",
+                "maintenance": True,
+                "msg": f"Deribit perpetual ticker unavailable: {err.get('message') or f'HTTP {rt.status_code}'}",
+                "code": rt.status_code,
+                "checked_at_utc": now_iso,
+            }
+        inst_state = str((tj.get("result") or {}).get("state") or "").strip().lower()
+        if inst_state and inst_state != "open":
+            return {
+                "status": "MAINTENANCE",
+                "maintenance": True,
+                "msg": f"Deribit perpetual market state is '{inst_state}' (trading paused/settlement).",
+                "code": 503,
+                "checked_at_utc": now_iso,
+            }
+    except Exception:
+        pass
+
+    return {
+        "status": "ONLINE",
+        "maintenance": False,
+        "msg": "Deribit Operational",
+        "code": 200,
+        "checked_at_utc": now_iso,
+    }
+
+
+def check_deribit_health():
+    return _singleflight_cached("deribit_health_probe", 45.0, _deribit_health_probe)
 
 _gh_sync_state = {"ok": True, "last_success_at": None, "last_error": None}
 
@@ -3044,6 +3145,13 @@ def api_live_quotes():
     })
 
 
+@app.route("/api/deribit/health", methods=["GET"])
+def api_deribit_health():
+    """Return 45s-cached Deribit Testnet maintenance/operational status (zero Neon DB queries)."""
+    res = check_deribit_health()
+    return jsonify({"ok": True, **res})
+
+
 def _query_all_lanes_readonly() -> dict:
     """Read-only Neon + local archived view for all strictly separated lanes."""
     now_iso = datetime.now(timezone.utc).isoformat()
@@ -3184,11 +3292,13 @@ def _query_all_lanes_readonly() -> dict:
                         )
                         f09_intents = [dict(r) for r in cur.fetchall()]
                         f09_exits_by_parent: dict[str, list[dict]] = {}
+                        f09_prot_by_parent: dict[str, dict[str, Any]] = {}
                         if f09_intents:
                             f09_pids = [str(r["intent_id"]) for r in f09_intents]
                             cur.execute(
                                 """
                                 SELECT eel.parent_intent_id, eel.applied_filled_quantity,
+                                       ex.intent_id AS child_intent_id,
                                        ex.average_fill_price AS exit_average_fill_price,
                                        ex.filled_quantity AS exit_filled_quantity,
                                        ex.payload_json AS exit_payload_json,
@@ -3200,8 +3310,57 @@ def _query_all_lanes_readonly() -> dict:
                                 """,
                                 (f09_pids,),
                             )
+                            seen_child_exits: dict[str, set[str]] = {}
                             for exr in cur.fetchall():
-                                f09_exits_by_parent.setdefault(str(exr["parent_intent_id"]), []).append(dict(exr))
+                                pid_s = str(exr["parent_intent_id"])
+                                cid_s = str(exr.get("child_intent_id") or "")
+                                if cid_s:
+                                    seen_child_exits.setdefault(pid_s, set()).add(cid_s)
+                                f09_exits_by_parent.setdefault(pid_s, []).append(dict(exr))
+
+                            cur.execute(
+                                """
+                                SELECT epl.parent_intent_id, epl.active,
+                                       pr.intent_id AS child_intent_id,
+                                       pr.exchange_order_id, pr.client_order_id,
+                                       pr.filled_quantity AS prot_filled_quantity,
+                                       pr.average_fill_price AS prot_average_fill_price,
+                                       pr.payload_json AS prot_payload_json,
+                                       pr.updated_at AS prot_updated_at
+                                FROM execution_protection_links epl
+                                JOIN order_intents pr ON pr.intent_id = epl.protective_intent_id
+                                WHERE epl.parent_intent_id = ANY(%s)
+                                ORDER BY epl.updated_at DESC
+                                """,
+                                (f09_pids,),
+                            )
+                            for pr in cur.fetchall():
+                                pid_s = str(pr["parent_intent_id"])
+                                cid_s = str(pr.get("child_intent_id") or "")
+                                ppayload = _extract_json_dict(pr.get("prot_payload_json"))
+                                if bool(pr.get("active")) and pid_s not in f09_prot_by_parent:
+                                    stop_px = float(ppayload.get("trigger_price") or ppayload.get("stop_price") or ppayload.get("price") or 0.0)
+                                    f09_prot_by_parent[pid_s] = {
+                                        "stop": stop_px,
+                                        "protective_order_id": str(pr.get("exchange_order_id") or pr.get("client_order_id") or ""),
+                                    }
+                                prot_filled = abs(float(pr.get("prot_filled_quantity") or 0.0))
+                                if prot_filled > 0.0 and cid_s not in seen_child_exits.get(pid_s, set()):
+                                    seen_child_exits.setdefault(pid_s, set()).add(cid_s)
+                                    f09_exits_by_parent.setdefault(pid_s, []).append({
+                                        "parent_intent_id": pid_s,
+                                        "applied_filled_quantity": pr.get("prot_filled_quantity"),
+                                        "exit_average_fill_price": pr.get("prot_average_fill_price"),
+                                        "exit_filled_quantity": pr.get("prot_filled_quantity"),
+                                        "exit_payload_json": pr.get("prot_payload_json"),
+                                        "exit_updated_at": pr.get("prot_updated_at"),
+                                    })
+
+                        open_syms_f09 = {
+                            (str(oi.get("instrument_id") or "").split("_")[0] + "USDT" if "_" in str(oi.get("instrument_id") or "") else str(oi.get("instrument_id") or ""))
+                            for oi in f09_intents
+                        }
+                        f09_live_px_map = _fetch_f10_live_prices(open_syms_f09) if open_syms_f09 else {}
                         for oi in f09_intents:
                             lbl = str(oi.get("client_order_id") or oi.get("intent_id") or "")
                             if lbl:
@@ -3209,30 +3368,45 @@ def _query_all_lanes_readonly() -> dict:
                             inst = str(oi.get("instrument_id") or "")
                             sym_oi = inst.split("_")[0] + "USDT" if "_" in inst else inst
                             ts_oi = datetime.fromtimestamp(float(oi["created_at"]), tz=timezone.utc).isoformat()
+                            live_sym_px = f09_live_px_map.get(sym_oi)
                             pnl_rec = _compute_live_intent_pnl_record(
                                 oi,
                                 f09_exits_by_parent.get(str(oi["intent_id"]), []),
+                                live_price=live_sym_px,
                             )
                             ts_upd_oi = datetime.fromtimestamp(float(pnl_rec["latest_exit_ts"] or oi["updated_at"]), tz=timezone.utc).isoformat()
                             px_oi = float(oi.get("average_fill_price") or 0.0)
                             shown_close = pnl_rec["avg_exit_price"] if pnl_rec["exit_qty"] > 0 else px_oi
                             shown_pnl = pnl_rec["net_realized_pnl_usdc"] if (pnl_rec["closed"] or pnl_rec["exit_qty"] > 0) else 0.0
                             pstate_str = str(oi.get("protection_state") or oi.get("state") or "F09_TESTNET_EXEC")
-                            if not pnl_rec["closed"] and not any(str(op.get("client_label") or "") == lbl for op in f09_live["open_trades"]):
-                                f09_live["open_trades"].append({
-                                    "lane": "F09_LIVE_TESTNET",
-                                    "lane_badge": "F09 LIVE TESTNET · f09_",
-                                    "symbol": sym_oi,
-                                    "instrument_name": inst,
-                                    "signal": str(oi.get("side") or "BUY").upper(),
-                                    "entry": px_oi,
-                                    "live_price": px_oi,
-                                    "stop": 0.0,
-                                    "qty": abs(float(oi.get("filled_quantity") or oi.get("quantity") or 0.0)),
-                                    "unrealised": pnl_rec["net_unrealized_pnl_usdc"],
-                                    "client_label": lbl or "f09_",
-                                    "opened_at": ts_oi,
-                                })
+                            prot_meta = f09_prot_by_parent.get(str(oi["intent_id"])) or {}
+                            if not pnl_rec["closed"]:
+                                matched_op = next((op for op in f09_live["open_trades"] if str(op.get("client_label") or "") == lbl), None)
+                                if matched_op is not None:
+                                    if float(matched_op.get("stop") or 0.0) <= 0.0 and float(prot_meta.get("stop") or 0.0) > 0.0:
+                                        matched_op["stop"] = prot_meta["stop"]
+                                    matched_op["trailing_only"] = True
+                                    if live_sym_px and live_sym_px > 0:
+                                        matched_op["live_price"] = round(live_sym_px, 6)
+                                        matched_op["unrealised"] = pnl_rec["net_unrealized_pnl_usdc"]
+                                else:
+                                    f09_live["open_trades"].append({
+                                        "lane": "F09_LIVE_TESTNET",
+                                        "lane_badge": "F09 LIVE TESTNET · f09_",
+                                        "symbol": sym_oi,
+                                        "instrument_name": inst,
+                                        "signal": str(oi.get("side") or "BUY").upper(),
+                                        "entry": px_oi,
+                                        "live_price": round(float(live_sym_px or px_oi), 6),
+                                        "stop": float(prot_meta.get("stop") or 0.0),
+                                        "trailing_only": True,
+                                        "protective_order_id": prot_meta.get("protective_order_id") or "",
+                                        "qty": abs(float(oi.get("filled_quantity") or oi.get("quantity") or 0.0)),
+                                        "unrealised": pnl_rec["net_unrealized_pnl_usdc"],
+                                        "client_label": lbl or "f09_",
+                                        "opened_at": ts_oi,
+                                    })
+                                continue
                             f09_live["history"].append({
                                 "lane": "F09_LIVE_TESTNET",
                                 "lane_badge": "F09 LIVE TESTNET · f09_",
@@ -3251,8 +3425,8 @@ def _query_all_lanes_readonly() -> dict:
                                 "fees_usdc": pnl_rec["fees_usdc"],
                                 "funding_usdc": pnl_rec["funding_usdc"],
                                 "exit_fills_count": pnl_rec["exit_fills_count"],
-                                "closed": pnl_rec["closed"],
-                                "close_reason": f"{pstate_str} · {pnl_rec['exit_fills_count']} exit(s)" if pnl_rec["closed"] else f"OPEN ({pstate_str})",
+                                "closed": True,
+                                "close_reason": f"{pstate_str} · {pnl_rec['exit_fills_count']} exit(s)",
                                 "opened_at": ts_oi,
                                 "closed_at": ts_upd_oi,
                                 "client_label": lbl or "f09_",

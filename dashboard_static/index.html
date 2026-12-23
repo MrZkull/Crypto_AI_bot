@@ -2299,6 +2299,7 @@ function applyDashboardState(d) {
     document.getElementById('statPairsCount').textContent = `${pairs} pairs`;
     document.getElementById('statSigToday').textContent = d.status.today_signals || 0;
     document.getElementById('statSigSub').textContent   = (d.status.today_buys || 0) + ' BUY · ' + (d.status.today_sells || 0) + ' SELL';
+    updateDeribitBanner(d.status.deribit_status);
   }
 
   if (d.balance) {
@@ -2544,6 +2545,36 @@ async function releaseCooldown(symbol) {
   }
 }
 
+function updateDeribitBanner(ds) {
+  const banner = document.getElementById('deribitAlertBanner');
+  if (!banner) return;
+  if (!ds || (!ds.maintenance && String(ds.status || '').toUpperCase() === 'ONLINE')) {
+    banner.style.display = 'none';
+    return;
+  }
+  const st = String(ds.status || 'MAINTENANCE').toUpperCase();
+  if (st === 'ONLINE') {
+    banner.style.display = 'none';
+    return;
+  }
+  const titleEl = document.getElementById('deribitAlertTitle');
+  const textEl = document.getElementById('deribitAlertText');
+  if (titleEl) {
+    titleEl.textContent = st === 'OFFLINE' ? 'DERIBIT TESTNET OFFLINE / UNREACHABLE' : 'DERIBIT TESTNET MAINTENANCE DETECTED';
+  }
+  if (textEl) {
+    const ts = ds.checked_at_utc ? ` · Checked ${String(ds.checked_at_utc).slice(11, 19)}Z` : '';
+    textEl.textContent = `${ds.msg || 'Testnet maintenance / paused trading detected. Scanning paused until recovery.'}${ts}`;
+  }
+  banner.style.display = 'flex';
+}
+
+async function refreshDeribitHealth() {
+  if (document.hidden) return;
+  const dh = await apiFetch('/api/deribit/health', null);
+  if (dh && dh.ok) updateDeribitBanner(dh);
+}
+
 async function fetchStatus() {
   const d = await apiFetch('/api/status', null);
   if (!d || !d.ok) {
@@ -2551,6 +2582,7 @@ async function fetchStatus() {
     document.getElementById('liveBadge').className   = 'live-badge offline';
     return;
   }
+  updateDeribitBanner(d.deribit_status);
 
   document.getElementById('liveBadge').textContent = 'LIVE';
   document.getElementById('liveBadge').className   = 'live-badge';
@@ -3324,13 +3356,25 @@ function buildTradeProgress(t, isBuy, pnl, sigCol) {
   const live   = parseFloat(t.live_price || 0);
   const tp1Hit = t.tp1_hit || false;
 
-  if (!entry || sl <= 0 || (tp1 <= 0 && tp2 <= 0)) {
+  const isTrailingOnly = Boolean(t.trailing_only) || (String(t.lane || '').startsWith('F09') && tp1 <= 0 && tp2 <= 0);
+  if (!entry || sl <= 0 || (!isTrailingOnly && tp1 <= 0 && tp2 <= 0)) {
     return `<div style="padding:8px 0">
       <div style="height:6px;background:rgba(244,63,94,0.15);border-radius:3px;border:1px dashed var(--red)"></div>
       <div style="display:flex;justify-content:space-between;align-items:center;margin-top:6px">
         <span style="font-size:10px;color:var(--red);font-weight:700">⚠️ SL/TP Missing on Deribit</span>
         <button onclick="healTradeBracket('${t.symbol}')" class="fbtn" style="border-color:var(--blue);color:var(--blue);padding:3px 8px;font-size:10px;">🛡️ Attach SL/TP</button>
       </div>
+    </div>`;
+  }
+  if (isTrailingOnly && tp1 <= 0 && tp2 <= 0) {
+    const riskD = Math.max(1e-8, Math.abs(entry - sl));
+    const curR = isBuy ? ((live - entry) / riskD) : ((entry - live) / riskD);
+    return `<div style="padding:8px 0">
+      <div style="display:flex;justify-content:space-between;font-family:var(--mono);font-size:10px;color:var(--text2);margin-bottom:4px;">
+        <span>ATR Trailing Stop Active: <b style="color:var(--amber)">$${fmt(sl, (entry < 10 ? 4 : 2))}</b></span>
+        <span style="color:${curR >= 0 ? 'var(--green)' : 'var(--red)'};font-weight:700;">Live ${curR >= 0 ? '+' : ''}${curR.toFixed(2)}R</span>
+      </div>
+      <div style="font-size:10px;color:var(--text3);">No fixed TP1/TP2 — exits strictly via ATR trailing stop on Deribit.</div>
     </div>`;
   }
 
@@ -4700,6 +4744,7 @@ setInterval(() => {
 }, 300000);
 setInterval(() => {
   if (document.hidden) return;
+  refreshDeribitHealth();
   const pageId = currentActivePageId();
   if (pageId === 'paper') fetchPaperState();
   else if (pageId === 'f10') fetchF10Telemetry();
