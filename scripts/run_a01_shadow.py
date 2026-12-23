@@ -39,6 +39,7 @@ from a01_llm_shadow import (
     call_free_llm_model_safe,
     compute_brier_score,
     load_and_verify_a01_spec,
+    run_behavioral_drift_canary,
     score_replay_predictions,
 )
 from config import SYMBOLS
@@ -418,6 +419,7 @@ def run_a01_shadow_cycle(
     model_caller: Any = call_free_llm_model_safe,
     now_utc: datetime | None = None,
     report_dir: Path | None = None,
+    run_behavioral_canary: bool | None = None,
 ) -> dict[str, Any]:
     spec_cfg = load_and_verify_a01_spec()
     inv = spec_cfg.get("invariants") or {}
@@ -582,6 +584,29 @@ def run_a01_shadow_cycle(
     rep_path.parent.mkdir(parents=True, exist_ok=True)
     rep_path.write_text(weekly_md, encoding="utf-8")
 
+    behavioral_canary: dict[str, Any] | None = None
+    # Run B2 daily behavioral drift canary explicitly or once per UTC day in live runs when cap permits
+    should_canary = (
+        bool(run_behavioral_canary)
+        if run_behavioral_canary is not None
+        else (bars_by_symbol is None and (daily_cap - calls_used_24h) >= max(1, len(models)) * 5)
+    )
+    if should_canary:
+        canary_day_ok = True
+        try:
+            recent_cyc = store.fetchall(
+                "SELECT payload_json FROM a01_shadow_cycles WHERE created_at >= ? ORDER BY created_at DESC LIMIT 12",
+                (now_ts - 86400.0,),
+            )
+            for rc in recent_cyc:
+                if "behavioral_canary" in str(rc.get("payload_json") or ""):
+                    canary_day_ok = False
+                    break
+        except Exception:
+            canary_day_ok = True
+        if canary_day_ok or bool(run_behavioral_canary):
+            behavioral_canary = run_behavioral_drift_canary(models, caller=model_caller)
+
     return {
         "cycle_id": cycle_id,
         "prompt_hash": A01_PROMPT_HASH,
@@ -589,6 +614,7 @@ def run_a01_shadow_cycle(
         "candidates_detected": len(candidates),
         "decisions_logged": logged,
         "outcomes_resolved": resolved_cnt,
+        "behavioral_drift_canary": behavioral_canary,
         "weekly_report_path": str(rep_path),
     }
 

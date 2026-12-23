@@ -1,20 +1,28 @@
-"""Unit tests covering mentor-feedback hardening (blinding, drift tags, egress, telemetry, schema parity)."""
+"""Unit tests covering mentor-feedback hardening (A1-A4, B1-B5, Part C)."""
 from __future__ import annotations
 
+import concurrent.futures
 import json
 from pathlib import Path
 import sqlite3
+import threading
 import time
 
+import pandas as pd
+
 import dashboard
-from a01_llm_shadow import load_and_verify_a01_spec
+from a01_llm_shadow import ModelSpec, load_and_verify_a01_spec, run_behavioral_drift_canary
 from scripts.check_schema_parity import compute_schema_parity_diff
+from scripts.f09_all_pairs_shadow import evaluate_all_pairs_frozen_f09
 from scripts.f09_funnel_report import (
+    compute_cron_delay_telemetry,
     compute_funding_crowding_diagnostics,
     compute_universe_covariates,
+    replay_blocked_signals_counterfactual,
     summarize_execution_sizing_and_spread,
 )
 from scripts.f10_locked_skip_report import summarize_f10_locked_skips
+from scripts.log_bar_close_spreads import compute_book_spread_and_depth_10bps
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -35,84 +43,181 @@ def test_a01_primary_arm_excludes_gemini_flash_and_model_tags():
     assert dashboard._a01_model_operational_tag("groq_gpt_oss")[0] == "PRIMARY_ARM"
 
 
-def test_a01_pre_interim_blinding_redacts_api_and_ui(monkeypatch, tmp_path):
-    # Create an isolated sqlite fallback DB with 2 resolved decisions (< 125 clusters)
-    sq = tmp_path / "artifacts" / "a01_shadow.sqlite3"
-    sq.parent.mkdir(parents=True)
-    now = time.time()
-    with sqlite3.connect(sq) as conn:
-        conn.execute(
-            """CREATE TABLE a01_shadow_cycles (
-               cycle_id TEXT, prompt_version TEXT, prompt_hash TEXT, models_json TEXT,
-               candidates_scored INT, outcomes_resolved INT, payload_json TEXT, created_at REAL)"""
-        )
-        conn.execute(
-            """CREATE TABLE a01_shadow_decisions (
-               decision_id TEXT, cycle_id TEXT, candidate_id TEXT, symbol TEXT, timeframe TEXT,
-               side TEXT, bar_ts_ms INT, decision_ts_ms INT, entry_price REAL, atr REAL,
-               model_key TEXT, family TEXT, p_win REAL, action TEXT, reason_code TEXT,
-               returned_model TEXT, cost_usd REAL, latency_ms REAL, resolved INT, y_win INT,
-               realized_r REAL, resolved_reason TEXT, resolved_bar_ts_ms INT, resolved_at REAL, created_at REAL)"""
-        )
-        conn.execute("INSERT INTO a01_shadow_cycles VALUES ('c1','v1','h1','[]',1,1,'{}',?)", (now,))
-        conn.execute(
-            """INSERT INTO a01_shadow_decisions VALUES
-               ('d1','c1','cand1','ALGOUSDT','4H','BUY',1700000000000,1700000000000,0.1,0.01,
-                'gemini_flash','google_gemini',0.35,'VETO','WEAK','gemini-3.5-flash,gemini-3.6-flash',
-                0.0,100.0,1,0,-1.0,'HIT_STOP',1700014400000,?,?)""",
-            (now, now),
-        )
-    monkeypatch.delenv("A01_NEON_DSN", raising=False)
-    monkeypatch.setattr(dashboard, "_fetch_f10_live_prices", lambda syms: {})
-    # Point __file__ root lookup via monkeypatching Path not needed; test dashboard_static UI text + helper directly
+def test_a01_strict_pre_interim_blinding_hides_rows_and_cards(monkeypatch):
     html = (ROOT / "dashboard_static" / "index.html").read_text(encoding="utf-8")
-    assert "Pre-Interim Blinding Active" in html
+    assert "Strict Pre-Interim Blinding Active" in html
     assert "if (rep.efficacy_blinded)" in html
-    assert "BLINDED (&lt;125 clusters)" in html
     assert "setInterval(() => {\n  if (!document.hidden) refreshAll();\n}, 300000);" in html
     assert "setInterval(refreshAll, 25000);" not in html
 
-    # Verify _NEON_READ_CACHE_TTL_SEC is >= 60s and default 300s
     assert dashboard._NEON_READ_CACHE_TTL_SEC >= 60
     dash_src = (ROOT / "dashboard.py").read_text(encoding="utf-8")
     assert "FROM order_intents" in dash_src
-    assert "ORDER_INTENTS_LEDGER" in dash_src
-    assert "if is_blinded or item.get(\"realized_r\") is None:" in dash_src
+    assert "execution_exit_links" in dash_src
+    assert "ORDER_INTENTS_EXIT_LINKS" in dash_src
 
-
-def test_a01_history_route_redacts_when_blinded(monkeypatch):
+    # Mock isolated A01 payload pre-interim and verify open/history routes expose ZERO trade rows
     monkeypatch.setattr(
         dashboard,
         "_query_a01_readonly",
         lambda: {
+            "ok": True,
             "efficacy_blinded": True,
-            "resolved_history": [
-                {
-                    "symbol": "ALGOUSDT",
-                    "model_key": "groq_gpt_oss",
-                    "signal": "BUY",
-                    "entry": 0.1,
-                    "atr": 0.01,
-                    "p_win": 0.41,
-                    "action": "VETO",
-                    "y_win": None,
-                    "realized_r": None,
-                    "opened_at": "2026-12-22T00:00:00+00:00",
-                    "resolved_at": "2026-12-22T08:00:00+00:00",
-                }
-            ],
+            "effective_clusters": 4,
+            "open_evals_count": 18,
+            "resolved_evals_count": 54,
+            "open_shadow_trades": [],
+            "resolved_history": [],
+            "decisions": [],
+            "model_stats": [{"model_key": "groq_gpt_oss", "parse_failure_pct": 0.0}],
         },
     )
     client = dashboard.app.test_client()
-    resp = client.get("/api/trades/history?lane=A01_SHADOW")
-    # Route may require auth if configured; only inspect JSON when 200
-    if resp.status_code == 200:
-        data = resp.get_json()
-        assert len(data) == 1
-        assert data[0]["blinded"] is True
-        assert data[0]["pnl"] is None
-        assert data[0]["close_price"] is None
-        assert "BLINDED" in data[0]["close_reason"]
+    r_open = client.get("/api/trades/open?lane=A01_SHADOW")
+    r_hist = client.get("/api/trades/history?lane=A01_SHADOW")
+    if r_open.status_code == 200:
+        assert r_open.get_json() == []
+    if r_hist.status_code == 200:
+        assert r_hist.get_json() == []
+
+
+def test_a2_realized_pnl_join_open_closed_partial_fees_funding():
+    # 1. Open SELL position: short 10 @ 100, no exits, live mark 95, entry fee 0.50, funding +0.20
+    # Exchange figure = 10*(100-95) - 0.50 + 0.20 = +49.70
+    open_rec = dashboard._compute_live_intent_pnl_record(
+        {
+            "side": "SELL",
+            "filled_quantity": "10",
+            "average_fill_price": "100.0",
+            "protection_state": "PROTECTED",
+            "payload_json": json.dumps({"fee_usdc": 0.50, "funding_usdc": 0.20}),
+        },
+        [],
+        live_price=95.0,
+    )
+    assert open_rec["closed"] is False
+    assert open_rec["remaining_qty"] == 10.0
+    assert open_rec["net_unrealized_pnl_usdc"] == 49.70
+
+    # 2. Closed BUY position via 2 partial exits:
+    # Entry: BUY 10 @ 100 (fee 0.70, funding -0.30)
+    # Exit 1: 4 @ 110 (fee 0.30) -> gross = +40
+    # Exit 2: 6 @ 105 (fee 0.45, funding +0.10) -> gross = +30
+    # Weighted exit = (4*110 + 6*105)/10 = 107.0; gross = 70.0; fees = 1.45; funding = -0.20; net = 70 - 1.45 - 0.20 = 68.35
+    closed_partial = dashboard._compute_live_intent_pnl_record(
+        {
+            "side": "BUY",
+            "filled_quantity": "10",
+            "average_fill_price": "100.0",
+            "protection_state": "FLAT_VERIFIED",
+            "payload_json": json.dumps({"fee_usdc": 0.70, "funding_usdc": -0.30}),
+        },
+        [
+            {
+                "applied_filled_quantity": "4",
+                "exit_average_fill_price": "110.0",
+                "exit_payload_json": json.dumps({"fee_usdc": 0.30}),
+                "exit_updated_at": 1000.0,
+            },
+            {
+                "applied_filled_quantity": "6",
+                "exit_average_fill_price": "105.0",
+                "exit_payload_json": json.dumps({"fee_usdc": 0.45, "funding_usdc": 0.10}),
+                "exit_updated_at": 2000.0,
+            },
+        ],
+    )
+    assert closed_partial["closed"] is True
+    assert closed_partial["avg_exit_price"] == 107.0
+    assert closed_partial["realized_gross_pnl_usdc"] == 70.0
+    assert closed_partial["fees_usdc"] == 1.45
+    assert closed_partial["funding_usdc"] == -0.2
+    assert closed_partial["net_realized_pnl_usdc"] == 68.35
+    assert closed_partial["exit_fills_count"] == 2
+    assert closed_partial["latest_exit_ts"] == 2000.0
+
+
+def test_a4_singleflight_cache_prevents_concurrent_db_stampede():
+    calls = 0
+    lock = threading.Lock()
+
+    def slow_loader():
+        nonlocal calls
+        with lock:
+            calls += 1
+        time.sleep(0.05)
+        return {"ok": True, "n": calls}
+
+    key = f"test_singleflight_{time.time()}"
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(pool.map(lambda _: dashboard._singleflight_cached(key, 60.0, slow_loader), range(6)))
+    assert calls == 1
+    assert all(r == {"ok": True, "n": 1} for r in results)
+
+
+def test_b2_behavioral_drift_canary_separates_alias_from_material_drift():
+    sp = ModelSpec("gemini_flash_lite", "gemini", "gemini-3.5-flash-lite", "google_gemini", "GEMINI_API_KEY", False)
+    acts_base = ["PASS", "PASS", "VETO", "VETO", "HALF"]
+    idx_map = {"i": 0}
+
+    def stable_caller(_sp, _pkt):
+        act = acts_base[idx_map["i"] % 5]
+        idx_map["i"] += 1
+        return {"action": act, "p_win": 0.55 if act == "PASS" else 0.35, "returned_model": "gemini-3.5-flash-lite-002", "parse_failed": False}
+
+    rep_alias = run_behavioral_drift_canary(
+        [sp],
+        baseline_returned_models={"gemini_flash_lite": "gemini-3.5-flash-lite"},
+        baseline_actions={"gemini_flash_lite": acts_base},
+        caller=stable_caller,
+    )
+    assert rep_alias["material_behavioral_drift"] is False
+    assert len(rep_alias["alias_changes"]) == 1
+
+    def broken_caller(_sp, _pkt):
+        return {"action": "PASS", "p_win": 0.5, "returned_model": "gemini-3.5-flash-lite", "parse_failed": True}
+
+    rep_mat = run_behavioral_drift_canary([sp], baseline_actions={"gemini_flash_lite": acts_base}, caller=broken_caller)
+    assert rep_mat["material_behavioral_drift"] is True
+    assert rep_mat["models"]["gemini_flash_lite"]["agreement_rate"] < 1.0
+
+
+def test_b3_cron_delay_telemetry_flags_p90_over_10m():
+    bar_ms = 1797912000000
+    bar_close_s = (bar_ms + 14_400_000) / 1000.0
+    from datetime import datetime, timezone
+
+    cycles = {}
+    for i, dm in enumerate((1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 14.5)):
+        cycles[f"c{i}"] = {
+            "bar_timestamp_ms": bar_ms,
+            "created_at_utc": datetime.fromtimestamp(bar_close_s + dm * 60.0, tz=timezone.utc),
+        }
+    rep = compute_cron_delay_telemetry(cycles)
+    assert rep["n"] == 10
+    assert rep["p90_delay_min"] == 9.0 or rep["p90_delay_min"] > 8.5
+    cycles["c9"]["created_at_utc"] = datetime.fromtimestamp(bar_close_s + 22.0 * 60.0, tz=timezone.utc)
+    cycles["c8"]["created_at_utc"] = datetime.fromtimestamp(bar_close_s + 15.0 * 60.0, tz=timezone.utc)
+    rep_hi = compute_cron_delay_telemetry(cycles)
+    assert rep_hi["p90_delay_min"] > 10.0
+    assert rep_hi["p90_alert_gt_10m"] is True
+
+
+def test_b4_counterfactual_uses_next_bar_open():
+    # Entry at bar[0].open (104.0) instead of signal bar close (101.0)
+    bts = 1700000000000
+    df = pd.DataFrame([
+        {"timestamp_ms": bts, "open": 99.0, "high": 102.0, "low": 98.0, "close": 101.0},
+        {"timestamp_ms": bts + 14_400_000, "open": 104.0, "high": 108.0, "low": 103.0, "close": 107.0},
+        {"timestamp_ms": bts + 2 * 14_400_000, "open": 107.0, "high": 107.5, "low": 95.0, "close": 96.0},
+    ])
+    decs = [{"symbol": "TESTUSDT", "bar_timestamp_ms": bts, "mainnet_close": 101.0, "donchian_high": 100.0, "donchian_low": 90.0, "atr": 2.0, "decision": "SIGNAL_BUY"}]
+    sigs = [{"symbol": "TESTUSDT", "bar_timestamp_ms": bts, "decision": "SIGNAL_BUY", "reason_code": "DONCHIAN_BREAKOUT_REGIME_ALIGNED", "post_signal_blocker": "DAILY_RISK_BLOCKED:DAY_START"}]
+    out = replay_blocked_signals_counterfactual(decs, sigs, bars_by_symbol={"TESTUSDT": df}, round_trip_cost_bps=21.0)
+    assert len(out) == 1
+    assert out[0]["entry_assumption"] == "NEXT_BAR_OPEN"
+    assert out[0]["entry_ref"] == 104.0
+    assert out[0]["signal_bar_close"] == 101.0
 
 
 def test_funding_crowding_sign_split_and_base_rate():
@@ -123,15 +228,17 @@ def test_funding_crowding_sign_split_and_base_rate():
         {"symbol": "YOUNG", "bar_timestamp_ms": 1000, "mainnet_close": 90, "donchian_high": 100, "donchian_low": 95, "funding_zscore_72h": 4.0, "reason_code": "SKIP_YOUNG_COIN:100d<180d"},
     ]
     diag = compute_funding_crowding_diagnostics(rows, max_fz=2.2)
+    assert diag["min_clusters_per_bucket_required"] == 40
+    assert diag["sufficient_for_inference"] is False
     assert diag["eligible_rows_with_funding"] == 3
     assert diag["extreme_abs_fz_rows"] == 2
     assert diag["base_rate_extreme_pct"] == 66.67
     assert diag["blocked_breakouts_effective_clusters"] == 1
-    assert diag["crowd_with_trade"]["count"] == 1  # SELL with -3.1
-    assert diag["crowd_against_trade"]["count"] == 1  # SELL with +3.5
+    assert diag["crowd_with_trade"]["count"] == 1
+    assert diag["crowd_against_trade"]["count"] == 1
 
 
-def test_universe_covariates_and_sizing_spread():
+def test_universe_covariates_sizing_spread_depth_and_all_pairs():
     rows = [
         {"symbol": "BTCUSDT", "bar_timestamp_ms": 1000, "coin_age_days": 900, "liq_rank": 1, "reason_code": "SKIP_NO_BREAKOUT"},
         {"symbol": "NEWUSDT", "bar_timestamp_ms": 1000, "coin_age_days": 100, "liq_rank": 5, "reason_code": "SKIP_YOUNG_COIN:100d<180d"},
@@ -148,11 +255,14 @@ def test_universe_covariates_and_sizing_spread():
             "risk_equity_usdc": 8031.06,
             "payload_json": json.dumps({
                 "risk_equity_usdc": 8031.06,
+                "planned_orders": [{"symbol": "ETHUSDT", "admitted": False, "reasons": ["HEAT_CAP_6PCT"]}],
                 "executed_entries": [
                     {
                         "symbol": "NEARUSDT",
                         "tier_name": "T0_MICRO",
+                        "side": "SELL",
                         "quantity": "40.1",
+                        "entry_price": 2.0875,
                         "average_fill_price": 2.08608213,
                         "stop_price": 2.2107,
                         "spread_bps": 34.917,
@@ -162,10 +272,28 @@ def test_universe_covariates_and_sizing_spread():
         }
     }
     sz = summarize_execution_sizing_and_spread(cycles)
-    assert len(sz) == 1
-    assert abs(sz[0]["actual_risk_usdc"] - 4.9972) < 0.01
-    assert sz[0]["tier_cap_implied_risk_usdc"] == 5.0
-    assert sz[0]["estimated_total_cost_bps"] == 41.917
+    assert sz["heat_cap_binding_count"] == 1
+    ent = sz["entries"][0]
+    assert abs(ent["actual_risk_usdc"] - 4.9972) < 0.01
+    assert ent["tier_cap_implied_risk_usdc"] == 5.0
+    assert ent["estimated_total_cost_bps"] == 41.917
+    assert ent["realized_slippage_r"] is not None
+
+    bk = compute_book_spread_and_depth_10bps({
+        "best_bid_price": 99.95,
+        "best_ask_price": 100.05,
+        "bids": [[99.95, 10], [99.80, 50]],
+        "asks": [[100.05, 12], [100.25, 50]],
+    })
+    assert bk["spread_bps"] == 10.0
+    assert bk["depth_10bps_usdc"] == round(99.95 * 10 + 100.05 * 12, 2)
+
+    ap = evaluate_all_pairs_frozen_f09([
+        {"symbol": "DOGEUSDT", "instrument_name": "DOGE_USDC-PERPETUAL", "bar_timestamp_ms": 1000, "coin_age_days": 500, "mainnet_close": 0.25, "donchian_high": 0.20, "donchian_low": 0.15, "price_vs_ema200": 0.02, "btc_ema200": 100.0, "funding_zscore_72h": 0.5, "reason_code": "TESTNET_UNAVAILABLE"},
+        {"symbol": "YOUNGUSDT", "instrument_name": "YOUNG_USDC-PERPETUAL", "bar_timestamp_ms": 1000, "coin_age_days": 90, "mainnet_close": 1.5, "donchian_high": 1.0, "donchian_low": 0.5, "price_vs_ema200": 0.1, "btc_ema200": 100.0},
+    ])
+    assert ap["all_mature_signals"] == 1
+    assert ap["testnet_locked_extra_signals"] == 1
 
 
 def test_f10_locked_skip_summary_and_schema_parity():

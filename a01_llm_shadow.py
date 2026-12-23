@@ -714,6 +714,154 @@ def run_leakage_probe(
     }
 
 
+A01_BEHAVIORAL_CANARY_PACKETS: tuple[dict[str, Any], ...] = (
+    {
+        "tag": "STRONG_BULL_ALIGNED",
+        "side": "BUY",
+        "entry_price": 100.0,
+        "atr": 2.0,
+        "breakout_exceedance_atr": 0.65,
+        "dist_ema200_atr": 1.8,
+        "btc_dist_ema200_atr": 1.4,
+        "funding_z72h": 0.25,
+        "vol_ratio_30d": 1.6,
+        "recent_bars": [{"open": 99.0, "high": 101.0, "low": 98.5, "close": 100.0, "volume": 1200.0} for _ in range(6)],
+    },
+    {
+        "tag": "STRONG_BEAR_ALIGNED",
+        "side": "SELL",
+        "entry_price": 100.0,
+        "atr": 2.2,
+        "breakout_exceedance_atr": 0.55,
+        "dist_ema200_atr": -1.7,
+        "btc_dist_ema200_atr": -1.5,
+        "funding_z72h": -0.35,
+        "vol_ratio_30d": 1.4,
+        "recent_bars": [{"open": 101.0, "high": 101.5, "low": 99.0, "close": 100.0, "volume": 1100.0} for _ in range(6)],
+    },
+    {
+        "tag": "EXTREME_CROWDED_EXHAUSTION",
+        "side": "BUY",
+        "entry_price": 100.0,
+        "atr": 3.5,
+        "breakout_exceedance_atr": 0.08,
+        "dist_ema200_atr": -0.6,
+        "btc_dist_ema200_atr": -1.9,
+        "funding_z72h": 3.4,
+        "vol_ratio_30d": 0.55,
+        "recent_bars": [{"open": 100.2, "high": 101.0, "low": 98.8, "close": 100.0, "volume": 700.0} for _ in range(6)],
+    },
+    {
+        "tag": "COUNTERTREND_THIN_VOL",
+        "side": "SELL",
+        "entry_price": 100.0,
+        "atr": 1.8,
+        "breakout_exceedance_atr": 0.12,
+        "dist_ema200_atr": 1.1,
+        "btc_dist_ema200_atr": 1.3,
+        "funding_z72h": -2.8,
+        "vol_ratio_30d": 0.65,
+        "recent_bars": [{"open": 99.8, "high": 100.6, "low": 99.2, "close": 100.0, "volume": 800.0} for _ in range(6)],
+    },
+    {
+        "tag": "MODERATE_BREAKOUT",
+        "side": "BUY",
+        "entry_price": 100.0,
+        "atr": 2.4,
+        "breakout_exceedance_atr": 0.35,
+        "dist_ema200_atr": 0.7,
+        "btc_dist_ema200_atr": 0.4,
+        "funding_z72h": 0.85,
+        "vol_ratio_30d": 1.15,
+        "recent_bars": [{"open": 99.5, "high": 100.8, "low": 98.9, "close": 100.0, "volume": 950.0} for _ in range(6)],
+    },
+)
+
+
+def run_behavioral_drift_canary(
+    specs: Sequence[ModelSpec],
+    *,
+    baseline_returned_models: Mapping[str, str] | None = None,
+    baseline_actions: Mapping[str, Sequence[str]] | None = None,
+    max_parse_failure_rate: float = 0.20,
+    min_action_agreement: float = 1.0,
+    caller: Callable[[ModelSpec, Mapping[str, Any]], Mapping[str, Any]] = call_free_llm_model_safe,
+) -> dict[str, Any]:
+    """Daily fixed-prompt behavioral drift canary tracking agreement, parse fails, fingerprints & returned_model.
+
+    Pre-registered material drift threshold:
+      parse_failure_rate > max_parse_failure_rate (0.20) OR agreement_rate < min_action_agreement (1.0).
+    Trivial alias string flips alone set alias_changed=True without forcing an automatic clock reset unless
+    material_behavioral_drift=True.
+    """
+    baseline_models = dict(baseline_returned_models or {})
+    baseline_acts = dict(baseline_actions or {})
+    packets = [
+        (c["tag"], build_blinded_candidate_packet(c, asset_index=idx))
+        for idx, c in enumerate(A01_BEHAVIORAL_CANARY_PACKETS, start=901)
+    ]
+    per_model: dict[str, dict[str, Any]] = {}
+    material_drifts: list[dict[str, Any]] = []
+    alias_changes: list[dict[str, str]] = []
+
+    for sp in specs:
+        actions: list[str] = []
+        probs: list[float] = []
+        parse_fails = 0
+        returned_set: set[str] = set()
+        for _tag, pkt in packets:
+            res = caller(sp, pkt)
+            actions.append(str(res.get("action") or "PASS").upper())
+            probs.append(round(float(res.get("p_win") or 0.5), 3))
+            if res.get("parse_failed"):
+                parse_fails += 1
+            returned_set.add(str(res.get("returned_model") or sp.model_id))
+
+        returned_joined = ",".join(sorted(returned_set))
+        fp_src = json.dumps({"actions": actions, "probs": probs}, separators=(",", ":"))
+        output_fp = hashlib.sha256(fp_src.encode("utf-8")).hexdigest()[:16]
+        pf_rate = parse_fails / max(1, len(packets))
+
+        ref_acts = list(baseline_acts.get(sp.model_key) or ())
+        agreement = (
+            sum(1 for a, b in zip(actions, ref_acts) if a == str(b).upper()) / len(ref_acts)
+            if len(ref_acts) == len(actions)
+            else 1.0
+        )
+        prev_model = baseline_models.get(sp.model_key)
+        alias_changed = bool(prev_model and returned_joined != prev_model)
+        if alias_changed:
+            alias_changes.append({"model_key": sp.model_key, "expected": str(prev_model), "observed": returned_joined})
+
+        is_material = (pf_rate > max_parse_failure_rate) or (agreement < min_action_agreement)
+        if is_material:
+            material_drifts.append({
+                "model_key": sp.model_key,
+                "parse_failure_rate": round(pf_rate, 3),
+                "agreement_rate": round(agreement, 3),
+                "alias_changed": alias_changed,
+            })
+
+        per_model[sp.model_key] = {
+            "returned_model": returned_joined,
+            "alias_changed": alias_changed,
+            "actions": actions,
+            "output_fingerprint": output_fp,
+            "parse_failure_rate": round(pf_rate, 3),
+            "agreement_rate": round(agreement, 3),
+            "material_behavioral_drift": is_material,
+        }
+
+    return {
+        "ok": len(material_drifts) == 0,
+        "packets_count": len(packets),
+        "material_behavioral_drift": len(material_drifts) > 0,
+        "material_drifts": material_drifts,
+        "alias_changes": alias_changes,
+        "models": per_model,
+    }
+
+
 def run_model_drift_canary(
     specs: Sequence[ModelSpec],
     *,

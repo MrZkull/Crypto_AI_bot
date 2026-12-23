@@ -40,6 +40,8 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           X01_LEDGER_READER_DSN: ${{ secrets.X01_LEDGER_READER_DSN }}
+          F10_LEDGER_READER_DSN: ${{ secrets.F10_LEDGER_READER_DSN }}
+          A01_NEON_DSN: ${{ secrets.A01_NEON_DSN }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
