@@ -96,4 +96,14 @@ Based on the read-only Gitleaks v8.30.1 attribution audit (`CryptoBot_Batch6G2_5
   - Perform a **quarterly restore test** into a disposable local Postgres container (`pg_restore --list` + table row counts + `scripts/check_schema_parity.py --strict`).
 - **Security Reminder:** Rotate least-privilege Neon role passwords via `scripts/setup_lane_neon_db.py --reset-passwords` (without pasting terminal output into chat) if any generated passwords were ever shared in logs or transcripts.
 
+## Mentor Feedback & Pre-Registration Clarifications (2026-12-23)
+
+- **`NEARUSDT` Trade Status & Cost Clarification (`run 51318109797`):** Confirmed **CLOSED** (`open_positions_count=0`, settled `Equity=8029.0 USDC`). Note on R-cost: `$500` tier cap shrinks notional and risk together, so cost in R equals `cost_bps / stop_distance_pct`. With a `5.97%` stop (`2.2107` vs `2.0861`), `41.9 bps` (`34.9 bps` spread + `7 bps` taker fee) equals **`~0.070R`** vs **`~0.035R`** at `21 bps` — the extra drag is from the wide spread, not small size.
+- **B1 Strict A01 Pre-Interim Blinding (`N < 125`):** Raw rows remain stored in `a01db`, while dashboard/API responses pre-interim expose operational metrics only (`models_tracked`, `open/resolved` counts, `ParseFail%`, `Throttled`, `AvgLat`, `ReturnedModel`, `Cost`) and redact all per-trade symbols, dates, entries, stops, and outcomes.
+- **B2 Material Behavioral Drift Threshold (`A01`):** Trivial `returned_model` string alias changes alone do not force a 6-month clock reset unless accompanied by **material behavioral drift** (`canary_parse_failure_rate > 0.20` OR `canary_action_agreement < 1.0` across `A01_BEHAVIORAL_CANARY_PACKETS`).
+- **B4 Counterfactual Entry Superseded (`SIGNAL_BAR_CLOSE` -> `NEXT_BAR_OPEN`):** All prior counterfactual reports using signal-bar close (including the earlier `-0.70R` and `-0.4447R` summaries in `artifacts/f09_funnel_shadow_book.json`) are **SUPERSEDED** by `NEXT_BAR_OPEN` entry simulation in `scripts/f09_funnel_report.py`.
+- **B5 Decision-Time Spread & `±10 bps` Depth Archive:** Captured passively (`0` orders) via `scripts/log_bar_close_spreads.py` and `.github/workflows/f09_spread_snapshot.yml` (`workflow_run` on F09 execution start so `.github/workflows/pipeline_f09_4h_testnet.yml` and `exec_code_hash` stay frozen) into compressed weekly files (`data/spread_archives/YYYY-Www.json.gz`).
+- **Part C Trial & Dump Policy:** `OBS_FUNDING_SIGN_SPLIT_V1` (`TRIAL-0006` in `research/trial_registry.json`) requires **`>= 40` effective bar clusters per bucket** before inference. On `cryptobot-x01-exercise` reset day (confirm exact UTC reset in Neon Console / Consumption API first), run one read-only `pg_dump` and complete a local `pg_restore` verification once.
+
+
 

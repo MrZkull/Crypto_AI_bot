@@ -315,20 +315,117 @@ def agent_a_ledger_auditor(dsn: str) -> dict[str, Any]:
                 findings["signals_blocked_by_infra"] = len(infra_blocked_list)
                 findings["infra_blocked_signals"] = infra_blocked_list[:10]
 
-                # Non-crashing schema parity audit (migrations 008–015)
+                # Multi-DB read-only schema parity audit + heartbeat (f09 neondb, f10db, a01db)
+                repo_root_str = str(Path(__file__).resolve().parent.parent)
+                if repo_root_str not in sys.path:
+                    sys.path.insert(0, repo_root_str)
+                from scripts.check_schema_parity import check_schema_parity_readonly
+
+                parity_results: dict[str, Any] = {}
+                parity_hb: dict[str, Any] = {
+                    "checked_at_utc": _utc_now().isoformat(),
+                    "f09_ran": False,
+                    "f10_ran": False,
+                    "a01_ran": False,
+                }
                 try:
-                    import sys as _sys
-                    _repo_root = str(Path(__file__).resolve().parent.parent)
-                    if _repo_root not in _sys.path:
-                        _sys.path.insert(0, _repo_root)
-                    from scripts.check_schema_parity import check_schema_parity_readonly
-                    findings["schema_parity"] = check_schema_parity_readonly(conn, lane="f09")
+                    parity_results["f09"] = check_schema_parity_readonly(conn, lane="f09")
+                    parity_hb["f09_ran"] = True
                 except Exception as _sp_exc:
-                    findings["schema_parity"] = {
-                        "ok": False,
-                        "status": "SCHEMA_CHECK_ERROR",
-                        "error": type(_sp_exc).__name__,
-                    }
+                    parity_results["f09"] = {"ok": False, "status": "SCHEMA_CHECK_ERROR", "error": type(_sp_exc).__name__}
+
+                f10_dsn = (os.getenv("F10_LEDGER_READER_DSN") or os.getenv("F10_NEON_DSN") or "").strip().strip("'").strip('"')
+                if f10_dsn:
+                    try:
+                        with psycopg.connect(f10_dsn, row_factory=dict_row, connect_timeout=10) as f10_conn:
+                            f10_conn.read_only = True
+                            parity_results["f10"] = check_schema_parity_readonly(f10_conn, lane="f10")
+                            parity_hb["f10_ran"] = True
+                            with f10_conn.cursor() as f10_cur:
+                                f10_cur.execute(
+                                    "SELECT spec_hash FROM f10_forward_cycles ORDER BY created_at DESC LIMIT 1"
+                                )
+                                row_f10 = f10_cur.fetchone()
+                                if row_f10:
+                                    findings["f10_latest_spec_hash"] = str(row_f10.get("spec_hash") or "")
+                    except Exception as _f10_exc:
+                        parity_results["f10"] = {"ok": False, "status": "SCHEMA_CHECK_ERROR", "error": type(_f10_exc).__name__}
+
+                a01_dsn = (os.getenv("A01_NEON_DSN") or "").strip().strip("'").strip('"')
+                if a01_dsn:
+                    try:
+                        with psycopg.connect(a01_dsn, row_factory=dict_row, connect_timeout=10) as a01_conn:
+                            a01_conn.read_only = True
+                            parity_results["a01"] = check_schema_parity_readonly(a01_conn, lane="a01")
+                            parity_hb["a01_ran"] = True
+                            with a01_conn.cursor() as a01_cur:
+                                a01_cur.execute(
+                                    "SELECT prompt_hash FROM a01_shadow_cycles ORDER BY created_at DESC LIMIT 1"
+                                )
+                                row_a01 = a01_cur.fetchone()
+                                if row_a01:
+                                    findings["a01_latest_prompt_hash"] = str(row_a01.get("prompt_hash") or "")
+                    except Exception as _a01_exc:
+                        parity_results["a01"] = {"ok": False, "status": "SCHEMA_CHECK_ERROR", "error": type(_a01_exc).__name__}
+
+                any_drift = any(r.get("status") == "SCHEMA_DRIFT" for r in parity_results.values())
+                findings["schema_parity"] = {
+                    "ok": not any_drift and parity_hb["f09_ran"],
+                    "status": "SCHEMA_DRIFT" if any_drift else ("OK" if parity_hb["f09_ran"] else "SCHEMA_CHECK_ERROR"),
+                    "lanes": parity_results,
+                    "missing_tables": [f"{ln}:{t}" for ln, r in parity_results.items() for t in (r.get("missing_tables") or [])],
+                    "missing_columns": {f"{ln}.{t}": cols for ln, r in parity_results.items() for t, cols in (r.get("missing_columns") or {}).items()},
+                }
+                findings["schema_parity_heartbeat"] = parity_hb
+
+                # B3: F09 cron delay telemetry (cycle_start_utc - bar_close_utc) + Part C hash drift check
+                try:
+                    cur.execute(
+                        """
+                        SELECT cycle_id, bar_timestamp_ms, spec_id, commit_sha, created_at_utc
+                        FROM f09_forward_cycles
+                        WHERE bar_timestamp_ms IS NOT NULL
+                        ORDER BY created_at_utc DESC
+                        LIMIT 42
+                        """
+                    )
+                    f09_recent = [dict(r) for r in cur.fetchall()]
+                    delays: list[float] = []
+                    for r in f09_recent:
+                        bts = int(r["bar_timestamp_ms"])
+                        ts_dt = r.get("created_at_utc")
+                        if ts_dt is not None:
+                            bar_close_s = (bts + 14_400_000) / 1000.0
+                            diff_m = (ts_dt.astimezone(timezone.utc).timestamp() - bar_close_s) / 60.0
+                            if -5.0 <= diff_m <= 720.0:
+                                delays.append(max(0.0, diff_m))
+                    delays.sort()
+                    if delays:
+                        p50_m = delays[int(0.5 * (len(delays) - 1))]
+                        p90_m = delays[int(0.9 * (len(delays) - 1))]
+                        findings["f09_cron_delay"] = {
+                            "n": len(delays),
+                            "p50_delay_min": round(p50_m, 2),
+                            "p90_delay_min": round(p90_m, 2),
+                            "max_delay_min": round(delays[-1], 2),
+                            "p90_alert": p90_m > 10.0,
+                        }
+                    else:
+                        findings["f09_cron_delay"] = {"n": 0, "p90_alert": False}
+
+                    # Hash-drift verification across pinned F09/F10/A01 specs
+                    hash_mismatches: list[str] = []
+                    if f09_recent and str(f09_recent[0].get("spec_id") or "") not in {"", "F09_SWING_4H_DONCHIAN_TRAIL_EV_META"}:
+                        hash_mismatches.append(f"f09_spec_id={f09_recent[0].get('spec_id')}")
+                    expected_f10_hash = "4c0d92f77c856946d20f0876b39f5a07b03462d9d22dc3ffd64acecee99bea92"
+                    if findings.get("f10_latest_spec_hash") and findings["f10_latest_spec_hash"] != expected_f10_hash:
+                        hash_mismatches.append(f"f10_spec_hash={findings['f10_latest_spec_hash']}")
+                    expected_a01_ph = "11adb747656ebff8d7d57c8c899626b37272d5b9be0c8a29b8450b3f9a605604"
+                    if findings.get("a01_latest_prompt_hash") and findings["a01_latest_prompt_hash"] != expected_a01_ph:
+                        hash_mismatches.append(f"a01_prompt_hash={findings['a01_latest_prompt_hash']}")
+                    findings["hash_drift"] = {"ok": len(hash_mismatches) == 0, "mismatches": hash_mismatches}
+                except Exception as _cd_exc:
+                    findings["f09_cron_delay"] = {"n": 0, "p90_alert": False, "error": type(_cd_exc).__name__}
 
                 findings["stale_unresolved_mutations_30m"] = stale_muts
     except Exception as exc:
@@ -496,6 +593,7 @@ def deterministic_judge(bundle: dict[str, Any]) -> dict[str, Any]:
         )
 
     sp = ledger.get("schema_parity") or {}
+    sp_hb = ledger.get("schema_parity_heartbeat") or {}
     if sp.get("status") == "SCHEMA_DRIFT":
         if severity == "OK":
             severity = "WARN"
@@ -504,6 +602,37 @@ def deterministic_judge(bundle: dict[str, Any]) -> dict[str, Any]:
             "LEDGER",
             "WARN",
             f"SCHEMA_DRIFT detected: missing_tables={sp.get('missing_tables') or []}, missing_columns={sp.get('missing_columns') or {}}.",
+        )
+    elif sp_hb and not sp_hb.get("f09_ran"):
+        if severity == "OK":
+            severity = "WARN"
+        _add_issue(
+            "ledger:schema_parity_skipped",
+            "LEDGER",
+            "WARN",
+            f"Schema parity heartbeat missing primary f09 check: {sp_hb}.",
+        )
+
+    cd = ledger.get("f09_cron_delay") or {}
+    if cd.get("p90_alert"):
+        if severity == "OK":
+            severity = "WARN"
+        _add_issue(
+            "ledger:f09_cron_delay_p90",
+            "PIPELINES",
+            "WARN",
+            f"F09 cron delay p90={cd.get('p90_delay_min')}m exceeded 10.0m (n={cd.get('n')}, p50={cd.get('p50_delay_min')}m).",
+        )
+
+    hd = ledger.get("hash_drift") or {}
+    if hd.get("mismatches"):
+        if severity == "OK":
+            severity = "WARN"
+        _add_issue(
+            "ledger:hash_drift",
+            "LEDGER",
+            "WARN",
+            f"Unexpected spec/prompt hash drift detected: {hd.get('mismatches')}.",
         )
 
     wf = bundle.get("agent_b_workflows", {}).get("latest_workflow_runs", {})

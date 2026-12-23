@@ -33,6 +33,8 @@ on:
       - 'tests/test_deribit_execution_gateway.py'
       - 'tests/test_execution_coordinator.py'
       - 'tests/test_deribit_execution_postgres_integration.py'
+      - 'migrations/**'
+      - 'scripts/check_schema_parity.py'
   workflow_dispatch:
 
 permissions:

@@ -503,6 +503,8 @@ def test_dashboard_a01_history_and_live_quant_endpoints(monkeypatch) -> None:
         "ok": True,
         "source": "A01_NEON_POSTGRES (AWAITING_FIRST_RUN)",
         "reason": "AWAITING_FIRST_A01_RUN",
+        "efficacy_blinded": False,
+        "effective_clusters": 130,
         "decisions": [],
         "open_shadow_trades": [],
         "resolved_history": [{

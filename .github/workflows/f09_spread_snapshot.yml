@@ -1,0 +1,34 @@
+name: F09 Decision-Time Spread & Depth Logger (Zero Hash Impact)
+
+on:
+  workflow_run:
+    workflows: ["CryptoBot AI - F09 4H Testnet Execution"]
+    types: [requested]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  capture-spreads:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+      - run: pip install -r requirements.txt
+      - name: Capture Mainnet vs Testnet Spreads & +/-10 bps Depth (Zero Orders)
+        env:
+          F09_TRIGGER_QUEUED_AT_UTC: ${{ github.event.workflow_run.created_at }}
+        run: python scripts/log_bar_close_spreads.py
+      - name: Upload Weekly Spread Archive Artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: f09-weekly-spreads-${{ github.run_id }}
+          path: data/spread_archives/*.json.gz
+          if-no-files-found: warn
+          retention-days: 90
