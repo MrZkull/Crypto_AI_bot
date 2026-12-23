@@ -226,3 +226,36 @@ def test_migration_017_constraint_and_operator_repair_plan(tmp_path):
         assert ledger.unresolved_intents(exchange="DERIBIT", environment="testnet", account_id="deribit_testnet_x01") == []
     finally:
         ledger.close()
+
+    import subprocess
+    import sys
+
+    cli_help = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "operator_resolve.py"), "--help"],
+        capture_output=True,
+        text=True,
+    )
+    assert cli_help.returncode == 0
+    assert "--inspect-intent" in cli_help.stdout
+    assert "--dsn-env" in cli_help.stdout
+
+
+def test_operator_resolve_doh_hostaddr_injection(monkeypatch):
+    import socket
+    from urllib.parse import parse_qsl, urlsplit
+    import scripts.operator_resolve as op_res
+
+    def _fail_dns(*_args, **_kwargs):
+        raise OSError("getaddrinfo failed")
+
+    monkeypatch.setattr(socket, "getaddrinfo", _fail_dns)
+    monkeypatch.setattr(op_res, "_resolve_ipv4_doh", lambda host: "3.147.25.71" if "neon.tech" in host else None)
+
+    raw = "psql 'postgresql://cryptobot_ledger_reader:pw123@ep-bitter-sound-bnryp7ri.c-10.us-east-2.aws.neon.tech/neondb?sslmode=verify-full&channel_binding=require'"
+    patched = op_res._apply_doh_hostaddr_if_needed(raw)
+    parts = urlsplit(patched)
+    q = dict(parse_qsl(parts.query))
+    assert parts.hostname == "ep-bitter-sound-bnryp7ri.c-10.us-east-2.aws.neon.tech"
+    assert q["hostaddr"] == "3.147.25.71"
+    assert q["sslmode"] == "verify-full"
+    assert q["channel_binding"] == "require"
