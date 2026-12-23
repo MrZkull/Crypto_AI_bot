@@ -544,9 +544,19 @@ nav {
   transition: all 0.15s ease;
 }
 .fbtn:hover { border-color: var(--border2); color: var(--text); }
-.fbtn.active { background: var(--blue); border-color: var(--blue); color: #fff; box-shadow: 0 1px 4px rgba(59, 130, 246, 0.3); }
-.fbtn.buy-btn.active { background: var(--green); border-color: var(--green); color: #fff; box-shadow: 0 1px 4px rgba(16, 185, 129, 0.3); }
-.fbtn.sell-btn.active { background: var(--red); border-color: var(--red); color: #fff; box-shadow: 0 1px 4px rgba(244, 63, 94, 0.3); }
+.fbtn.active { background: var(--blue); border-color: var(--blue); color: #fff !important; box-shadow: 0 1px 4px rgba(59, 130, 246, 0.35); }
+.fbtn.buy-btn.active { background: var(--green); border-color: var(--green); color: #fff !important; box-shadow: 0 1px 4px rgba(16, 185, 129, 0.35); }
+.fbtn.sell-btn.active { background: var(--red); border-color: var(--red); color: #fff !important; box-shadow: 0 1px 4px rgba(244, 63, 94, 0.35); }
+.fbtn.fbtn-lane-all { border-color: var(--blue); color: var(--blue); font-weight: 700; }
+.fbtn.fbtn-lane-all.active { background: var(--blue); border-color: var(--blue); color: #ffffff !important; }
+.fbtn.fbtn-lane-f09 { border-color: var(--green); color: var(--green); font-weight: 700; }
+.fbtn.fbtn-lane-f09.active { background: var(--green); border-color: var(--green); color: #ffffff !important; }
+.fbtn.fbtn-lane-f10 { border-color: var(--amber); color: var(--amber); font-weight: 700; }
+.fbtn.fbtn-lane-f10.active { background: var(--amber); border-color: var(--amber); color: #0b1120 !important; }
+.fbtn.fbtn-lane-a01 { border-color: var(--cyan); color: var(--cyan); font-weight: 700; }
+.fbtn.fbtn-lane-a01.active { background: var(--cyan); border-color: var(--cyan); color: #0b1120 !important; }
+.fbtn.fbtn-lane-x01 { border-color: var(--purple); color: var(--purple); font-weight: 700; }
+.fbtn.fbtn-lane-x01.active { background: var(--purple); border-color: var(--purple); color: #ffffff !important; }
 
 .fselect {
   font-family: var(--sans);
@@ -669,7 +679,7 @@ nav {
     <div class="logo-dot"></div>
     <div>
       <div class="logo-text">CryptoBot AI</div>
-      <div class="logo-sub">F09 Testnet · 4 Isolated Lanes</div>
+      <div class="logo-sub">F09 Testnet · 5 Isolated Lanes</div>
     </div>
   </div>
   <div class="sidebar-section">Navigation</div>
@@ -755,10 +765,16 @@ nav {
     <div class="scan-mode-bar active-mode" id="scanModeBar">
       <div class="logo-dot" style="width:8px;height:8px;"></div>
       <div style="flex:1">
-        <div style="font-weight:700;font-size:12px" id="smodeTitleMain">ACTIVE HOURS — Scanning every 15 minutes</div>
-        <div style="font-size:10px;opacity:0.8;margin-top:2px" id="smodeSubMain">Min confidence: Dynamic EV · Min score: 3/6 · UTC 08:00–20:00</div>
+        <div style="font-weight:700;font-size:12px" id="smodeTitleMain">LIVE MULTI-LANE ENGINE — F09 4H · F10 1D · A01 4H · X01 30m</div>
+        <div style="font-size:10px;opacity:0.85;margin-top:2px" id="smodeSubMain">Next F09 4H Bar: <span id="next4hCountdown">—</span> · Next F10 1D Bar: <span id="next1dCountdown">—</span> · Quotes refresh every 30s</div>
       </div>
       <div style="font-family:var(--mono);font-size:10px;font-weight:700;padding:3px 8px;border-radius:6px;background:rgba(0,0,0,0.15);border:1px solid currentColor" id="smodeBadge">ACTIVE</div>
+    </div>
+    <div id="lanePulseStrip" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px;margin-bottom:14px;">
+      <div class="stat-card c-green" style="padding:10px 14px;cursor:pointer;" onclick="showPage('quant')"><div class="stat-label">★ F09 4H Mainnet→Testnet</div><div class="stat-value green" style="font-size:15px" id="pulse-f09-eq">—</div><div class="stat-sub" id="pulse-f09-sub">Syncing F09 Neon...</div></div>
+      <div class="stat-card c-amber" style="padding:10px 14px;cursor:pointer;" onclick="showPage('f10')"><div class="stat-label">🟧 F10 1D Ensemble</div><div class="stat-value amber" style="font-size:15px" id="pulse-f10-val">—</div><div class="stat-sub" id="pulse-f10-sub">Syncing F10 f10db...</div></div>
+      <div class="stat-card c-cyan" style="padding:10px 14px;cursor:pointer;" onclick="showPage('a01')"><div class="stat-label">🤖 A01 AI Shadow (0 Orders)</div><div class="stat-value cyan" style="font-size:15px" id="pulse-a01-val">—</div><div class="stat-sub" id="pulse-a01-sub">Syncing A01 a01db...</div></div>
+      <div class="stat-card c-purple" style="padding:10px 14px;cursor:pointer;" onclick="showPage('x01')"><div class="stat-label">🧪 X01 Plumbing (30m)</div><div class="stat-value purple" style="font-size:15px" id="pulse-x01-val">—</div><div class="stat-sub" id="pulse-x01-sub">Syncing X01 runs...</div></div>
     </div>
     <div class="g2">
       <div class="panel">
@@ -770,7 +786,7 @@ nav {
           </div>
         </div>
         <div class="panel-body" id="openTradesBody">
-          <div class="empty"><div class="eicon" style="font-size:28px;margin-bottom:8px;">📡</div><div class="emsg">No open trades.<br>Bot scans every 15 min.</div></div>
+          <div class="empty"><div class="eicon" style="font-size:28px;margin-bottom:8px;">📡</div><div class="emsg">No open trades.<br>F09 evaluates at every closed 4H bar (00/04/08/12/16/20 UTC).</div></div>
         </div>
       </div>
       <div>
@@ -852,7 +868,7 @@ nav {
         </div>
       </div>
       <div id="signalsBody" style="padding:14px 18px;max-height:calc(100vh - 380px);overflow-y:auto">
-        <div class="empty"><div class="eicon" style="font-size:28px;margin-bottom:8px;">⚡</div><div class="emsg">No signals yet. Bot scans every 15 min.</div></div>
+        <div class="empty"><div class="eicon" style="font-size:28px;margin-bottom:8px;">⚡</div><div class="emsg">No legacy scanner signals cached. Check F09 Shadow &amp; Gates for live 4H Donchian decisions.</div></div>
       </div>
     </div>
 
@@ -916,20 +932,20 @@ nav {
       
 <div id="laneSwitcherBar" style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-bottom:12px;padding:8px 12px;background:var(--bg2);border:1px solid var(--border);border-radius:8px;">
   <span style="font-size:10px;font-weight:700;color:var(--text3);text-transform:uppercase;">Active Trade Lane (Never Pooled):</span>
-  <button class="fbtn" id="laneBtn-ALL" onclick="selectTradeLane('ALL')" style="border-color:var(--blue);color:var(--blue);font-weight:700;">🌐 ALL LANES (View Only)</button>
-  <button class="fbtn active" id="laneBtn-F09_LIVE_TESTNET" onclick="selectTradeLane('F09_LIVE_TESTNET')" style="border-color:var(--green);color:var(--green);font-weight:700;">🟢 F09 Live Testnet (f09_)</button>
+  <button class="fbtn fbtn-lane-all" id="laneBtn-ALL" onclick="selectTradeLane('ALL')">🌐 ALL LANES (View Only)</button>
+  <button class="fbtn fbtn-lane-f09 active" id="laneBtn-F09_LIVE_TESTNET" onclick="selectTradeLane('F09_LIVE_TESTNET')">🟢 F09 Live Testnet (f09_)</button>
   <button class="fbtn" id="laneBtn-F09_SHADOW_GATES" onclick="selectTradeLane('F09_SHADOW_GATES')">🔵 F09 Shadow &amp; Gates</button>
-  <button class="fbtn" id="laneBtn-F10_LIVE_TESTNET" onclick="selectTradeLane('F10_LIVE_TESTNET')" style="border-color:var(--amber);color:var(--amber);font-weight:700;">🟧 F10 Live Testnet (f10_)</button>
+  <button class="fbtn fbtn-lane-f10" id="laneBtn-F10_LIVE_TESTNET" onclick="selectTradeLane('F10_LIVE_TESTNET')">🟧 F10 Live Testnet (f10_)</button>
   <button class="fbtn" id="laneBtn-F10_SHADOW_BOOK" onclick="selectTradeLane('F10_SHADOW_BOOK')">🟡 F10 3-Variant Shadow</button>
-  <button class="fbtn" id="laneBtn-A01_SHADOW" onclick="selectTradeLane('A01_SHADOW')" style="border-color:var(--cyan);color:var(--cyan);">🤖 A01 AI Shadow</button>
-  <button class="fbtn" id="laneBtn-X01_PLUMBING_MONITOR" onclick="selectTradeLane('X01_PLUMBING_MONITOR')">🟣 X01 Plumbing (x01_)</button>
+  <button class="fbtn fbtn-lane-a01" id="laneBtn-A01_SHADOW" onclick="selectTradeLane('A01_SHADOW')">🤖 A01 AI Shadow</button>
+  <button class="fbtn fbtn-lane-x01" id="laneBtn-X01_PLUMBING_MONITOR" onclick="selectTradeLane('X01_PLUMBING_MONITOR')">🟣 X01 Plumbing (x01_)</button>
   <button class="fbtn" id="laneBtn-LEGACY_SCANNER_ARCHIVED" onclick="selectTradeLane('LEGACY_SCANNER_ARCHIVED')">⚪ Legacy 15m Scanner (Archived)</button>
   <span id="laneFreshnessBadge" style="margin-left:auto;font-family:var(--mono);font-size:10px;color:var(--text3);">Freshness: —</span>
 </div>
 
       <div class="panel-header"><span class="panel-title" id="openTradesLaneTitle">Active Positions · F09 Live Testnet (deribit_testnet_f09)</span></div>
       <div class="panel-body" id="openTradesFullBody">
-        <div class="empty"><div class="eicon" style="font-size:28px;margin-bottom:8px;">📡</div><div class="emsg">No open trades.<br>Bot scans every 15 min for signals.</div></div>
+        <div class="empty"><div class="eicon" style="font-size:28px;margin-bottom:8px;">📡</div><div class="emsg">No open trades in selected lane.<br>F09 checks every closed 4H bar; F10 checks every 1D close.</div></div>
       </div>
     </div>
   </div>
@@ -1059,13 +1075,14 @@ nav {
 
       <div id="historyLaneSwitcherBar" style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:0 16px 10px 16px;padding:8px 12px;background:var(--bg2);border:1px solid var(--border);border-radius:8px;">
         <span style="font-size:10px;font-weight:700;color:var(--text3);text-transform:uppercase;">History Lane (Never Pooled):</span>
-        <button class="fbtn" id="histLaneBtn-ALL" onclick="selectTradeLane('ALL')" style="border-color:var(--blue);color:var(--blue);font-weight:700;">🌐 ALL LANES (View Only)</button>
-        <button class="fbtn active" id="histLaneBtn-F09_LIVE_TESTNET" onclick="selectTradeLane('F09_LIVE_TESTNET')">🟢 F09 Live Testnet</button>
-        <button class="fbtn" id="histLaneBtn-F09_SHADOW_GATES" onclick="selectTradeLane('F09_SHADOW_GATES')">🔵 F09 Shadow</button>
-        <button class="fbtn" id="histLaneBtn-F10_LIVE_TESTNET" onclick="selectTradeLane('F10_LIVE_TESTNET')" style="border-color:var(--amber);color:var(--amber);font-weight:700;">🟧 F10 Live Testnet (f10_)</button>
+        <button class="fbtn fbtn-lane-all" id="histLaneBtn-ALL" onclick="selectTradeLane('ALL')">🌐 ALL LANES (View Only)</button>
+        <button class="fbtn fbtn-lane-f09 active" id="histLaneBtn-F09_LIVE_TESTNET" onclick="selectTradeLane('F09_LIVE_TESTNET')">🟢 F09 Live Testnet</button>
+        <button class="fbtn" id="histLaneBtn-F09_SHADOW_GATES" onclick="selectTradeLane('F09_SHADOW_GATES')">🔵 F09 Shadow Book</button>
+        <button class="fbtn fbtn-lane-f10" id="histLaneBtn-F10_LIVE_TESTNET" onclick="selectTradeLane('F10_LIVE_TESTNET')">🟧 F10 Live Testnet (f10_)</button>
         <button class="fbtn" id="histLaneBtn-F10_SHADOW_BOOK" onclick="selectTradeLane('F10_SHADOW_BOOK')">🟡 F10 Shadow Book (1D + Funding)</button>
-        <button class="fbtn" id="histLaneBtn-A01_SHADOW" onclick="selectTradeLane('A01_SHADOW')" style="border-color:var(--cyan);color:var(--cyan);font-weight:700;">🤖 A01 AI Shadow</button>
+        <button class="fbtn fbtn-lane-a01" id="histLaneBtn-A01_SHADOW" onclick="selectTradeLane('A01_SHADOW')">🤖 A01 AI Shadow</button>
         <button class="fbtn" id="histLaneBtn-LEGACY_SCANNER_ARCHIVED" onclick="selectTradeLane('LEGACY_SCANNER_ARCHIVED')">⚪ Legacy Scanner</button>
+        <button class="fbtn" onclick="fetchHistory(false, true)" style="margin-left:auto;border-color:var(--cyan);color:var(--cyan);font-weight:700;" title="Force sync Neon history">↻ Sync</button>
       </div>
 
       <div class="history-toolbar">
@@ -1523,9 +1540,24 @@ nav {
   <div class="page" id="page-config">
     <div class="g2" style="align-items:start">
       <div class="panel">
-        <div class="panel-header"><span class="panel-title">Current AI Thresholds</span></div>
+        <div class="panel-header"><span class="panel-title">Pinned Live Study Specs (F09 · F10 · A01)</span><span class="panel-badge" style="color:var(--green);border-color:var(--green)">HASH-LOCKED</span></div>
         <div class="panel-body">
-          <div style="display:flex;flex-direction:column;gap:10px">
+          <div style="display:flex;flex-direction:column;gap:8px;font-size:11px;">
+            <div style="background:var(--bg3);border:1px solid var(--border);border-left:3px solid var(--green);border-radius:8px;padding:10px;">
+              <div style="font-weight:800;color:var(--green);margin-bottom:3px;">★ F09 4H Swing (Main Live Testnet · deribit_testnet_f09)</div>
+              <div style="color:var(--text2);line-height:1.5;">Top-10 liquidity · Age ≥180d · Donchian(40) breakout · Coin + BTC EMA200 dual regime · |funding_z72h| &lt; 2.2 · 2.0× ATR initial SL / 2.5× ATR trail · 1% risk (Micro-Tier $500 cap on testnet)</div>
+            </div>
+            <div style="background:var(--bg3);border:1px solid var(--border);border-left:3px solid var(--amber);border-radius:8px;padding:10px;">
+              <div style="font-weight:800;color:var(--amber);margin-bottom:3px;">🟧 F10 1D Zarattini Ensemble (deribit_testnet_f10 + f10db)</div>
+              <div style="color:var(--text2);line-height:1.5;">1D close · Live frozen 20_40_60_ALIGNED + 3 shadow variants + real Deribit funding · 3.0× ATR trail (no fixed TP) · Halt Guard: -10R / -5% DD</div>
+            </div>
+            <div style="background:var(--bg3);border:1px solid var(--border);border-left:3px solid var(--cyan);border-radius:8px;padding:10px;">
+              <div style="font-weight:800;color:var(--cyan);margin-bottom:3px;">🤖 A01 AI Shadow Meta-Filter (a01db · Zero Orders)</div>
+              <div style="color:var(--text2);line-height:1.5;">9 free-tier model slots · Blinded 4H breakout packets · Strict pre-interim efficacy blinding until ≥125 independent bar clusters resolve</div>
+            </div>
+          </div>
+          <div style="display:flex;flex-direction:column;gap:10px;margin-top:12px;">
+            <div style="font-size:10px;font-weight:700;color:var(--text3);text-transform:uppercase;">Legacy 15m Scanner Thresholds (Archived)</div>
             <div style="background:var(--bg3);border:1px solid var(--border);border-radius:8px;padding:12px">
               <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">
                 <div style="font-size:12px;font-weight:700;color:var(--green)">📈 Active Hours (08:00–20:00 UTC)</div>
@@ -1588,7 +1620,7 @@ nav {
     
     <div class="mon-card" style="margin-bottom:16px;">
       <div class="mon-card-hd">
-        <span class="mon-card-title">🔒 F09 Universe Eligibility & Quarantine Tracker (180d Age ? Top-10 Liquidity ? 2.5x ATR Stop)</span>
+        <span class="mon-card-title">🔒 F09 Universe Eligibility &amp; Quarantine Tracker (180d Age · Top-10 Liquidity · 2.0× ATR Stop)</span>
         <div style="display:flex;align-items:center;gap:8px;">
           <select id="benchCoinSelect" class="fselect" style="max-width:140px;">
             <option value="">Select Coin...</option>
@@ -1659,31 +1691,20 @@ nav {
     </div>
     <div class="mon-card" style="margin-bottom:16px">
       <div class="mon-card-hd">
-        <span class="mon-card-title">??? F09 Neon Telemetry, Daily Risk &amp; Drift Gates</span>
-        <span style="font-size:10px;color:var(--text3)" id="mT7">Neon + Conformal/PH</span>
+        <span class="mon-card-title">🗄️ F09 Neon Telemetry, Daily Risk &amp; Drift Gates</span>
+        <span style="font-size:10px;color:var(--text3)" id="mT7">Neon neondb + Conformal/PH</span>
       </div>
       <div class="mon-card-bd" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:8px 18px;">
-        <div class="mon-row"><span class="mon-label"><span class="mon-dot idle" id="d-f09-cycle"></span>Latest Neon Cycle</span><span class="mon-val" id="v-f09-cycle">?</span></div>
-        <div class="mon-row"><span class="mon-label"><span class="mon-dot idle" id="d-f09-commit"></span>Build Commit</span><span class="mon-val" id="v-f09-commit">?</span></div>
-        <div class="mon-row"><span class="mon-label"><span class="mon-dot idle" id="d-f09-quar"></span>Quarantined Locked</span><span class="mon-val" id="v-f09-quar">?</span></div>
-        <div class="mon-row"><span class="mon-label"><span class="mon-dot idle" id="d-f09-risk"></span>Daily Risk Guard</span><span class="mon-val" id="v-f09-risk">?</span></div>
+        <div class="mon-row"><span class="mon-label"><span class="mon-dot idle" id="d-f09-sql"></span>Neon SQL Ledger</span><span class="mon-val" id="v-f09-sql">Checking...</span></div>
+        <div class="mon-row"><span class="mon-label"><span class="mon-dot idle" id="d-f09-cycle"></span>Latest Neon Cycle</span><span class="mon-val" id="v-f09-cycle">—</span></div>
+        <div class="mon-row"><span class="mon-label"><span class="mon-dot idle" id="d-f09-commit"></span>Build Commit</span><span class="mon-val" id="v-f09-commit">—</span></div>
+        <div class="mon-row"><span class="mon-label"><span class="mon-dot idle" id="d-f09-quar"></span>Quarantined Locked</span><span class="mon-val" id="v-f09-quar">—</span></div>
+        <div class="mon-row"><span class="mon-label"><span class="mon-dot idle" id="d-f09-risk"></span>Daily Risk Guard</span><span class="mon-val" id="v-f09-risk">—</span></div>
         <div class="mon-row"><span class="mon-label"><span class="mon-dot idle" id="d-f09-conf"></span>Conformal Gate</span><span class="mon-val" id="v-f09-conf">alpha=0.15</span></div>
         <div class="mon-row"><span class="mon-label"><span class="mon-dot idle" id="d-f09-ph"></span>Page-Hinkley Drift</span><span class="mon-val" id="v-f09-ph">up (25bps)</span></div>
-        
       </div>
     </div>
     <div class="mon-grid">
-      <div class="mon-card">
-        <div class="mon-card-hd"><span class="mon-card-title">Database (Neon Postgres)</span><span style="font-size:10px;color:var(--text3)" id="mT7">Schema v7</span></div>
-        <div class="mon-card-bd">
-          <div class="mon-row"><span class="mon-label"><span class="mon-dot idle" id="d-f09-sql"></span>Neon SQL Ledger</span><span class="mon-val" id="v-f09-sql">Checking...</span></div>
-          <div class="mon-row"><span class="mon-label"><span class="mon-dot idle" id="d-neon-cycle"></span>Latest Cycle</span><span class="mon-val" id="v-neon-cycle">?</span></div>
-          <div class="mon-row"><span class="mon-label"><span class="mon-dot idle" id="d-neon-commit"></span>Commit SHA</span><span class="mon-val" id="v-neon-commit">?</span></div>
-          <div class="mon-row"><span class="mon-label"><span class="mon-dot idle" id="d-neon-quar"></span>Quarantined Locked</span><span class="mon-val" id="v-neon-quar">?</span></div>
-          <div class="mon-row"><span class="mon-label"><span class="mon-dot idle" id="d-neon-ph"></span>Slippage Drift (PH)</span><span class="mon-val" id="v-neon-ph">up (25bps)</span></div>
-          <div class="mon-row"><span class="mon-label"><span class="mon-dot idle" id="d-neon-halt"></span>Daily Risk Guard</span><span class="mon-val" id="v-neon-halt">?</span></div>
-        </div>
-      </div>
 
       <div class="mon-card">
         <div class="mon-card-hd"><span class="mon-card-title">🏦 Exchange (Deribit)</span><span style="font-size:10px;color:var(--text3)" id="mT1">—</span></div>
@@ -1697,7 +1718,7 @@ nav {
         </div>
       </div>
       <div class="mon-card">
-        <div class="mon-card-hd"><span class="mon-card-title">📊 Market Data (Binance)</span><span style="font-size:10px;color:var(--text3)" id="mT2">—</span></div>
+        <div class="mon-card-hd"><span class="mon-card-title">📊 Market Data (Deribit Mainnet + Binance)</span><span style="font-size:10px;color:var(--text3)" id="mT2">—</span></div>
         <div class="mon-card-bd">
           <div class="mon-row"><span class="mon-label"><span class="mon-dot idle" id="d-binance"></span>F09 Market Feed</span><span class="mon-val" id="v-binance">Checking…</span></div>
           <div class="mon-row"><span class="mon-label"><span class="mon-dot idle" id="d-btcpx"></span>BTC Price Feed</span><span class="mon-val" id="v-btcpx">—</span></div>
@@ -1822,6 +1843,7 @@ const PAGES = {
   x01: 'X01 Plumbing',
   execution: 'Execution',
   intel: 'Intelligence',
+  watchtower: 'AI Watchtower',
   modelhealth: 'Model Health',
   config: 'Configuration',
   monitor: 'System Monitor'
@@ -2300,7 +2322,7 @@ function applyDashboardState(d) {
   document.getElementById('statOpen').textContent = count;
 
   const html = count ? tradesData.map(t => renderTradeCard(t)).join('') :
-    '<div class="empty" style="text-align:center;padding:40px;color:var(--text3);"><div style="font-size:36px;margin-bottom:10px;">📭</div><div>No open trades.<br><small>' + (mode === 'PREDICT_ONLY' ? 'Bot is running in PREDICT_ONLY mode.' : 'Bot scans every 15 min.') + '</small></div></div>';
+    '<div class="empty" style="text-align:center;padding:40px;color:var(--text3);"><div style="font-size:36px;margin-bottom:10px;">📭</div><div>No open trades.<br><small>' + (mode === 'PREDICT_ONLY' ? 'Bot is running in PREDICT_ONLY mode.' : 'F09 checks every closed 4H bar; F10 checks every 1D close.') + '</small></div></div>';
 
   ['openTradesBody','openTradesFullBody'].forEach(id => {
     const el = document.getElementById(id);
@@ -2590,7 +2612,8 @@ async function selectTradeLane(laneId) {
     const hbtn = document.getElementById('histLaneBtn-' + id);
     if (hbtn) hbtn.classList.toggle('active', id === laneId);
   });
-  await Promise.all([fetchOpenTrades(), fetchHistory()]);
+  await fetchLanesOverview();
+  await Promise.all([fetchOpenTrades(true), fetchHistory(true)]);
 }
 
 async function fetchA01Telemetry() {
@@ -2611,6 +2634,8 @@ async function fetchA01Telemetry() {
   setText('a01-best-brier-label', rep.efficacy_blinded ? 'Interim Cluster Progress' : 'Best Brier Score');
   setText('a01-best-brier-sub', rep.efficacy_blinded ? 'efficacy blinded until 125 bar clusters' : 'lower is better (vs logistic)');
   setText('a01-best-brier', rep.efficacy_blinded ? `${rep.effective_clusters ?? 0} / 125` : (validBriers.length ? Math.min(...validBriers).toFixed(4) : '—'));
+  setText('pulse-a01-val', rep.efficacy_blinded ? `${rep.effective_clusters ?? 0} / 125 Clusters` : `${ms.length} Models Live`);
+  setText('pulse-a01-sub', `Open: ${rep.open_evals_count ?? openList.length} · Resolved: ${rep.resolved_evals_count ?? resList.length} · 0 Orders`);
 
   const mt = document.getElementById('a01ModelsTable');
   if (mt) {
@@ -2859,17 +2884,38 @@ function buildF10OpenTradeCard(t, isShadow) {
   </div>`;
 }
 
-async function fetchLanesOverview() {
-  const ov = await apiFetch('/api/lanes/overview', null);
+async function fetchLanesOverview(forceRefresh = false) {
+  const ov = await apiFetch('/api/lanes/overview' + (forceRefresh ? '?force=1' : ''), null);
   if (ov && ov.ok) {
     cachedLanesOverview = ov;
-    const laneObj = (ov.lanes || {})[activeTradeLane] || {};
+    const lanesMap = ov.lanes || {};
+    const laneObj = lanesMap[activeTradeLane] || {};
     const fb = document.getElementById('laneFreshnessBadge');
     if (fb) fb.textContent = `Lane: ${laneObj.label || activeTradeLane} · Freshness: ${laneObj.freshness_utc || ov.generated_at_utc}`;
     const titleEl = document.getElementById('openTradesLaneTitle');
     if (titleEl) titleEl.textContent = `Active Positions · ${laneObj.label || activeTradeLane}`;
 
-    const x01 = (ov.lanes || {}).X01_PLUMBING_MONITOR || {};
+    // Update Overview Multi-Lane Pulse Strip
+    const f09 = lanesMap.F09_LIVE_TESTNET || {};
+    const f09Eq = (f09.metrics || {}).equity_usdc;
+    const pf09El = document.getElementById('pulse-f09-eq');
+    if (pf09El) pf09El.textContent = f09Eq != null ? `$${Number(f09Eq).toFixed(2)} USDC` : (f09.ok ? 'Connected' : 'Pending');
+    const pf09Sub = document.getElementById('pulse-f09-sub');
+    if (pf09Sub) pf09Sub.textContent = `Open: ${(f09.open_trades || []).length} · Logged: ${(f09.history || []).length} · ${f09.freshness_utc ? String(f09.freshness_utc).slice(11,16) + 'Z' : '—'}`;
+
+    const f10l = lanesMap.F10_LIVE_TESTNET || {};
+    const f10s = lanesMap.F10_SHADOW_BOOK || {};
+    const pf10El = document.getElementById('pulse-f10-val');
+    if (pf10El) pf10El.textContent = `${(f10l.open_trades || []).length} Live / ${(f10s.open_trades || []).length} Shadow`;
+    const pf10Sub = document.getElementById('pulse-f10-sub');
+    if (pf10Sub) pf10Sub.textContent = `Closed: ${(f10l.history || []).length} live · ${(f10s.history || []).length} shadow`;
+
+    const x01 = lanesMap.X01_PLUMBING_MONITOR || {};
+    const px01El = document.getElementById('pulse-x01-val');
+    if (px01El) px01El.textContent = `${x01.clean_days || 0} / 14 Clean Days`;
+    const px01Sub = document.getElementById('pulse-x01-sub');
+    if (px01Sub) px01Sub.textContent = `Breaches: ${x01.breaches || 0} · Runs: ${(x01.runs || []).length}`;
+
     const cdEl = document.getElementById('x01-clean-days');
     if (cdEl) cdEl.textContent = `${x01.clean_days || 0} / 14`;
     const brEl = document.getElementById('x01-breaches');
@@ -2888,9 +2934,10 @@ async function fetchLanesOverview() {
   return ov;
 }
 
-async function fetchOpenTrades() {
-  await fetchLanesOverview();
-  const data = await apiFetch('/api/trades/open?lane=' + encodeURIComponent(activeTradeLane), []);
+async function fetchOpenTrades(skipOverview = false, forceRefresh = false) {
+  if (!skipOverview || forceRefresh) await fetchLanesOverview(forceRefresh);
+  const qs = 'lane=' + encodeURIComponent(activeTradeLane) + (forceRefresh ? '&force=1' : '');
+  const data = await apiFetch('/api/trades/open?' + qs, []);
   const tradesArray = Array.isArray(data) ? data : [];
   allTrades = {};
   tradesArray.forEach(t => { if (t && t.symbol) allTrades[t.symbol] = t; });
@@ -2910,7 +2957,7 @@ async function fetchOpenTrades() {
       ? buildF10OpenTradeCard(t, String(t.lane) === 'F10_SHADOW_BOOK' || String(t.lane) === 'A01_SHADOW')
       : renderTradeCard(t)
   ).join('') :
-    '<div class="empty" style="text-align:center;padding:40px;color:var(--text3);"><div style="font-size:36px;margin-bottom:10px;">📭</div><div>No open trades.<br><small>Bot scans every 15 min.</small></div></div>';
+    '<div class="empty" style="text-align:center;padding:40px;color:var(--text3);"><div style="font-size:36px;margin-bottom:10px;">📭</div><div>No open trades in selected lane.<br><small>F09 evaluates closed 4H candles; F10 evaluates daily 1D closes.</small></div></div>';
 
   ['openTradesBody','openTradesFullBody'].forEach(id => {
     const el = document.getElementById(id);
@@ -3716,8 +3763,21 @@ function renderHistoryFiltered() {
   const el_wr= document.getElementById('h-wr');
   if(el_wr) { el_wr.textContent = wr ? (wr+'%') : '—'; el_wr.className = 'stat-value '+(parseFloat(wr)>=60?'green':parseFloat(wr)>=40?'amber':'red'); }
   const el_p = document.getElementById('h-pnl');
-  const isRUnit = real.length > 0 && real.every(t => t.pnl_unit === 'R');
-  if(el_p) { el_p.textContent = (tpnl>0?'+':'')+tpnl.toFixed(isRUnit?3:4)+(isRUnit?' R':''); el_p.style.color = tpnl>=0?'var(--green)':'var(--red)'; }
+  const rTrades = real.filter(t => t.pnl_unit === 'R');
+  const usdcTrades = real.filter(t => t.pnl_unit !== 'R');
+  const isRUnit = real.length > 0 && rTrades.length === real.length;
+  const isMixedUnit = rTrades.length > 0 && usdcTrades.length > 0;
+  if(el_p) {
+    if (isMixedUnit) {
+      const usdcSum = usdcTrades.reduce((s,t) => s + (parseFloat(t.pnl || 0)), 0);
+      const rSum = rTrades.reduce((s,t) => s + (parseFloat(t.pnl || 0)), 0);
+      el_p.textContent = `${usdcSum>=0?'+':''}${usdcSum.toFixed(2)}$ · ${rSum>=0?'+':''}${rSum.toFixed(2)}R`;
+      el_p.style.color = usdcSum>=0?'var(--green)':'var(--red)';
+    } else {
+      el_p.textContent = (tpnl>0?'+':'')+tpnl.toFixed(isRUnit?3:4)+(isRUnit?' R':'');
+      el_p.style.color = tpnl>=0?'var(--green)':'var(--red)';
+    }
+  }
 
   const histBadge = document.getElementById('histBadge');
   if (histBadge) histBadge.textContent = total + ' trades';
@@ -3803,9 +3863,14 @@ function renderWinLossRatio(wins, losses) {
   `;
 }
 
-async function fetchHistory() {
-  await fetchLanesOverview();
-  const data = await apiFetch('/api/trades/history?lane=' + encodeURIComponent(activeTradeLane), []);
+async function fetchHistory(skipOverview = false, forceRefresh = false) {
+  const tbody = document.getElementById('histBody');
+  if (tbody) {
+    tbody.innerHTML = '<tr><td colspan="11" style="text-align:center;padding:24px;color:var(--text3)">⏳ Loading lane trade history...</td></tr>';
+  }
+  if (!skipOverview || forceRefresh) await fetchLanesOverview(forceRefresh);
+  const qs = 'lane=' + encodeURIComponent(activeTradeLane) + (forceRefresh ? '&force=1' : '');
+  const data = await apiFetch('/api/trades/history?' + qs, []);
   allHistory = Array.isArray(data) ? data : [];
   renderHistoryFiltered();
 
@@ -4408,28 +4473,14 @@ async function runMonitorChecks() {
     mark('d-f09-cycle', 'v-f09-cycle', true, shortCid);
     info('d-f09-commit', 'v-f09-commit', shortSha, false);
     info('d-f09-quar', 'v-f09-quar', qText, qCnt > 0);
-    info('d-f09-risk', 'v-f09-risk', latestF09.status || 'ACTIVE', false);
+    mark('d-f09-risk', 'v-f09-risk', !isHalted, haltText + ' (' + (latestF09.status || 'ACTIVE') + ')');
     mark('d-f09-conf', 'v-f09-conf', true, 'Active (alpha=0.15)');
     mark('d-f09-ph', 'v-f09-ph', true, 'Monitoring');
-
-    if (document.getElementById('v-neon-cycle')) {
-      mark('d-neon-cycle', 'v-neon-cycle', true, shortCid);
-      info('d-neon-commit', 'v-neon-commit', shortSha, false);
-      info('d-neon-quar', 'v-neon-quar', qText, qCnt > 0);
-      mark('d-neon-ph', 'v-neon-ph', true, 'Monitoring');
-      mark('d-neon-halt', 'v-neon-halt', !isHalted, haltText);
-    }
   } else {
     info('d-f09-cycle', 'v-f09-cycle', 'No Neon cycle', true);
-    info('d-f09-commit', 'v-f09-commit', '?');
-    info('d-f09-quar', 'v-f09-quar', '?');
-    info('d-f09-risk', 'v-f09-risk', '?');
-    if (document.getElementById('v-neon-cycle')) {
-      info('d-neon-cycle', 'v-neon-cycle', 'No cycle', true);
-      info('d-neon-commit', 'v-neon-commit', '?');
-      info('d-neon-quar', 'v-neon-quar', '?');
-      info('d-neon-halt', 'v-neon-halt', '?');
-    }
+    info('d-f09-commit', 'v-f09-commit', '—');
+    info('d-f09-quar', 'v-f09-quar', '—');
+    info('d-f09-risk', 'v-f09-risk', '—');
   }
 
   const pct2 = total ? Math.round(ok/total*100) : 100;
@@ -4599,19 +4650,52 @@ async function fetchEmailTracker() {
 
 initTheme();
 refreshAll();
-// Egress-safe polling: 5 min refresh matching Render Neon TTL cache; skip hidden background tabs.
+fetchLanesOverview();
+fetchA01Telemetry();
+// Egress-safe polling: 5 min overview + 60s active-tab refresh + 30s live exchange quotes + 1s UTC countdowns.
+async function refreshLiveQuotesForActiveTab() {
+  if (document.hidden) return;
+  const q = await apiFetch('/api/quotes/live', null);
+  if (!q || !q.ok || !q.prices) return;
+  const pageId = currentActivePageId();
+  if (pageId === 'f10') fetchF10Telemetry();
+  if (pageId === 'trades' || pageId === 'dashboard') fetchOpenTrades(true);
+}
 setInterval(() => {
   if (!document.hidden) refreshAll();
 }, 300000);
 setInterval(() => {
-  const paperPage = document.getElementById('page-paper');
-  if (!document.hidden && paperPage && paperPage.classList.contains('active')) fetchPaperState();
+  if (!document.hidden) fetchLanesOverview();
+}, 300000);
+setInterval(() => {
+  if (document.hidden) return;
+  const pageId = currentActivePageId();
+  if (pageId === 'paper') fetchPaperState();
+  else if (pageId === 'f10') fetchF10Telemetry();
+  else if (pageId === 'a01') fetchA01Telemetry();
+  else if (pageId === 'quant') { window.loadLiveQuantAnalytics(); fetchLanesOverview(); }
+  else if (pageId === 'x01') fetchLanesOverview();
+  else if (pageId === 'watchtower' || pageId === 'intel') window.loadAiIntelligencePanel();
+  else if (pageId === 'history') fetchHistory(true);
+  else if (pageId === 'trades') fetchOpenTrades(true);
 }, 60000);
+setInterval(() => {
+  refreshLiveQuotesForActiveTab();
+}, 30000);
 
 setInterval(() => {
-  const t  = new Date().toLocaleTimeString('en-GB',{timeZone:'UTC'});
+  const now = new Date();
+  const t = now.toLocaleTimeString('en-GB',{timeZone:'UTC'});
   const lu = document.getElementById('lastUpd');
   if (lu) lu.textContent = t+' UTC';
+  const secOfDay = now.getUTCHours()*3600 + now.getUTCMinutes()*60 + now.getUTCSeconds();
+  const rem4h = Math.max(0, 14400 - (secOfDay % 14400));
+  const rem1d = Math.max(0, 86400 - secOfDay);
+  const fmtDur = s => `${Math.floor(s/3600)}h ${String(Math.floor((s%3600)/60)).padStart(2,'0')}m ${String(s%60).padStart(2,'0')}s`;
+  const c4 = document.getElementById('next4hCountdown');
+  if (c4) c4.textContent = fmtDur(rem4h);
+  const c1 = document.getElementById('next1dCountdown');
+  if (c1) c1.textContent = fmtDur(rem1d);
 }, 1000);
 </script>
 
@@ -4686,22 +4770,41 @@ window.renderWatchtowerTree = function() {
     return null;
   };
 
+  const isIssueHistoricalForRun = (tr, runTsMs) => {
+    if (!tr) return false;
+    if (String(tr.status || '').toUpperCase() === 'RESOLVED') return true;
+    const incMs = Date.parse(tr.incident_started_at_utc || '') || 0;
+    const lastResMs = Date.parse(tr.last_resolved_at_utc || '') || 0;
+    if (runTsMs > 0 && lastResMs > 0 && runTsMs <= lastResMs) return true;
+    if (runTsMs > 0 && incMs > 0 && runTsMs + 600000 < incMs) return true;
+    // Legacy scans (>24h old) referencing old workflow run numbers shouldn't inherit a fresh recurrence today
+    const ageMs = Date.now() - runTsMs;
+    if (runTsMs > 0 && ageMs > 86400000 && String(tr.issue_key || '').startsWith('workflow_failure:')) {
+      const lastSeenMs = Date.parse(tr.last_seen_utc || '') || 0;
+      if (lastSeenMs - runTsMs > 86400000) return true;
+    }
+    return false;
+  };
+
   const evaluateRunStatus = (r) => {
     const issList = Array.isArray(r.issues) ? r.issues : [];
     const sList = Array.isArray(r.structured_issues) ? r.structured_issues : [];
     if (!issList.length && !sList.length) return 'RESOLVED';
+    const runTsMs = Date.parse(r.timestamp_utc || '') || 0;
     let matchedAny = false;
     for (let i = 0; i < issList.length; i++) {
       const tr = resolveIssueEntry(issList[i], sList[i]);
       if (tr) {
         matchedAny = true;
-        if (String(tr.status || '').toUpperCase() !== 'RESOLVED') return 'OPEN';
+        if (!isIssueHistoricalForRun(tr, runTsMs)) return 'OPEN';
       }
     }
-    for (const s of sList) {
-      if (s && s.issue_key && trackerMap[s.issue_key]) {
-        matchedAny = true;
-        if (String(trackerMap[s.issue_key].status || '').toUpperCase() !== 'RESOLVED') return 'OPEN';
+    if (!issList.length) {
+      for (const s of sList) {
+        if (s && s.issue_key && trackerMap[s.issue_key]) {
+          matchedAny = true;
+          if (!isIssueHistoricalForRun(trackerMap[s.issue_key], runTsMs)) return 'OPEN';
+        }
       }
     }
     if (matchedAny) return 'RESOLVED';
@@ -4910,7 +5013,7 @@ window.renderWatchtowerTree = function() {
             <ul style="margin:0;padding-left:18px;line-height:1.65;">${issues.map((iss, iIdx) => {
               const sList = Array.isArray(run.structured_issues) ? run.structured_issues : [];
               const tracked = resolveIssueEntry(iss, sList[iIdx]);
-              const isResolved = tracked ? (String(tracked.status || '').toUpperCase() === 'RESOLVED') : (runSt === 'RESOLVED');
+              const isResolved = tracked ? isIssueHistoricalForRun(tracked, Date.parse(run.timestamp_utc || '') || 0) : (runSt === 'RESOLVED');
               const badge = isResolved
                 ? '<span class="wt-pill" style="background:rgba(16,185,129,0.16);color:#6ee7b7;border:1px solid rgba(16,185,129,0.35);margin-right:6px;">RESOLVED</span>'
                 : '<span class="wt-pill" style="background:rgba(239,68,68,0.2);color:#fca5a5;border:1px solid rgba(248,113,113,0.45);margin-right:6px;">OPEN</span>';

@@ -450,3 +450,55 @@ def test_b5_spread_script_entrypoint_and_x01_migration_016():
     for col in EXPECTED_SCHEMA_BY_LANE["x01_extra"]["x01_exercise_runs"]:
         assert col in sql_016, f"{col} missing from 016_x01_exercise_runs.sql"
 
+
+def test_eye_sys_import_lifecycle_and_dashboard_fixes(monkeypatch):
+    import sys as _sys
+    import scripts.ai_system_eye as eye
+
+    assert hasattr(eye, "sys") and eye.sys is _sys
+    t1 = eye.reconcile_issue_lifecycle(
+        {},
+        [{"issue_key": "workflow_failure:X01", "severity": "WARN", "category": "PIPELINES", "message": "run #1"}],
+        "2026-12-10T03:22:00+00:00",
+    )
+    t2 = eye.reconcile_issue_lifecycle(t1, [], "2026-12-11T00:00:00+00:00")
+    assert t2["workflow_failure:X01"]["status"] == "RESOLVED"
+    assert t2["workflow_failure:X01"]["last_resolved_at_utc"] == "2026-12-11T00:00:00+00:00"
+    t3 = eye.reconcile_issue_lifecycle(
+        t2,
+        [{"issue_key": "workflow_failure:X01", "severity": "WARN", "category": "PIPELINES", "message": "run #828"}],
+        "2026-12-23T20:00:00+00:00",
+    )
+    assert t3["workflow_failure:X01"]["incident_started_at_utc"] == "2026-12-23T20:00:00+00:00"
+    assert t3["workflow_failure:X01"]["first_seen_utc"] == "2026-12-10T03:22:00+00:00"
+
+    html = (ROOT / "dashboard_static" / "index.html").read_text(encoding="utf-8")
+    assert "watchtower: 'AI Watchtower'" in html
+    assert html.count('id="mT7"') == 1
+    assert ".fbtn.fbtn-lane-all.active" in html
+    assert "isIssueHistoricalForRun" in html
+
+    monkeypatch.setattr(dashboard, "_fetch_f10_live_prices", lambda syms: {"BTCUSDT": 90000.0})
+    with dashboard.app.test_request_context("/api/quotes/live?symbols=BTCUSDT"):
+        resp = dashboard.api_live_quotes()
+        assert resp.status_code == 200
+        assert resp.get_json()["prices"]["BTCUSDT"] == 90000.0
+
+    # Verify history endpoint uses cache and merges F09 + LEGACY when lane=ALL
+    monkeypatch.setattr(dashboard, "_cached_lanes_overview", lambda force=False: {
+        "ok": True,
+        "lanes": {
+            "F09_LIVE_TESTNET": {"history": [{"symbol": "NEARUSDT", "signal": "SELL", "entry": 2.086, "close_price": 2.15, "pnl": -2.5, "pnl_unit": "USDC", "opened_at": "2026-12-22T08:06:00+00:00", "closed_at": "2026-12-23T01:00:00+00:00"}]},
+            "F10_LIVE_TESTNET": {"history": []},
+            "F10_SHADOW_BOOK": {"history": []},
+            "LEGACY_SCANNER_ARCHIVED": {"history": [{"symbol": "BTCUSDT", "signal": "BUY", "entry": 60000.0, "close_price": 61000.0, "pnl": 10.0, "opened_at": "2026-10-01T00:00:00+00:00"}]},
+        },
+    })
+    monkeypatch.setattr(dashboard, "_cached_a01_shadow", lambda force=False: {"efficacy_blinded": True, "resolved_history": []})
+    with dashboard.app.test_request_context("/api/trades/history?lane=ALL"):
+        resp_all = dashboard.api_trade_history()
+        assert resp_all.status_code == 200
+        rows_all = resp_all.get_json()
+        assert len(rows_all) == 2
+        assert rows_all[0]["symbol"] == "NEARUSDT"
+
