@@ -50,6 +50,8 @@ jobs:
           EYE_WEBHOOK_SECRET: ${{ secrets.EYE_WEBHOOK_SECRET }}
           AI_STATE_GIST_ID: ${{ secrets.AI_STATE_GIST_ID }}
           AI_STATE_GIST_TOKEN: ${{ secrets.AI_STATE_GIST_TOKEN }}
+          NEON_API_KEY: ${{ secrets.NEON_API_KEY }}
+          NEON_PROJECT_IDS: ${{ secrets.NEON_PROJECT_IDS }}
         run: |
           FLAG=""
           if [ "${{ github.event.inputs.notify_always }}" = "true" ]; then FLAG="--notify-always"; fi
@@ -67,6 +69,8 @@ jobs:
           EYE_WEBHOOK_SECRET: ${{ secrets.EYE_WEBHOOK_SECRET }}
           AI_STATE_GIST_ID: ${{ secrets.AI_STATE_GIST_ID }}
           AI_STATE_GIST_TOKEN: ${{ secrets.AI_STATE_GIST_TOKEN }}
+          NEON_API_KEY: ${{ secrets.NEON_API_KEY }}
+          NEON_PROJECT_IDS: ${{ secrets.NEON_PROJECT_IDS }}
         run: |
           FLAG=""
           if [ "${{ github.event.inputs.notify_always }}" = "true" ]; then FLAG="--notify"; fi

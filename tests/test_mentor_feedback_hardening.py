@@ -608,4 +608,48 @@ def test_f10_holdout_2019_2022_offline_smoke():
     assert set(res["variants"].keys()) == {"1D_ENS_20_40_60_ALIGNED", "1D_ENS_10_20_40_ALIGNED", "1D_ENS_10_20_40_COUNTER05"}
 
 
+def test_deribit_maintenance_banner_auto_detect_and_clear(monkeypatch):
+    html = (ROOT / "dashboard_static" / "index.html").read_text(encoding="utf-8")
+    assert "function updateDeribitBanner(" in html
+    assert "refreshDeribitHealth()" in html
+    assert "isTrailingOnly" in html
+
+    dashboard._cache.pop("deribit_health_probe", None)
+    dashboard._cache_ts.pop("deribit_health_probe", None)
+
+    class _Resp:
+        def __init__(self, code, data):
+            self.status_code = code
+            self._data = data
+            self.content = b"x"
+
+        def json(self):
+            return self._data
+
+    def _fake_maint(url, **_kw):
+        if "public/test" in url:
+            return _Resp(200, {"result": {"version": "1.2.26"}})
+        if "public/status" in url:
+            return _Resp(200, {"result": {"locked": "true"}})
+        return _Resp(200, {"result": {"state": "open"}})
+
+    monkeypatch.setattr(dashboard.requests, "get", _fake_maint)
+    res_m = dashboard._deribit_health_probe()
+    assert res_m["status"] == "MAINTENANCE"
+    assert res_m["maintenance"] is True
+
+    def _fake_online(url, **_kw):
+        if "public/test" in url:
+            return _Resp(200, {"result": {"version": "1.2.26"}})
+        if "public/status" in url:
+            return _Resp(200, {"result": {"locked": "partial", "locked_indices": ["btc_eurr"]}})
+        return _Resp(200, {"result": {"state": "open"}})
+
+    monkeypatch.setattr(dashboard.requests, "get", _fake_online)
+    res_o = dashboard._deribit_health_probe()
+    assert res_o["status"] == "ONLINE"
+    assert res_o["maintenance"] is False
+
+
+
 
