@@ -188,6 +188,57 @@ def build_resolution_plan(
                 },
             })
 
+    if mode == "repair_inconsistent_flat":
+        rows_incon: list[dict[str, Any]] = []
+        if hasattr(ledger, "unresolved_intents"):
+            for ur in ledger.unresolved_intents(exchange="DERIBIT", environment="testnet", account_id=account_id) or []:
+                if (
+                    str(ur.get("protection_state") or "") == "FLAT_VERIFIED"
+                    and Decimal(str(ur.get("required_protection_quantity") or "0")) != 0
+                ):
+                    rows_incon.append(ur)
+        for ur in rows_incon:
+            if len(actions) >= max_items:
+                break
+            pid = str(ur.get("intent_id") or "")
+            inst = str(ur.get("instrument_id") or "")
+            if not pid:
+                continue
+            if inst in open_insts:
+                skipped.append({"intent_id": pid, "reason": "INSTRUMENT_POSITION_OPEN_ON_EXCHANGE"})
+                continue
+            if any(str(o.get("instrument_name") or "") == inst for o in (ord_r1 + ord_r2)):
+                skipped.append({"intent_id": pid, "reason": "INSTRUMENT_HAS_OPEN_ORDERS_ON_EXCHANGE"})
+                continue
+            before_req = str(ur.get("required_protection_quantity") or "0")
+            before_prot = str(ur.get("protected_quantity") or "0")
+            actions.append({
+                "target_type": "PARENT_INTENT",
+                "target_id": pid,
+                "client_order_id": str(ur.get("client_order_id") or ""),
+                "instrument_id": inst,
+                "action": "REPAIR_INCONSISTENT_FLAT_REQUIRED_QTY",
+                "reason_code": reason_code,
+                "before": {
+                    "protection_state": str(ur.get("protection_state") or ""),
+                    "required_protection_quantity": before_req,
+                    "protected_quantity": before_prot,
+                },
+                "after": {
+                    "protection_state": "FLAT_VERIFIED",
+                    "required_protection_quantity": "0",
+                    "protected_quantity": "0",
+                },
+                "evidence": {
+                    "two_read_flat_verified": True,
+                    "instrument_id": inst,
+                    "before_required_protection_quantity": before_req,
+                    "before_protected_quantity": before_prot,
+                    "after_required_protection_quantity": "0",
+                    "after_protected_quantity": "0",
+                },
+            })
+
     plan_core = {"account_id": account_id, "mode": mode, "reason_code": reason_code, "actions": actions}
     return {
         "account_id": account_id,
@@ -201,11 +252,30 @@ def build_resolution_plan(
     }
 
 
+def _inspect_intent_events(ledger: Any, intent_id: str) -> dict[str, Any]:
+    """Read-only forensic dump of an intent row and its append-only order_events history."""
+    row = ledger.get_intent(intent_id) if hasattr(ledger, "get_intent") else None
+    events: list[dict[str, Any]] = []
+    if hasattr(ledger, "events_for_intent"):
+        events = list(ledger.events_for_intent(intent_id) or [])
+    elif hasattr(ledger, "_connect"):
+        with ledger._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT event_id, intent_id, state, event_type, payload_json, created_at "
+                    "FROM order_events WHERE intent_id = %s ORDER BY event_id ASC",
+                    (str(intent_id),),
+                )
+                events = [dict(r) for r in cur.fetchall()]
+    return {"intent": row, "events": events}
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Audited operator resolution tool (dry-run by default)")
     ap.add_argument("--account-id", required=True, choices=["deribit_testnet_f09", "deribit_testnet_x01"])
-    ap.add_argument("--mode", default="children", choices=["children", "flat_unexplained", "all"])
-    ap.add_argument("--reason-code", required=True)
+    ap.add_argument("--mode", default="children", choices=["children", "flat_unexplained", "repair_inconsistent_flat", "all"])
+    ap.add_argument("--reason-code", default="OPERATOR_RESOLVE")
+    ap.add_argument("--inspect-intent", default="", help="Read-only: print intent + order_events history as JSON and exit")
     ap.add_argument("--actor", default=os.getenv("GITHUB_ACTOR") or "operator")
     ap.add_argument("--run-id", default=os.getenv("GITHUB_RUN_ID") or f"local-{int(time.time())}")
     ap.add_argument("--max-items", type=int, default=25)
@@ -213,8 +283,21 @@ def main() -> int:
     ap.add_argument("--confirm-sha256", default="")
     args = ap.parse_args()
 
-    if args.max_items < 1 or args.max_items > 50:
-        raise ValueError("--max-items must be between 1 and 50")
+    if args.max_items < 1 or args.max_items > 100:
+        raise ValueError("--max-items must be between 1 and 100")
+
+    if args.inspect_intent:
+        dsn = (
+            os.getenv("X01_NEON_DSN") or os.getenv("EXECUTION_LEDGER_DSN") or ""
+        ).strip() if args.account_id == "deribit_testnet_x01" else (os.getenv("EXECUTION_LEDGER_DSN") or "").strip()
+        if not dsn:
+            raise RuntimeError("Missing Neon DSN for --inspect-intent")
+        ledger = PostgresExecutionLedger(dsn, initialize_schema=False, sslmode="verify-full")
+        try:
+            print(json.dumps(_inspect_intent_events(ledger, args.inspect_intent.strip()), indent=2, default=str))
+            return 0
+        finally:
+            ledger.close()
 
     if args.account_id == "deribit_testnet_x01":
         dsn = (os.getenv("X01_NEON_DSN") or os.getenv("EXECUTION_LEDGER_DSN") or "").strip()
@@ -398,6 +481,67 @@ def main() -> int:
                                 excluded_from_stats=excluded_stats,
                                 writer_fence=coordinator.writer_fence,
                             )
+                        elif item["action"] == "REPAIR_INCONSISTENT_FLAT_REQUIRED_QTY":
+                            cur_row = ledger.get_intent(item["target_id"]) or {}
+                            if str(cur_row.get("protection_state") or "") != "FLAT_VERIFIED":
+                                continue
+                            # Re-verify two-read exchange flat inside writer fence before clearing residual req qty
+                            ts_r1 = time.time()
+                            pos_v1 = deribit.get_positions()
+                            ord_v1 = deribit.get_open_orders()
+                            time.sleep(0.5)
+                            ts_r2 = time.time()
+                            pos_v2 = deribit.get_positions()
+                            ord_v2 = deribit.get_open_orders()
+                            inst_v = str(item.get("instrument_id") or "")
+                            live_insts = {
+                                str(p.get("instrument_name") or "")
+                                for p in (pos_v1 + pos_v2)
+                                if abs(float(p.get("size_currency") or p.get("size") or 0.0)) > 1e-8
+                            }
+                            if inst_v and inst_v in live_insts:
+                                raise RuntimeError(f"Instrument {inst_v} has live exposure during execute; aborting repair")
+                            if any(str(o.get("instrument_name") or "") == inst_v for o in (ord_v1 + ord_v2)):
+                                raise RuntimeError(f"Instrument {inst_v} has open orders during execute; aborting repair")
+                            before_req = str(cur_row.get("required_protection_quantity") or "0")
+                            before_prot = str(cur_row.get("protected_quantity") or "0")
+                            repair_ev = {
+                                **item["evidence"],
+                                "operator_resolution_id": res_id,
+                                "reason_code": args.reason_code,
+                                "before_required_protection_quantity": before_req,
+                                "before_protected_quantity": before_prot,
+                                "after_required_protection_quantity": "0",
+                                "after_protected_quantity": "0",
+                                "snapshot_timestamps": [ts_r1, ts_r2],
+                            }
+                            now_rep = time.time()
+                            if hasattr(ledger, "_connect"):
+                                with ledger._connect() as conn:
+                                    with conn.cursor() as cur:
+                                        if hasattr(ledger, "_assert_writer_fence"):
+                                            ledger._assert_writer_fence(cur, coordinator.writer_fence)
+                                        cur.execute(
+                                            "UPDATE order_intents SET required_protection_quantity='0', protected_quantity='0', updated_at=%s "
+                                            "WHERE intent_id=%s AND protection_state='FLAT_VERIFIED'",
+                                            (now_rep, item["target_id"]),
+                                        )
+                                        cur.execute(
+                                            "INSERT INTO order_events(intent_id,state,event_type,payload_json,created_at) VALUES(%s,%s,%s,%s,%s)",
+                                            (item["target_id"], str(cur_row.get("state") or "FILLED"), "OPERATOR_FLAT_REQUIRED_QTY_REPAIRED", json.dumps(repair_ev, sort_keys=True), now_rep),
+                                        )
+                            elif hasattr(ledger, "_conn") and hasattr(ledger, "_lock"):
+                                with ledger._lock:
+                                    ledger._conn.execute(
+                                        "UPDATE order_intents SET required_protection_quantity='0', protected_quantity='0', updated_at=? "
+                                        "WHERE intent_id=? AND protection_state='FLAT_VERIFIED'",
+                                        (now_rep, item["target_id"]),
+                                    )
+                                    ledger._conn.execute(
+                                        "INSERT INTO order_events(intent_id,state,event_type,payload_json,created_at) VALUES(?,?,?,?,?)",
+                                        (item["target_id"], str(cur_row.get("state") or "FILLED"), "OPERATOR_FLAT_REQUIRED_QTY_REPAIRED", json.dumps(repair_ev, sort_keys=True), now_rep),
+                                    )
+                                    ledger._conn.commit()
                         break
                     except StaleWriterFence:
                         if attempt >= 3:
@@ -420,7 +564,28 @@ def main() -> int:
         finally:
             ledger.release_fenced_run_lease(fence)
 
-        print(json.dumps({"dry_run": False, "applied_count": len(applied), "applied": applied}, indent=2, default=str))
+        constraint_validated = False
+        if args.mode == "repair_inconsistent_flat" and mig_dsn:
+            import psycopg
+            with psycopg.connect(mig_dsn, sslmode="verify-full", autocommit=True) as mconn:
+                rem = mconn.execute(
+                    "SELECT COUNT(*) FROM order_intents WHERE protection_state = 'FLAT_VERIFIED' AND CAST(required_protection_quantity AS NUMERIC) <> 0"
+                ).fetchone()[0]
+                if int(rem or 0) == 0:
+                    mconn.execute(
+                        """
+                        DO $$
+                        BEGIN
+                            IF EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_flat_verified_zero_required_qty') THEN
+                                ALTER TABLE order_intents VALIDATE CONSTRAINT chk_flat_verified_zero_required_qty;
+                            END IF;
+                        END
+                        $$;
+                        """
+                    )
+                    constraint_validated = True
+
+        print(json.dumps({"dry_run": False, "applied_count": len(applied), "constraint_validated": constraint_validated, "applied": applied}, indent=2, default=str))
         return 0
     finally:
         ledger.close()

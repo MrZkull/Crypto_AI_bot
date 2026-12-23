@@ -502,3 +502,110 @@ def test_eye_sys_import_lifecycle_and_dashboard_fixes(monkeypatch):
         assert len(rows_all) == 2
         assert rows_all[0]["symbol"] == "NEARUSDT"
 
+
+def test_q3_all_lanes_mix_refusal_and_q5_health_force_stale_quotes(monkeypatch, tmp_path):
+    html = (ROOT / "dashboard_static" / "index.html").read_text(encoding="utf-8")
+    assert "Mixed lanes" in html
+    assert "isAllLanes ? '—' : wins.length" in html
+    assert "QUOTES STALE" in html
+    assert "_inferHistoryLaneStatus" in html
+
+    # Q5a: /health is strictly DB-free & returns bar countdowns + cached open_watchtower_incidents
+    monkeypatch.setenv("DASHBOARD_AUTH_USERNAME", "admin")
+    monkeypatch.setenv("DASHBOARD_AUTH_PASSWORD", "x" * 24)
+    monkeypatch.setenv("DASHBOARD_PUBLIC_ORIGIN", "https://dashboard.example.com")
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "eye_report.json").write_text(
+        json.dumps({"issue_tracker": {"k1": {"status": "OPEN"}, "k2": {"status": "RESOLVED"}}}),
+        encoding="utf-8",
+    )
+    dashboard._cache.pop("health_open_watchtower_incidents", None)
+    with dashboard.app.test_request_context("/health"):
+        resp_h, code_h = dashboard.health()
+        assert code_h == 200
+        body_h = resp_h.get_json()
+        assert body_h["status"] == "ok"
+        assert 1 <= body_h["next_f09_4h_bar_countdown_sec"] <= 14400
+        assert 1 <= body_h["next_f10_1d_bar_countdown_sec"] <= 86400
+        assert body_h["open_watchtower_incidents"] == 1
+
+    # Q5b: ?force=1 requires EYE_WEBHOOK_SECRET header and enforces global 60s cooldown
+    monkeypatch.setenv("EYE_WEBHOOK_SECRET", "super-secret-force-token")
+    monkeypatch.setattr(dashboard, "_cached_lanes_overview", lambda force=False: {"ok": True, "lanes": {}})
+    dashboard._GLOBAL_FORCE_LAST_TS = 0.0
+
+    with dashboard.app.test_request_context("/api/lanes/overview?force=1"):
+        r_no_sec, c_no_sec = dashboard.api_lanes_overview()
+        assert c_no_sec == 403
+        assert r_no_sec.get_json()["error"] == "force_secret_required"
+
+    with dashboard.app.test_request_context("/api/lanes/overview?force=1", headers={"X-Force-Secret": "super-secret-force-token"}):
+        r_ok = dashboard.api_lanes_overview()
+        assert r_ok.status_code == 200
+
+    with dashboard.app.test_request_context("/api/trades/open?lane=F09_LIVE_TESTNET&force=1", headers={"X-Eye-Secret": "super-secret-force-token"}):
+        r_cool, c_cool = dashboard.api_open_trades()
+        assert c_cool == 429
+        assert r_cool.get_json()["error"] == "force_cooldown_active"
+
+    # Q5c: stale fallback on rate limit for _fetch_f10_live_prices & /api/quotes/live
+    dashboard._cache["f10_live_prices"] = {}
+    dashboard._cache_ts["f10_live_prices"] = 0.0
+    dashboard._cache["f10_live_prices_last_good"] = {"BTCUSDT": 88000.0}
+    dashboard._cache_ts["f10_live_prices_last_good"] = time.time() - 120.0
+    dashboard._cache["f10_live_prices_stale"] = False
+
+    def _boom(*_a, **_kw):
+        raise RuntimeError("429 Too Many Requests")
+
+    monkeypatch.setattr(dashboard.requests, "get", _boom)
+    px = dashboard._fetch_f10_live_prices(["BTCUSDT"])
+    assert px == {"BTCUSDT": 88000.0}
+    with dashboard.app.test_request_context("/api/quotes/live?symbols=BTCUSDT"):
+        r_q = dashboard.api_live_quotes()
+        q_json = r_q.get_json()
+        assert q_json["prices"]["BTCUSDT"] == 88000.0
+        assert q_json["stale"] is True
+        assert q_json["age_sec"] >= 119.0
+
+
+def test_canonical_bar_key_decision_to_order_join():
+    from scripts.f09_funnel_report import canonical_bar_close_ms, join_decision_to_order_intent, parse_f09_client_order_id
+
+    bar_open_ms = 1797912000000  # 2026-12-22 04:00:00Z
+    bar_close_ms = canonical_bar_close_ms(bar_open_ms)
+    assert bar_close_ms == 1797926400000  # 2026-12-22 08:00:00Z
+    parsed = parse_f09_client_order_id("f09e_nearusdt_1797926400000_f09v1")
+    assert parsed is not None
+    assert parsed["symbol"] == "NEARUSDT"
+    assert parsed["bar_open_ms"] == bar_open_ms
+    assert parsed["bar_close_ms"] == bar_close_ms
+
+    assert join_decision_to_order_intent(
+        {"symbol": "NEARUSDT", "bar_timestamp_ms": bar_open_ms},
+        {"client_order_id": "f09e_nearusdt_1797926400000_f09v1"},
+    ) is True
+    assert join_decision_to_order_intent(
+        {"symbol": "NEARUSDT", "bar_timestamp_ms": bar_open_ms + 14_400_000},
+        {"client_order_id": "f09e_nearusdt_1797926400000_f09v1"},
+    ) is False
+
+
+def test_f10_holdout_2019_2022_offline_smoke():
+    from scripts.f10_holdout_2019_2022 import evaluate_frozen_f10_holdout
+
+    dates = pd.date_range("2019-01-01", "2022-12-31", freq="D", tz="UTC")
+    n = len(dates)
+    idx = pd.Series(range(n), dtype=float)
+    btc_close = (10000.0 + idx * 5.0).values
+    eth_close = (200.0 + idx * 0.4).values
+    bars = {
+        "BTCUSDT": pd.DataFrame({"open": btc_close, "high": btc_close * 1.02, "low": btc_close * 0.98, "close": btc_close, "volume": 1000.0}, index=dates),
+        "ETHUSDT": pd.DataFrame({"open": eth_close, "high": eth_close * 1.03, "low": eth_close * 0.97, "close": eth_close, "volume": 2000.0}, index=dates),
+    }
+    res = evaluate_frozen_f10_holdout(bars)
+    assert res["live_variant_id"] == "1D_ENS_20_40_60_ALIGNED"
+    assert set(res["variants"].keys()) == {"1D_ENS_20_40_60_ALIGNED", "1D_ENS_10_20_40_ALIGNED", "1D_ENS_10_20_40_COUNTER05"}
+
+
+

@@ -1,0 +1,302 @@
+{
+  "generated_at_utc": "2026-12-23T21:06:09.637300+00:00",
+  "window": {
+    "start": "2019-01-01T00:00:00+00:00",
+    "end": "2022-12-31T23:59:59+00:00"
+  },
+  "spec_id": "F10_DAILY_ZARATTINI_ENSEMBLE_SHADOW_AND_TESTNET",
+  "live_variant_id": "1D_ENS_20_40_60_ALIGNED",
+  "symbols_loaded": {
+    "ADAUSDT": {
+      "bars": 1461,
+      "start": "2019-01-01",
+      "end": "2022-12-31"
+    },
+    "BNBUSDT": {
+      "bars": 1461,
+      "start": "2019-01-01",
+      "end": "2022-12-31"
+    },
+    "BTCUSDT": {
+      "bars": 1461,
+      "start": "2019-01-01",
+      "end": "2022-12-31"
+    },
+    "ETHUSDT": {
+      "bars": 1461,
+      "start": "2019-01-01",
+      "end": "2022-12-31"
+    },
+    "LINKUSDT": {
+      "bars": 1446,
+      "start": "2019-01-16",
+      "end": "2022-12-31"
+    },
+    "LTCUSDT": {
+      "bars": 1461,
+      "start": "2019-01-01",
+      "end": "2022-12-31"
+    },
+    "SOLUSDT": {
+      "bars": 873,
+      "start": "2020-08-11",
+      "end": "2022-12-31"
+    },
+    "XRPUSDT": {
+      "bars": 1461,
+      "start": "2019-01-01",
+      "end": "2022-12-31"
+    }
+  },
+  "variants": {
+    "1D_ENS_20_40_60_ALIGNED": {
+      "role": "LIVE_AND_SHADOW",
+      "uncapped": {
+        "trades": 224,
+        "exit_days": 119,
+        "sum_m2": 676,
+        "eff_n_kish": 74.2,
+        "wr_pct": 49.6,
+        "mean_r": 0.739,
+        "total_r": 165.45,
+        "pf": 3.4,
+        "t_cluster": 2.75,
+        "max_dd_pct": 8.63,
+        "final_eq_mult": 2.213
+      },
+      "capped_3pct_heat": {
+        "trades": 195,
+        "exit_days": 110,
+        "sum_m2": 513,
+        "eff_n_kish": 74.1,
+        "wr_pct": 49.2,
+        "mean_r": 0.673,
+        "total_r": 131.22,
+        "pf": 3.11,
+        "t_cluster": 2.35,
+        "max_dd_pct": 7.26,
+        "final_eq_mult": 1.876
+      },
+      "capped_by_year": {
+        "2019": {
+          "trades": 37,
+          "exit_days": 30,
+          "sum_m2": 59,
+          "eff_n_kish": 23.2,
+          "wr_pct": 48.6,
+          "mean_r": 1.238,
+          "total_r": 45.82,
+          "pf": 5.26,
+          "t_cluster": 1.1,
+          "max_dd_pct": 4.17,
+          "final_eq_mult": 1.241
+        },
+        "2020": {
+          "trades": 60,
+          "exit_days": 29,
+          "sum_m2": 184,
+          "eff_n_kish": 19.6,
+          "wr_pct": 43.3,
+          "mean_r": 0.379,
+          "total_r": 22.71,
+          "pf": 2.02,
+          "t_cluster": 1.36,
+          "max_dd_pct": 7.26,
+          "final_eq_mult": 1.118
+        },
+        "2021": {
+          "trades": 51,
+          "exit_days": 21,
+          "sum_m2": 169,
+          "eff_n_kish": 15.4,
+          "wr_pct": 66.7,
+          "mean_r": 1.218,
+          "total_r": 62.14,
+          "pf": 6.22,
+          "t_cluster": 2.17,
+          "max_dd_pct": 2.51,
+          "final_eq_mult": 1.35
+        },
+        "2022": {
+          "trades": 47,
+          "exit_days": 30,
+          "sum_m2": 101,
+          "eff_n_kish": 21.9,
+          "wr_pct": 38.3,
+          "mean_r": 0.012,
+          "total_r": 0.54,
+          "pf": 1.03,
+          "t_cluster": 0.07,
+          "max_dd_pct": 5.73,
+          "final_eq_mult": 1.002
+        }
+      }
+    },
+    "1D_ENS_10_20_40_ALIGNED": {
+      "role": "SHADOW_ONLY",
+      "uncapped": {
+        "trades": 231,
+        "exit_days": 122,
+        "sum_m2": 709,
+        "eff_n_kish": 75.3,
+        "wr_pct": 49.8,
+        "mean_r": 0.85,
+        "total_r": 196.38,
+        "pf": 3.71,
+        "t_cluster": 2.85,
+        "max_dd_pct": 8.12,
+        "final_eq_mult": 2.553
+      },
+      "capped_3pct_heat": {
+        "trades": 204,
+        "exit_days": 111,
+        "sum_m2": 564,
+        "eff_n_kish": 73.8,
+        "wr_pct": 50.0,
+        "mean_r": 0.811,
+        "total_r": 165.37,
+        "pf": 3.62,
+        "t_cluster": 2.57,
+        "max_dd_pct": 6.71,
+        "final_eq_mult": 2.199
+      },
+      "capped_by_year": {
+        "2019": {
+          "trades": 33,
+          "exit_days": 26,
+          "sum_m2": 55,
+          "eff_n_kish": 19.8,
+          "wr_pct": 54.5,
+          "mean_r": 1.61,
+          "total_r": 53.14,
+          "pf": 8.3,
+          "t_cluster": 1.31,
+          "max_dd_pct": 2.11,
+          "final_eq_mult": 1.287
+        },
+        "2020": {
+          "trades": 66,
+          "exit_days": 32,
+          "sum_m2": 202,
+          "eff_n_kish": 21.6,
+          "wr_pct": 50.0,
+          "mean_r": 0.546,
+          "total_r": 36.04,
+          "pf": 2.65,
+          "t_cluster": 1.99,
+          "max_dd_pct": 4.18,
+          "final_eq_mult": 1.194
+        },
+        "2021": {
+          "trades": 51,
+          "exit_days": 23,
+          "sum_m2": 153,
+          "eff_n_kish": 17.0,
+          "wr_pct": 68.6,
+          "mean_r": 1.567,
+          "total_r": 79.92,
+          "pf": 8.38,
+          "t_cluster": 1.97,
+          "max_dd_pct": 2.21,
+          "final_eq_mult": 1.459
+        },
+        "2022": {
+          "trades": 54,
+          "exit_days": 30,
+          "sum_m2": 154,
+          "eff_n_kish": 18.9,
+          "wr_pct": 29.6,
+          "mean_r": -0.069,
+          "total_r": -3.73,
+          "pf": 0.84,
+          "t_cluster": -0.46,
+          "max_dd_pct": 6.71,
+          "final_eq_mult": 0.981
+        }
+      }
+    },
+    "1D_ENS_10_20_40_COUNTER05": {
+      "role": "SHADOW_ONLY",
+      "uncapped": {
+        "trades": 253,
+        "exit_days": 137,
+        "sum_m2": 757,
+        "eff_n_kish": 84.6,
+        "wr_pct": 47.8,
+        "mean_r": 0.754,
+        "total_r": 190.82,
+        "pf": 3.45,
+        "t_cluster": 2.83,
+        "max_dd_pct": 7.25,
+        "final_eq_mult": 2.483
+      },
+      "capped_3pct_heat": {
+        "trades": 221,
+        "exit_days": 122,
+        "sum_m2": 599,
+        "eff_n_kish": 81.5,
+        "wr_pct": 48.4,
+        "mean_r": 0.733,
+        "total_r": 161.9,
+        "pf": 3.44,
+        "t_cluster": 2.54,
+        "max_dd_pct": 5.97,
+        "final_eq_mult": 2.162
+      },
+      "capped_by_year": {
+        "2019": {
+          "trades": 39,
+          "exit_days": 31,
+          "sum_m2": 63,
+          "eff_n_kish": 24.1,
+          "wr_pct": 53.8,
+          "mean_r": 1.362,
+          "total_r": 53.13,
+          "pf": 7.0,
+          "t_cluster": 1.29,
+          "max_dd_pct": 1.85,
+          "final_eq_mult": 1.287
+        },
+        "2020": {
+          "trades": 66,
+          "exit_days": 31,
+          "sum_m2": 204,
+          "eff_n_kish": 21.4,
+          "wr_pct": 50.0,
+          "mean_r": 0.535,
+          "total_r": 35.31,
+          "pf": 2.71,
+          "t_cluster": 2.07,
+          "max_dd_pct": 3.91,
+          "final_eq_mult": 1.19
+        },
+        "2021": {
+          "trades": 57,
+          "exit_days": 27,
+          "sum_m2": 169,
+          "eff_n_kish": 19.2,
+          "wr_pct": 61.4,
+          "mean_r": 1.346,
+          "total_r": 76.74,
+          "pf": 6.62,
+          "t_cluster": 1.94,
+          "max_dd_pct": 2.45,
+          "final_eq_mult": 1.436
+        },
+        "2022": {
+          "trades": 59,
+          "exit_days": 33,
+          "sum_m2": 163,
+          "eff_n_kish": 21.4,
+          "wr_pct": 30.5,
+          "mean_r": -0.056,
+          "total_r": -3.28,
+          "pf": 0.86,
+          "t_cluster": -0.41,
+          "max_dd_pct": 5.97,
+          "final_eq_mult": 0.983
+        }
+      }
+    }
+  }
+}

@@ -505,6 +505,105 @@ def agent_c_render_health_probe(health_url: str) -> dict[str, Any]:
     return {"url": health_url, "http_status": code, "healthy": code == 200, "snippet": str(body)[:120]}
 
 
+NEON_FREE_COMPUTE_CUH_LIMIT = 100.0
+NEON_FREE_TRANSFER_BYTES_LIMIT = 5_000_000_000  # 5 GB monthly Free plan allowance
+
+
+def collect_neon_consumption(
+    api_key: str | None = None,
+    project_ids: list[str] | None = None,
+    *,
+    now_utc: datetime | None = None,
+) -> dict[str, Any]:
+    """Read-only Neon Consumption API probe tracking compute CU-hours (100 CU-h) & egress (5 GB)."""
+    token = (os.getenv("NEON_API_KEY", "") if api_key is None else api_key).strip()
+    if not token:
+        return {"status": "SKIPPED", "reason": "NEON_API_KEY_UNSET", "projects": [], "alerts": []}
+
+    now_dt = now_utc or _utc_now()
+    month_start = now_dt.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    hdrs = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/json",
+    }
+
+    pids: list[str] = list(project_ids or [])
+    if not pids:
+        env_list = os.getenv("NEON_PROJECT_IDS", "").strip()
+        if env_list:
+            pids.extend([x.strip() for x in env_list.split(",") if x.strip()])
+        for k in ("NEON_PROJECT_ID_F09", "NEON_PROJECT_ID_F10", "NEON_PROJECT_ID_X01", "NEON_PROJECT_ID_A01"):
+            val = os.getenv(k, "").strip()
+            if val and val not in pids:
+                pids.append(val)
+
+    url = (
+        "https://console.neon.tech/api/v2/consumption_history/v2/projects?"
+        + urllib.parse.urlencode({
+            "from": month_start.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "to": now_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "granularity": "daily",
+            **({"project_ids": ",".join(pids)} if pids else {}),
+        })
+    )
+    status, data = _http_json(url, headers=hdrs, timeout=20.0)
+    if status != 200 or not isinstance(data, dict):
+        return {
+            "status": "ERROR",
+            "http_status": status,
+            "reason": f"Neon Consumption API HTTP {status}",
+            "projects": [],
+            "alerts": [],
+        }
+
+    projects_out: list[dict[str, Any]] = []
+    alerts: list[dict[str, Any]] = []
+    for proj in data.get("projects") or []:
+        if not isinstance(proj, dict):
+            continue
+        pid = str(proj.get("project_id") or "")
+        if pids and pid not in pids:
+            continue
+        compute_sec = 0.0
+        transfer_bytes = 0.0
+        for period in proj.get("periods") or []:
+            for row in (period.get("consumption") or []):
+                for metric in (row.get("metrics") or []):
+                    m_name = str(metric.get("metric_name") or "")
+                    m_val = float(metric.get("value") or 0.0)
+                    if m_name in {"compute_time_seconds", "active_time_seconds"} and m_name == "compute_time_seconds":
+                        compute_sec += m_val
+                    elif m_name == "public_network_transfer_bytes":
+                        transfer_bytes += m_val
+        cu_hours = round(compute_sec / 3600.0, 2)
+        compute_pct = round(100.0 * cu_hours / NEON_FREE_COMPUTE_CUH_LIMIT, 1)
+        transfer_gb = round(transfer_bytes / 1_000_000_000.0, 3)
+        transfer_pct = round(100.0 * transfer_bytes / NEON_FREE_TRANSFER_BYTES_LIMIT, 1)
+        max_pct = max(compute_pct, transfer_pct)
+        proj_sev = "CRITICAL" if max_pct >= 80.0 else ("WARN" if max_pct >= 60.0 else "OK")
+        rec = {
+            "project_id": pid,
+            "compute_cu_hours": cu_hours,
+            "compute_limit_cu_hours": NEON_FREE_COMPUTE_CUH_LIMIT,
+            "compute_pct": compute_pct,
+            "transfer_gb": transfer_gb,
+            "transfer_limit_gb": round(NEON_FREE_TRANSFER_BYTES_LIMIT / 1_000_000_000.0, 1),
+            "transfer_pct": transfer_pct,
+            "severity": proj_sev,
+        }
+        projects_out.append(rec)
+        if proj_sev in {"WARN", "CRITICAL"}:
+            alerts.append(rec)
+
+    overall_status = "CRITICAL" if any(a["severity"] == "CRITICAL" for a in alerts) else ("WARN" if alerts else "OK")
+    return {
+        "status": overall_status,
+        "window_start_utc": month_start.isoformat(),
+        "projects": projects_out,
+        "alerts": alerts,
+    }
+
+
 def deterministic_judge(bundle: dict[str, Any]) -> dict[str, Any]:
     issues: list[str] = []
     structured_issues: list[dict[str, Any]] = []
@@ -684,6 +783,35 @@ def deterministic_judge(bundle: dict[str, Any]) -> dict[str, Any]:
             "WARN",
             f"Render health probe returned HTTP {render.get('http_status')}.",
         )
+
+    neon_q = bundle.get("agent_d_neon_quota", {})
+    if isinstance(neon_q, dict) and neon_q.get("status") not in (None, "SKIPPED", "OK"):
+        for al in neon_q.get("alerts") or []:
+            asev = str(al.get("severity") or "WARN").upper()
+            if asev == "CRITICAL":
+                severity = "CRITICAL"
+            elif severity == "OK":
+                severity = "WARN"
+            pid = str(al.get("project_id") or "unknown")
+            _add_issue(
+                f"neon:quota:{pid}",
+                "LEDGER",
+                asev,
+                (
+                    f"Neon project {pid} approaching quota: "
+                    f"compute={al.get('compute_cu_hours')}/{al.get('compute_limit_cu_hours')} CU-h ({al.get('compute_pct')}%), "
+                    f"egress={al.get('transfer_gb')}/{al.get('transfer_limit_gb')} GB ({al.get('transfer_pct')}%)."
+                ),
+            )
+        if neon_q.get("status") == "ERROR" and not (neon_q.get("alerts") or []):
+            if severity == "OK":
+                severity = "WARN"
+            _add_issue(
+                "neon:consumption_api_error",
+                "LEDGER",
+                "WARN",
+                f"Neon consumption probe failed: {neon_q.get('reason')}",
+            )
 
     return {
         "severity": severity,
@@ -1015,6 +1143,7 @@ def main() -> int:
         "agent_c_render": agent_c_render_health_probe(
             os.getenv("RENDER_HEALTH_URL", "https://crypto-ai-bot-v2-dnug.onrender.com/health")
         ),
+        "agent_d_neon_quota": collect_neon_consumption(),
     }
     verdict = gemini_judge(
         bundle,

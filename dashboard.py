@@ -18,6 +18,7 @@ import threading
 from io import BytesIO
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit
 from flask import redirect, Flask, Response, jsonify, request, send_from_directory, send_file
 from dotenv import load_dotenv
@@ -305,6 +306,43 @@ CACHE_TTL = 25
 _NEON_READ_CACHE_TTL_SEC = max(60, min(600, int(os.getenv("DASHBOARD_NEON_CACHE_TTL_SEC", "300"))))
 _CACHE_META_LOCK = threading.Lock()
 _SINGLEFLIGHT_LOCKS: dict[str, threading.Lock] = {}
+_GLOBAL_FORCE_LOCK = threading.Lock()
+_GLOBAL_FORCE_LAST_TS: float = 0.0
+_FORCE_MIN_INTERVAL_SEC = 60.0
+
+
+def _consume_force_request():
+    """Validate optional ?force=1 shared secret and global 60s cooldown across all callers."""
+    global _GLOBAL_FORCE_LAST_TS
+    force = str(request.args.get("force") or "").strip().lower() in {"1", "true", "yes"}
+    if not force:
+        return False, None
+    expected = os.getenv("EYE_WEBHOOK_SECRET", "").strip()
+    provided = (
+        request.headers.get("X-Force-Secret")
+        or request.headers.get("X-Eye-Secret")
+        or ""
+    ).strip()
+    if not expected or not hmac.compare_digest(provided, expected):
+        return False, (jsonify({
+            "ok": False,
+            "error": "force_secret_required",
+            "message": "Cache bust (?force=1) requires matching X-Force-Secret or X-Eye-Secret header.",
+        }), 403)
+    now = time.time()
+    with _GLOBAL_FORCE_LOCK:
+        elapsed = now - _GLOBAL_FORCE_LAST_TS
+        if _GLOBAL_FORCE_LAST_TS > 0.0 and elapsed < _FORCE_MIN_INTERVAL_SEC:
+            retry_after = max(1, int(math.ceil(_FORCE_MIN_INTERVAL_SEC - elapsed)))
+            resp = jsonify({
+                "ok": False,
+                "error": "force_cooldown_active",
+                "retry_after_sec": retry_after,
+            })
+            resp.headers["Retry-After"] = str(retry_after)
+            return False, (resp, 429)
+        _GLOBAL_FORCE_LAST_TS = now
+    return True, None
 
 
 def _singleflight_cached(cache_key: str, ttl_sec: float, loader):
@@ -1356,33 +1394,52 @@ def api_balance():
 
 
 def _cached_lanes_overview(*, force: bool = False) -> dict:
-    """Return singleflight-cached /api/lanes/overview; force=True busts cache at most once every 30s."""
+    """Return singleflight-cached /api/lanes/overview; force=True busts cache at most once every 60s."""
     if force:
-        now = time.time()
-        last_force = _cache_ts.get("_lanes_force_bust", 0.0)
-        if (now - last_force) >= 30.0:
-            _cache_ts["_lanes_force_bust"] = now
-            _cache.pop("lanes_overview", None)
-            _cache_ts.pop("lanes_overview", None)
+        _cache.pop("lanes_overview", None)
+        _cache_ts.pop("lanes_overview", None)
     return _singleflight_cached("lanes_overview", _NEON_READ_CACHE_TTL_SEC, _query_all_lanes_readonly)
 
 
 def _cached_a01_shadow(*, force: bool = False) -> dict:
-    """Return singleflight-cached /api/a01/shadow; force=True busts cache at most once every 30s."""
+    """Return singleflight-cached /api/a01/shadow; force=True busts cache at most once every 60s."""
     if force:
-        now = time.time()
-        last_force = _cache_ts.get("_a01_force_bust", 0.0)
-        if (now - last_force) >= 30.0:
-            _cache_ts["_a01_force_bust"] = now
-            _cache.pop("a01_shadow_cache", None)
-            _cache_ts.pop("a01_shadow_cache", None)
+        _cache.pop("a01_shadow_cache", None)
+        _cache_ts.pop("a01_shadow_cache", None)
     return _singleflight_cached("a01_shadow_cache", _NEON_READ_CACHE_TTL_SEC, _query_a01_readonly)
+
+
+def _load_f09_telemetry_payload() -> dict:
+    data = _query_f09_neon_telemetry()
+    try:
+        spec_path = Path(__file__).resolve().parent / "config" / "f09_spec_v1.json"
+        if spec_path.exists():
+            spec = json.loads(spec_path.read_text(encoding="utf-8"))
+            data["spec"] = {
+                "spec_id": spec.get("spec_id"),
+                "min_oos_trades": spec.get("promotion_gate", {}).get("min_oos_trades", 80),
+                "min_dsr": spec.get("promotion_gate", {}).get("min_deflated_sharpe_ratio", 0.95),
+                "primary_statistic": spec.get("promotion_gate", {}).get("primary_forward_statistic", "PSR"),
+            }
+    except Exception:
+        pass
+    return data
+
+
+def _cached_f09_telemetry(*, force: bool = False) -> dict:
+    """Return singleflight-cached /api/f09/telemetry."""
+    if force:
+        _cache.pop("f09_neon_telemetry", None)
+        _cache_ts.pop("f09_neon_telemetry", None)
+    return _singleflight_cached("f09_neon_telemetry", _NEON_READ_CACHE_TTL_SEC, _load_f09_telemetry_payload)
 
 
 @app.route("/api/trades/open")
 def api_open_trades():
     lane = str(request.args.get("lane") or "F09_LIVE_TESTNET").strip().upper()
-    force = str(request.args.get("force") or "").strip().lower() in {"1", "true", "yes"}
+    force, err_resp = _consume_force_request()
+    if err_resp is not None:
+        return err_resp
     if lane == "A01_SHADOW":
         return jsonify(_cached_a01_shadow(force=force).get("open_shadow_trades") or [])
     if lane == "ALL":
@@ -1499,7 +1556,9 @@ def api_trades_heal():
 @app.route("/api/trades/history")
 def api_trade_history():
     lane = str(request.args.get("lane") or "F09_LIVE_TESTNET").strip().upper()
-    force = str(request.args.get("force") or "").strip().lower() in {"1", "true", "yes"}
+    force, err_resp = _consume_force_request()
+    if err_resp is not None:
+        return err_resp
     def _a01_hist_rows() -> list[dict]:
         rep = _cached_a01_shadow(force=force)
         # Strict B1 pre-interim blinding: never expose per-trade symbol/date/outcome rows before 125 clusters.
@@ -2662,6 +2721,20 @@ def _fetch_f10_live_prices(symbols: set[str] | list[str]) -> dict[str, float]:
     if prices:
         _cache["f10_live_prices"] = prices
         _cache_ts["f10_live_prices"] = now
+        _cache["f10_live_prices_last_good"] = dict(prices)
+        _cache_ts["f10_live_prices_last_good"] = now
+        _cache["f10_live_prices_stale"] = False
+        return prices
+
+    last_good = _cache.get("f10_live_prices_last_good")
+    if isinstance(last_good, dict) and last_good:
+        fallback_px = {s: last_good[s] for s in clean_syms if last_good.get(s, 0.0) > 0.0}
+        if fallback_px:
+            _cache["f10_live_prices"] = dict(last_good)
+            _cache_ts["f10_live_prices"] = now
+            _cache["f10_live_prices_stale"] = True
+            return fallback_px
+    _cache["f10_live_prices_stale"] = True
     return prices
 
 
@@ -2959,10 +3032,15 @@ def api_live_quotes():
         except Exception:
             syms = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "NEARUSDT"]
     prices = _fetch_f10_live_prices(syms)
+    stale = bool(_cache.get("f10_live_prices_stale", False)) if prices else True
+    last_good_ts = _cache_ts.get("f10_live_prices_last_good")
+    age_sec = round(max(0.0, time.time() - float(last_good_ts)), 1) if last_good_ts else None
     return jsonify({
         "ok": True,
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
         "prices": prices,
+        "stale": stale,
+        "age_sec": age_sec,
     })
 
 
@@ -3609,34 +3687,26 @@ def _query_a01_readonly() -> dict:
 
 @app.route("/api/a01/shadow", methods=["GET"])
 def api_a01_shadow():
-    return jsonify(_singleflight_cached("a01_shadow_cache", _NEON_READ_CACHE_TTL_SEC, _query_a01_readonly))
+    force, err_resp = _consume_force_request()
+    if err_resp is not None:
+        return err_resp
+    return jsonify(_cached_a01_shadow(force=force))
 
 
 @app.route("/api/lanes/overview", methods=["GET"])
 def api_lanes_overview():
-    force = str(request.args.get("force") or "").strip().lower() in {"1", "true", "yes"}
+    force, err_resp = _consume_force_request()
+    if err_resp is not None:
+        return err_resp
     return jsonify(_cached_lanes_overview(force=force))
 
 
 @app.route("/api/f09/telemetry", methods=["GET"])
 def api_f09_telemetry():
-    def _load_f09():
-        data = _query_f09_neon_telemetry()
-        try:
-            spec_path = Path(__file__).resolve().parent / "config" / "f09_spec_v1.json"
-            if spec_path.exists():
-                spec = json.loads(spec_path.read_text(encoding="utf-8"))
-                data["spec"] = {
-                    "spec_id": spec.get("spec_id"),
-                    "min_oos_trades": spec.get("promotion_gate", {}).get("min_oos_trades", 80),
-                    "min_dsr": spec.get("promotion_gate", {}).get("min_deflated_sharpe_ratio", 0.95),
-                    "primary_statistic": spec.get("promotion_gate", {}).get("primary_forward_statistic", "PSR"),
-                }
-        except Exception:
-            pass
-        return data
-
-    return jsonify(_singleflight_cached("f09_neon_telemetry", _NEON_READ_CACHE_TTL_SEC, _load_f09))
+    force, err_resp = _consume_force_request()
+    if err_resp is not None:
+        return err_resp
+    return jsonify(_cached_f09_telemetry(force=force))
 
 
 @app.route("/api/f09/coin_screen", methods=["GET"])
@@ -3748,13 +3818,49 @@ def api_logout():
     return resp
 
 
+def _read_cached_open_watchtower_incidents() -> int | None:
+    """Read open incident count purely from in-memory cache or local eye_report.json (strictly DB-free)."""
+    now = time.time()
+    cached_val = _cache.get("health_open_watchtower_incidents")
+    if cached_val is not None and (now - _cache_ts.get("health_open_watchtower_incidents", 0.0)) < 60.0:
+        return int(cached_val)
+    try:
+        report_file = Path("eye_report.json")
+        if not report_file.exists():
+            return None
+        payload = json.loads(report_file.read_text(encoding="utf-8"))
+        tracker = payload.get("issue_tracker")
+        if isinstance(tracker, dict):
+            cnt = sum(1 for v in tracker.values() if isinstance(v, dict) and str(v.get("status") or "").upper() == "OPEN")
+        else:
+            verdict = payload.get("verdict") or {}
+            cnt = len(verdict.get("structured_issues") or verdict.get("issues") or [])
+        _cache["health_open_watchtower_incidents"] = int(cnt)
+        _cache_ts["health_open_watchtower_incidents"] = now
+        return int(cnt)
+    except Exception:
+        return None
+
+
 @app.route("/health")
 def health():
     ready = _dashboard_auth_settings() is not None
+    now_dt = datetime.now(timezone.utc)
+    if not ready:
+        return jsonify({
+            "status": "not_ready",
+            "time": now_dt.isoformat(),
+        }), 503
+    sec_of_day = int(now_dt.timestamp()) % 86400
+    next_f09 = 14400 - (sec_of_day % 14400)
+    next_f10 = 86400 - sec_of_day
     return jsonify({
-        "status": "ok" if ready else "not_ready",
-        "time": datetime.now(timezone.utc).isoformat(),
-    }), (200 if ready else 503)
+        "status": "ok",
+        "time": now_dt.isoformat(),
+        "next_f09_4h_bar_countdown_sec": next_f09,
+        "next_f10_1d_bar_countdown_sec": next_f10,
+        "open_watchtower_incidents": _read_cached_open_watchtower_incidents(),
+    }), 200
 
 
 def _compute_deadman_status() -> dict:
