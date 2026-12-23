@@ -992,6 +992,67 @@ def _heal_stale_protected_parents_if_flat(client: Any, gateway: Any, ledger: Any
                     print(f"[X01 AUDIT][SELF-HEAL] marked stale PROTECTED parent {iid} ({inst}) FLAT_VERIFIED", flush=True)
                 except Exception as heal_exc:
                     print(f"[X01 AUDIT][SELF-HEAL] failed for {iid} ({inst}): {type(heal_exc).__name__}: {heal_exc}", file=sys.stderr, flush=True)
+
+    if hasattr(ledger, "unresolved_intents"):
+        try:
+            unresolved_rows = ledger.unresolved_intents(
+                exchange="DERIBIT", environment="testnet", account_id=account_id
+            ) or []
+        except Exception:
+            unresolved_rows = []
+        for urow in unresolved_rows:
+            cid = str(urow.get("client_order_id") or "")
+            pstate = str(urow.get("protection_state") or "")
+            inst = str(urow.get("instrument_id") or "")
+            iid = str(urow.get("intent_id") or "")
+            try:
+                req_qty = Decimal(str(urow.get("required_protection_quantity") or "0"))
+            except Exception:
+                req_qty = Decimal("0")
+            if not (cid.startswith("x01_") and pstate == "FLAT_VERIFIED" and req_qty != 0 and iid):
+                continue
+            if inst in open_pos_insts or inst in open_ord_insts:
+                continue
+            try:
+                ts_now = time.time()
+                ev_json = json.dumps({
+                    "source": "x01_flat_exchange_self_heal",
+                    "prior_protection_state": pstate,
+                    "prior_required_protection_quantity": str(req_qty),
+                    "instrument_id": inst,
+                })
+                if hasattr(ledger, "_connect"):
+                    with ledger._connect() as conn:
+                        with conn.cursor() as cur:
+                            if hasattr(ledger, "_assert_writer_fence"):
+                                ledger._assert_writer_fence(cur, lease_kw.get("writer_fence"))
+                            cur.execute(
+                                "UPDATE order_intents SET required_protection_quantity='0', protected_quantity='0', updated_at=%s "
+                                "WHERE intent_id=%s AND protection_state='FLAT_VERIFIED' AND CAST(required_protection_quantity AS NUMERIC) <> 0",
+                                (ts_now, iid),
+                            )
+                            cur.execute(
+                                "INSERT INTO order_events(intent_id,state,event_type,payload_json,created_at) VALUES(%s,%s,%s,%s,%s)",
+                                (iid, str(urow.get("state") or "FILLED"), "POSITION_FLAT_REQUIRED_QTY_HEALED", ev_json, ts_now),
+                            )
+                elif hasattr(ledger, "_conn") and hasattr(ledger, "_lock"):
+                    with ledger._lock:
+                        ledger._conn.execute(
+                            "UPDATE order_intents SET required_protection_quantity='0', protected_quantity='0', updated_at=? "
+                            "WHERE intent_id=? AND protection_state='FLAT_VERIFIED' AND CAST(required_protection_quantity AS NUMERIC) <> 0",
+                            (ts_now, iid),
+                        )
+                        ledger._conn.execute(
+                            "INSERT INTO order_events(intent_id,state,event_type,payload_json,created_at) VALUES(?,?,?,?,?)",
+                            (iid, str(urow.get("state") or "FILLED"), "POSITION_FLAT_REQUIRED_QTY_HEALED", ev_json, ts_now),
+                        )
+                        ledger._conn.commit()
+                else:
+                    continue
+                healed.append({"intent_id": iid, "client_order_id": cid, "instrument_id": inst, "healed_kind": "flat_verified_required_qty"})
+                print(f"[X01 AUDIT][SELF-HEAL] cleared required_protection_quantity on FLAT_VERIFIED intent {iid} ({inst})", flush=True)
+            except Exception as heal_exc:
+                print(f"[X01 AUDIT][SELF-HEAL] failed clearing {iid} ({inst}): {type(heal_exc).__name__}: {heal_exc}", file=sys.stderr, flush=True)
     return healed
 
 
