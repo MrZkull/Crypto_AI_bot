@@ -972,7 +972,7 @@ def _get_live_ledger_summary() -> dict:
     if "live_ledger_summary" in _cache and (now - _cache_ts.get("live_ledger_summary", 0)) < 20:
         return _cache["live_ledger_summary"]
 
-    overview = _query_all_lanes_readonly()
+    overview = _singleflight_cached("lanes_overview", _NEON_READ_CACHE_TTL_SEC, _query_all_lanes_readonly)
     lanes = overview.get("lanes") or {}
     f09_live = lanes.get("F09_LIVE_TESTNET") or {}
     f09_hist = f09_live.get("history") or []
@@ -1355,20 +1355,45 @@ def api_balance():
     return jsonify(_get_live_balance_payload())
 
 
+def _cached_lanes_overview(*, force: bool = False) -> dict:
+    """Return singleflight-cached /api/lanes/overview; force=True busts cache at most once every 30s."""
+    if force:
+        now = time.time()
+        last_force = _cache_ts.get("_lanes_force_bust", 0.0)
+        if (now - last_force) >= 30.0:
+            _cache_ts["_lanes_force_bust"] = now
+            _cache.pop("lanes_overview", None)
+            _cache_ts.pop("lanes_overview", None)
+    return _singleflight_cached("lanes_overview", _NEON_READ_CACHE_TTL_SEC, _query_all_lanes_readonly)
+
+
+def _cached_a01_shadow(*, force: bool = False) -> dict:
+    """Return singleflight-cached /api/a01/shadow; force=True busts cache at most once every 30s."""
+    if force:
+        now = time.time()
+        last_force = _cache_ts.get("_a01_force_bust", 0.0)
+        if (now - last_force) >= 30.0:
+            _cache_ts["_a01_force_bust"] = now
+            _cache.pop("a01_shadow_cache", None)
+            _cache_ts.pop("a01_shadow_cache", None)
+    return _singleflight_cached("a01_shadow_cache", _NEON_READ_CACHE_TTL_SEC, _query_a01_readonly)
+
+
 @app.route("/api/trades/open")
 def api_open_trades():
     lane = str(request.args.get("lane") or "F09_LIVE_TESTNET").strip().upper()
+    force = str(request.args.get("force") or "").strip().lower() in {"1", "true", "yes"}
     if lane == "A01_SHADOW":
-        return jsonify(_query_a01_readonly().get("open_shadow_trades") or [])
+        return jsonify(_cached_a01_shadow(force=force).get("open_shadow_trades") or [])
     if lane == "ALL":
-        overview = _query_all_lanes_readonly()
+        overview = _cached_lanes_overview(force=force)
         lanes = overview.get("lanes") or {}
         combined = []
         for lk in ("F09_LIVE_TESTNET", "F10_LIVE_TESTNET", "F10_SHADOW_BOOK"):
             combined.extend(lanes.get(lk, {}).get("open_trades") or [])
-        combined.extend(_query_a01_readonly().get("open_shadow_trades") or [])
+        combined.extend(_cached_a01_shadow(force=force).get("open_shadow_trades") or [])
         return jsonify(combined)
-    overview = _query_all_lanes_readonly()
+    overview = _cached_lanes_overview(force=force)
     lanes = overview.get("lanes") or {}
     if lane in lanes:
         return jsonify(lanes[lane].get("open_trades") or [])
@@ -1474,8 +1499,9 @@ def api_trades_heal():
 @app.route("/api/trades/history")
 def api_trade_history():
     lane = str(request.args.get("lane") or "F09_LIVE_TESTNET").strip().upper()
+    force = str(request.args.get("force") or "").strip().lower() in {"1", "true", "yes"}
     def _a01_hist_rows() -> list[dict]:
-        rep = _query_a01_readonly()
+        rep = _cached_a01_shadow(force=force)
         # Strict B1 pre-interim blinding: never expose per-trade symbol/date/outcome rows before 125 clusters.
         if bool(rep.get("efficacy_blinded", True)):
             return []
@@ -1504,7 +1530,7 @@ def api_trade_history():
         return hist_rows
     if lane == "A01_SHADOW":
         return jsonify(_a01_hist_rows())
-    overview = _query_all_lanes_readonly()
+    overview = _cached_lanes_overview(force=force)
     lanes = overview.get("lanes") or {}
     if lane == "ALL":
         combined = []
@@ -2503,8 +2529,17 @@ def api_download_paper_report_pdf():
     )
 
 
+def _get_f09_readonly_dsn() -> str:
+    return (
+        os.getenv("EXECUTION_LEDGER_READONLY_DSN")
+        or os.getenv("EXECUTION_LEDGER_DSN")
+        or os.getenv("NEON_READONLY_DSN")
+        or ""
+    ).strip()
+
+
 def _query_f09_neon_telemetry() -> dict:
-    dsn = os.getenv("EXECUTION_LEDGER_DSN", "").strip()
+    dsn = _get_f09_readonly_dsn()
     sslmode = os.getenv("EXECUTION_LEDGER_SSLMODE", "verify-full").strip().lower()
     if not dsn:
         return {"ok": False, "reason": "EXECUTION_LEDGER_DSN_NOT_SET", "cycles": [], "decisions": []}
@@ -2911,10 +2946,30 @@ def _query_f10_readonly() -> dict:
     return out
 
 
+@app.route("/api/quotes/live", methods=["GET"])
+def api_live_quotes():
+    """Return 20s-cached live public mark/ticker prices (zero Neon DB queries)."""
+    raw_syms = str(request.args.get("symbols") or "").strip()
+    if raw_syms:
+        syms = [s.strip().upper() for s in raw_syms.split(",") if s.strip()][:40]
+    else:
+        try:
+            from deribit_client import SYMBOL_MAP
+            syms = list(SYMBOL_MAP.keys())
+        except Exception:
+            syms = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "NEARUSDT"]
+    prices = _fetch_f10_live_prices(syms)
+    return jsonify({
+        "ok": True,
+        "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+        "prices": prices,
+    })
+
+
 def _query_all_lanes_readonly() -> dict:
-    """Read-only Neon + local archived view for all 4 strictly separated lanes."""
+    """Read-only Neon + local archived view for all strictly separated lanes."""
     now_iso = datetime.now(timezone.utc).isoformat()
-    f09_dsn = os.getenv("EXECUTION_LEDGER_DSN", "").strip()
+    f09_dsn = _get_f09_readonly_dsn()
     x01_dsn = (os.getenv("X01_NEON_DSN") or f09_dsn).strip()
     sslmode = os.getenv("EXECUTION_LEDGER_SSLMODE", "verify-full").strip().lower()
 
@@ -3033,109 +3088,162 @@ def _query_all_lanes_readonly() -> dict:
                             })
                         f09_live["metrics"]["open_count"] = len(f09_live["open_trades"])
 
-                        seen_labels: set[str] = set()
-                        # Primary truth source: order_intents + execution_exit_links (never masked by duplicate telemetry cycles)
-                        try:
+                    seen_labels: set[str] = set()
+                    # Primary truth source: order_intents + execution_exit_links (never masked by empty/duplicate cycles)
+                    try:
+                        cur.execute(
+                            """
+                            SELECT intent_id, client_order_id, instrument_id, side, quantity,
+                                   filled_quantity, average_fill_price, state, protection_state,
+                                   payload_json, created_at, updated_at
+                            FROM order_intents
+                            WHERE account_id = 'deribit_testnet_f09'
+                              AND reduce_only = FALSE
+                              AND CAST(filled_quantity AS NUMERIC) > 0
+                            ORDER BY updated_at DESC
+                            LIMIT 100
+                            """
+                        )
+                        f09_intents = [dict(r) for r in cur.fetchall()]
+                        f09_exits_by_parent: dict[str, list[dict]] = {}
+                        if f09_intents:
+                            f09_pids = [str(r["intent_id"]) for r in f09_intents]
                             cur.execute(
                                 """
-                                SELECT intent_id, client_order_id, instrument_id, side, quantity,
-                                       filled_quantity, average_fill_price, state, protection_state,
-                                       payload_json, created_at, updated_at
-                                FROM order_intents
-                                WHERE account_id = 'deribit_testnet_f09'
-                                  AND reduce_only = FALSE
-                                  AND CAST(filled_quantity AS NUMERIC) > 0
-                                ORDER BY updated_at DESC
-                                LIMIT 100
-                                """
+                                SELECT eel.parent_intent_id, eel.applied_filled_quantity,
+                                       ex.average_fill_price AS exit_average_fill_price,
+                                       ex.filled_quantity AS exit_filled_quantity,
+                                       ex.payload_json AS exit_payload_json,
+                                       ex.updated_at AS exit_updated_at
+                                FROM execution_exit_links eel
+                                JOIN order_intents ex ON ex.intent_id = eel.exit_intent_id
+                                WHERE eel.parent_intent_id = ANY(%s)
+                                ORDER BY eel.updated_at ASC
+                                """,
+                                (f09_pids,),
                             )
-                            f09_intents = [dict(r) for r in cur.fetchall()]
-                            f09_exits_by_parent: dict[str, list[dict]] = {}
-                            if f09_intents:
-                                f09_pids = [str(r["intent_id"]) for r in f09_intents]
-                                cur.execute(
-                                    """
-                                    SELECT eel.parent_intent_id, eel.applied_filled_quantity,
-                                           ex.average_fill_price AS exit_average_fill_price,
-                                           ex.filled_quantity AS exit_filled_quantity,
-                                           ex.payload_json AS exit_payload_json,
-                                           ex.updated_at AS exit_updated_at
-                                    FROM execution_exit_links eel
-                                    JOIN order_intents ex ON ex.intent_id = eel.exit_intent_id
-                                    WHERE eel.parent_intent_id = ANY(%s)
-                                    ORDER BY eel.updated_at ASC
-                                    """,
-                                    (f09_pids,),
-                                )
-                                for exr in cur.fetchall():
-                                    f09_exits_by_parent.setdefault(str(exr["parent_intent_id"]), []).append(dict(exr))
-                            for oi in f09_intents:
-                                lbl = str(oi.get("client_order_id") or oi.get("intent_id") or "")
-                                if lbl:
-                                    seen_labels.add(lbl)
-                                inst = str(oi.get("instrument_id") or "")
-                                sym_oi = inst.split("_")[0] + "USDT" if "_" in inst else inst
-                                ts_oi = datetime.fromtimestamp(float(oi["created_at"]), tz=timezone.utc).isoformat()
-                                pnl_rec = _compute_live_intent_pnl_record(
-                                    oi,
-                                    f09_exits_by_parent.get(str(oi["intent_id"]), []),
-                                )
-                                ts_upd_oi = datetime.fromtimestamp(float(pnl_rec["latest_exit_ts"] or oi["updated_at"]), tz=timezone.utc).isoformat()
-                                px_oi = float(oi.get("average_fill_price") or 0.0)
-                                shown_close = pnl_rec["avg_exit_price"] if pnl_rec["exit_qty"] > 0 else px_oi
-                                shown_pnl = pnl_rec["net_realized_pnl_usdc"] if (pnl_rec["closed"] or pnl_rec["exit_qty"] > 0) else 0.0
-                                f09_live["history"].append({
+                            for exr in cur.fetchall():
+                                f09_exits_by_parent.setdefault(str(exr["parent_intent_id"]), []).append(dict(exr))
+                        for oi in f09_intents:
+                            lbl = str(oi.get("client_order_id") or oi.get("intent_id") or "")
+                            if lbl:
+                                seen_labels.add(lbl)
+                            inst = str(oi.get("instrument_id") or "")
+                            sym_oi = inst.split("_")[0] + "USDT" if "_" in inst else inst
+                            ts_oi = datetime.fromtimestamp(float(oi["created_at"]), tz=timezone.utc).isoformat()
+                            pnl_rec = _compute_live_intent_pnl_record(
+                                oi,
+                                f09_exits_by_parent.get(str(oi["intent_id"]), []),
+                            )
+                            ts_upd_oi = datetime.fromtimestamp(float(pnl_rec["latest_exit_ts"] or oi["updated_at"]), tz=timezone.utc).isoformat()
+                            px_oi = float(oi.get("average_fill_price") or 0.0)
+                            shown_close = pnl_rec["avg_exit_price"] if pnl_rec["exit_qty"] > 0 else px_oi
+                            shown_pnl = pnl_rec["net_realized_pnl_usdc"] if (pnl_rec["closed"] or pnl_rec["exit_qty"] > 0) else 0.0
+                            pstate_str = str(oi.get("protection_state") or oi.get("state") or "F09_TESTNET_EXEC")
+                            if not pnl_rec["closed"] and not any(str(op.get("client_label") or "") == lbl for op in f09_live["open_trades"]):
+                                f09_live["open_trades"].append({
                                     "lane": "F09_LIVE_TESTNET",
                                     "lane_badge": "F09 LIVE TESTNET · f09_",
-                                    "tier": "F09 LIVE TESTNET",
-                                    "truth_source": "ORDER_INTENTS_EXIT_LINKS",
                                     "symbol": sym_oi,
                                     "instrument_name": inst,
                                     "signal": str(oi.get("side") or "BUY").upper(),
                                     "entry": px_oi,
-                                    "close": shown_close,
-                                    "close_price": shown_close,
+                                    "live_price": px_oi,
+                                    "stop": 0.0,
                                     "qty": abs(float(oi.get("filled_quantity") or oi.get("quantity") or 0.0)),
-                                    "pnl": shown_pnl,
-                                    "gross_pnl_usdc": pnl_rec["realized_gross_pnl_usdc"],
-                                    "fees_usdc": pnl_rec["fees_usdc"],
-                                    "funding_usdc": pnl_rec["funding_usdc"],
-                                    "exit_fills_count": pnl_rec["exit_fills_count"],
-                                    "closed": pnl_rec["closed"],
-                                    "close_reason": str(oi.get("protection_state") or oi.get("state") or "F09_TESTNET_EXEC"),
+                                    "unrealised": pnl_rec["net_unrealized_pnl_usdc"],
+                                    "client_label": lbl or "f09_",
                                     "opened_at": ts_oi,
-                                    "closed_at": ts_upd_oi,
-                                    "client_label": lbl or "f09_",
                                 })
-                        except Exception:
-                            pass
-                        for cyc in cycles:
-                            cp = cyc.get("payload_json") or {}
-                            if isinstance(cp, str):
-                                cp = json.loads(cp)
-                            ts_c = cyc["created_at_utc"].isoformat() if hasattr(cyc["created_at_utc"], "isoformat") else str(cyc["created_at_utc"])
-                            for ex in cp.get("executed_entries") or []:
-                                lbl = str(ex.get("entry_label") or "")
-                                if lbl and lbl in seen_labels:
-                                    continue
-                                if lbl:
-                                    seen_labels.add(lbl)
-                                f09_live["history"].append({
-                                    "lane": "F09_LIVE_TESTNET",
-                                    "lane_badge": "F09 LIVE TESTNET · f09_",
-                                    "tier": "F09 LIVE TESTNET",
-                                    "truth_source": "CYCLE_TELEMETRY_FALLBACK",
-                                    "symbol": ex.get("symbol") or ex.get("instrument_name"),
-                                    "signal": str(ex.get("direction") or ex.get("side") or "BUY").upper(),
-                                    "entry": float(ex.get("average_fill_price") or ex.get("entry_price") or ex.get("fill_price") or 0.0),
-                                    "close": float(ex.get("exit_price") or ex.get("average_fill_price") or ex.get("fill_price") or 0.0),
-                                    "close_price": float(ex.get("exit_price") or ex.get("average_fill_price") or ex.get("fill_price") or 0.0),
-                                    "pnl": float(ex.get("realized_pnl_usdc") or 0.0),
-                                    "close_reason": ex.get("execution_status") or ex.get("status") or "F09_TESTNET_EXEC",
-                                    "opened_at": ts_c,
-                                    "client_label": lbl or "f09_",
-                                })
-                        f09_live["metrics"]["closed_count"] = len(f09_live["history"])
+                            f09_live["history"].append({
+                                "lane": "F09_LIVE_TESTNET",
+                                "lane_badge": "F09 LIVE TESTNET · f09_",
+                                "tier": "F09 LIVE TESTNET",
+                                "truth_source": "ORDER_INTENTS_EXIT_LINKS",
+                                "symbol": sym_oi,
+                                "instrument_name": inst,
+                                "signal": str(oi.get("side") or "BUY").upper(),
+                                "entry": px_oi,
+                                "close": shown_close,
+                                "close_price": shown_close,
+                                "qty": abs(float(oi.get("filled_quantity") or oi.get("quantity") or 0.0)),
+                                "pnl": shown_pnl,
+                                "pnl_unit": "USDC",
+                                "gross_pnl_usdc": pnl_rec["realized_gross_pnl_usdc"],
+                                "fees_usdc": pnl_rec["fees_usdc"],
+                                "funding_usdc": pnl_rec["funding_usdc"],
+                                "exit_fills_count": pnl_rec["exit_fills_count"],
+                                "closed": pnl_rec["closed"],
+                                "close_reason": f"{pstate_str} · {pnl_rec['exit_fills_count']} exit(s)" if pnl_rec["closed"] else f"OPEN ({pstate_str})",
+                                "opened_at": ts_oi,
+                                "closed_at": ts_upd_oi,
+                                "client_label": lbl or "f09_",
+                            })
+                        f09_live["metrics"]["open_count"] = len(f09_live["open_trades"])
+                    except Exception as _f09_oi_exc:
+                        log.warning("f09 order_intents history query failed: %s", _f09_oi_exc)
+
+                    for cyc in cycles:
+                        cp = cyc.get("payload_json") or {}
+                        if isinstance(cp, str):
+                            cp = json.loads(cp)
+                        ts_c = cyc["created_at_utc"].isoformat() if hasattr(cyc["created_at_utc"], "isoformat") else str(cyc["created_at_utc"])
+                        for ex in cp.get("executed_entries") or []:
+                            lbl = str(ex.get("entry_label") or "")
+                            if lbl and lbl in seen_labels:
+                                continue
+                            if lbl:
+                                seen_labels.add(lbl)
+                            f09_live["history"].append({
+                                "lane": "F09_LIVE_TESTNET",
+                                "lane_badge": "F09 LIVE TESTNET · f09_",
+                                "tier": "F09 LIVE TESTNET",
+                                "truth_source": "CYCLE_TELEMETRY_FALLBACK",
+                                "symbol": ex.get("symbol") or ex.get("instrument_name"),
+                                "signal": str(ex.get("direction") or ex.get("side") or "BUY").upper(),
+                                "entry": float(ex.get("average_fill_price") or ex.get("entry_price") or ex.get("fill_price") or 0.0),
+                                "close": float(ex.get("exit_price") or ex.get("average_fill_price") or ex.get("fill_price") or 0.0),
+                                "close_price": float(ex.get("exit_price") or ex.get("average_fill_price") or ex.get("fill_price") or 0.0),
+                                "pnl": float(ex.get("realized_pnl_usdc") or 0.0),
+                                "pnl_unit": "USDC",
+                                "close_reason": ex.get("execution_status") or ex.get("status") or "F09_TESTNET_EXEC",
+                                "opened_at": ts_c,
+                                "closed_at": ts_c,
+                                "client_label": lbl or "f09_",
+                            })
+                    f09_live["metrics"]["closed_count"] = len(f09_live["history"])
+                    try:
+                        cur.execute(
+                            """
+                            SELECT record_id, symbol, side, entry_assumption, post_signal_blocker,
+                                   counterfactual_r, portfolio_admitted, gate_e_label,
+                                   bar_timestamp_ms, created_at_utc
+                            FROM f09_funnel_shadow_book
+                            ORDER BY bar_timestamp_ms DESC
+                            LIMIT 100
+                            """
+                        )
+                        for sr in cur.fetchall():
+                            bt_ms = float(sr.get("bar_timestamp_ms") or 0.0)
+                            ts_sb = datetime.fromtimestamp(bt_ms / 1000.0, tz=timezone.utc).isoformat() if bt_ms > 0 else (
+                                sr["created_at_utc"].isoformat() if hasattr(sr.get("created_at_utc"), "isoformat") else str(sr.get("created_at_utc") or "")
+                            )
+                            r_val = float(sr.get("counterfactual_r") or 0.0) if sr.get("counterfactual_r") is not None else 0.0
+                            f09_shadow["shadow_trades"].append({
+                                "lane": "F09_SHADOW_GATES",
+                                "tier": "F09 SHADOW BOOK",
+                                "symbol": sr.get("symbol"),
+                                "signal": str(sr.get("side") or "BUY").upper(),
+                                "entry": 0.0,
+                                "close_price": 0.0,
+                                "pnl": round(r_val, 4),
+                                "pnl_unit": "R",
+                                "close_reason": f"{sr.get('gate_e_label') or 'SHADOW'} · {sr.get('post_signal_blocker') or 'NONE'} ({'ADMITTED' if sr.get('portfolio_admitted') else 'CAPPED'})",
+                                "opened_at": ts_sb,
+                                "closed_at": ts_sb,
+                            })
+                    except Exception:
+                        pass
                     f09_live["ok"] = True
 
         if x01_dsn:
@@ -3506,7 +3614,8 @@ def api_a01_shadow():
 
 @app.route("/api/lanes/overview", methods=["GET"])
 def api_lanes_overview():
-    return jsonify(_singleflight_cached("lanes_overview", _NEON_READ_CACHE_TTL_SEC, _query_all_lanes_readonly))
+    force = str(request.args.get("force") or "").strip().lower() in {"1", "true", "yes"}
+    return jsonify(_cached_lanes_overview(force=force))
 
 
 @app.route("/api/f09/telemetry", methods=["GET"])
@@ -3873,7 +3982,7 @@ def api_dashboard_version():
 
 @app.route("/api/analytics/live", methods=["GET"])
 def api_analytics_live():
-    f09 = _query_f09_neon_telemetry()
+    f09 = _singleflight_cached("f09_neon_telemetry", _NEON_READ_CACHE_TTL_SEC, _query_f09_neon_telemetry)
     cycles = list(reversed(f09.get("cycles") or []))
     equity_curve = []
     drawdown_curve = []

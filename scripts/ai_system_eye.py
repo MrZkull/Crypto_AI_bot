@@ -10,6 +10,7 @@ import html
 import json
 import math
 import os
+import sys
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -714,11 +715,14 @@ def reconcile_issue_lifecycle(
         active_keys.add(key)
         existing = tracker.get(key)
         if existing:
+            was_resolved = str(existing.get("status", "")).upper() == "RESOLVED"
             existing["status"] = "OPEN"
             existing["severity"] = item.get("severity", existing.get("severity", "WARN"))
             existing["category"] = item.get("category", existing.get("category", "SYSTEM"))
             existing["message"] = item.get("message", existing.get("message", ""))
             existing["last_seen_utc"] = scan_ts_utc
+            if was_resolved or not existing.get("incident_started_at_utc"):
+                existing["incident_started_at_utc"] = scan_ts_utc
             existing["resolved_at_utc"] = None
             existing["occurrences"] = int(existing.get("occurrences", 1)) + 1
         else:
@@ -729,8 +733,10 @@ def reconcile_issue_lifecycle(
                 "category": item.get("category", "SYSTEM"),
                 "message": item.get("message", ""),
                 "first_seen_utc": scan_ts_utc,
+                "incident_started_at_utc": scan_ts_utc,
                 "last_seen_utc": scan_ts_utc,
                 "resolved_at_utc": None,
+                "last_resolved_at_utc": None,
                 "occurrences": 1,
             }
 
@@ -738,6 +744,7 @@ def reconcile_issue_lifecycle(
         if key not in active_keys and str(rec.get("status", "")).upper() != "RESOLVED":
             rec["status"] = "RESOLVED"
             rec["resolved_at_utc"] = scan_ts_utc
+            rec["last_resolved_at_utc"] = scan_ts_utc
 
     return tracker
 

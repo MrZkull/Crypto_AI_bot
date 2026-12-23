@@ -339,6 +339,30 @@ def main() -> int:
         print(f"  decision_id exists: {has_dec_id} | f09_decision_audit exists: {has_audit}")
         if not has_dec_id or not has_audit:
             raise RuntimeError(f"Schema check failed: decision_id={has_dec_id}, f09_decision_audit={has_audit}")
+        if args.lane == "x01":
+            stuck_flat = conn.execute(
+                """
+                SELECT COUNT(*) FROM order_intents
+                WHERE account_id = 'deribit_testnet_x01'
+                  AND protection_state IN ('FLAT_VERIFIED', 'FLAT_UNEXPLAINED')
+                  AND CAST(required_protection_quantity AS NUMERIC) <> 0
+                """
+            ).fetchone()[0]
+            unresolved_cnt = conn.execute(
+                """
+                SELECT COUNT(*) FROM order_intents
+                WHERE account_id = 'deribit_testnet_x01'
+                  AND (
+                    (reduce_only = FALSE AND state IN ('INTENT_CREATED','SUBMITTING','ACKNOWLEDGED','PARTIALLY_FILLED','UNKNOWN','RECONCILING'))
+                    OR (reduce_only = TRUE AND state IN ('INTENT_CREATED','SUBMITTING','UNKNOWN','RECONCILING'))
+                    OR (reduce_only = FALSE AND CAST(filled_quantity AS NUMERIC) > 0
+                        AND (protection_state NOT IN ('PROTECTED','FLAT_VERIFIED')
+                             OR (protection_state = 'PROTECTED' AND CAST(protected_quantity AS NUMERIC) < CAST(required_protection_quantity AS NUMERIC))
+                             OR (protection_state = 'FLAT_VERIFIED' AND CAST(required_protection_quantity AS NUMERIC) <> 0)))
+                  )
+                """
+            ).fetchone()[0]
+            print(f"  X01 order_intents check: unresolved={unresolved_cnt} | flat_with_nonzero_req={stuck_flat}")
         if has_writer:
             row = conn.execute(
                 """

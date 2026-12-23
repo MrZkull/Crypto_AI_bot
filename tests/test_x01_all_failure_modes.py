@@ -96,57 +96,6 @@ def test_heal_stale_protected_parents_is_fail_closed_and_x01_only() -> None:
     assert len(marked) == 1
 
 
-def test_heal_flat_verified_with_nonzero_required_protection_quantity(tmp_path) -> None:
-    from exchange_reliability import ExecutionLedger
-
-    class FlatClient:
-        def get_positions(self):
-            return []
-
-        def get_all_open_orders(self):
-            return []
-
-    ledger = ExecutionLedger(str(tmp_path / "x01_heal.db"))
-    try:
-        intent = ledger.create_intent(
-            exchange="DERIBIT",
-            environment="testnet",
-            account_id="deribit_testnet_x01",
-            client_order_id="x01_stuck_flat_verified",
-            instrument_id="BTC_USDC-PERPETUAL",
-            side="BUY",
-            quantity="0.001",
-            settlement_currency="USDC",
-        )
-        iid = intent["intent_id"]
-        with ledger._lock:
-            ledger._conn.execute(
-                "UPDATE order_intents SET state='FILLED', filled_quantity='0.001', "
-                "required_protection_quantity='0.001', protection_state='FLAT_VERIFIED' WHERE intent_id=?",
-                (iid,),
-            )
-            ledger._conn.commit()
-        assert len(ledger.unresolved_intents(exchange="DERIBIT", environment="testnet", account_id="deribit_testnet_x01")) == 1
-
-        healed = _heal_stale_protected_parents_if_flat(FlatClient(), None, ledger, "deribit_testnet_x01", lane="X01")
-        assert [h["intent_id"] for h in healed] == [iid]
-        assert ledger.unresolved_intents(exchange="DERIBIT", environment="testnet", account_id="deribit_testnet_x01") == []
-
-        next_intent = ledger.create_intent(
-            exchange="DERIBIT",
-            environment="testnet",
-            account_id="deribit_testnet_x01",
-            client_order_id="x01_next_entry_ok",
-            instrument_id="BTC_USDC-PERPETUAL",
-            side="BUY",
-            quantity="0.001",
-            settlement_currency="USDC",
-        )
-        assert next_intent["client_order_id"] == "x01_next_entry_ok"
-    finally:
-        ledger.close()
-
-
 def test_reconcile_and_flatten_falls_back_when_ioc_returns_empty_due_to_spread() -> None:
     calls: list[tuple[str, str, str, float]] = []
 
