@@ -1217,6 +1217,14 @@ def api_open_trades():
     lane = str(request.args.get("lane") or "F09_LIVE_TESTNET").strip().upper()
     if lane == "A01_SHADOW":
         return jsonify(_query_a01_readonly().get("open_shadow_trades") or [])
+    if lane == "ALL":
+        overview = _query_all_lanes_readonly()
+        lanes = overview.get("lanes") or {}
+        combined = []
+        for lk in ("F09_LIVE_TESTNET", "F10_LIVE_TESTNET", "F10_SHADOW_BOOK"):
+            combined.extend(lanes.get(lk, {}).get("open_trades") or [])
+        combined.extend(_query_a01_readonly().get("open_shadow_trades") or [])
+        return jsonify(combined)
     overview = _query_all_lanes_readonly()
     lanes = overview.get("lanes") or {}
     if lane in lanes:
@@ -1323,7 +1331,7 @@ def api_trades_heal():
 @app.route("/api/trades/history")
 def api_trade_history():
     lane = str(request.args.get("lane") or "F09_LIVE_TESTNET").strip().upper()
-    if lane == "A01_SHADOW":
+    def _a01_hist_rows() -> list[dict]:
         rep = _query_a01_readonly()
         hist_rows = []
         for item in rep.get("resolved_history") or []:
@@ -1346,9 +1354,22 @@ def api_trade_history():
                 "closed_at": item.get("resolved_at") or item.get("opened_at"),
                 "lane": "A01_SHADOW",
             })
-        return jsonify(hist_rows)
+        return hist_rows
+    if lane == "A01_SHADOW":
+        return jsonify(_a01_hist_rows())
     overview = _query_all_lanes_readonly()
     lanes = overview.get("lanes") or {}
+    if lane == "ALL":
+        combined = []
+        for lk in ("F09_LIVE_TESTNET", "F10_LIVE_TESTNET", "F10_SHADOW_BOOK", "LEGACY_SCANNER_ARCHIVED"):
+            for row in (lanes.get(lk, {}).get("history") or []):
+                r_copy = dict(row)
+                r_copy.setdefault("tier", lk.replace("_", " "))
+                r_copy.setdefault("lane", lk)
+                combined.append(r_copy)
+        combined.extend(_a01_hist_rows())
+        combined.sort(key=lambda x: str(x.get("closed_at") or x.get("opened_at") or ""), reverse=True)
+        return jsonify(combined)
     if lane == "LEGACY_SCANNER_ARCHIVED":
         return jsonify(lanes["LEGACY_SCANNER_ARCHIVED"].get("history") or [])
     if lane == "F09_SHADOW_GATES":
@@ -2360,7 +2381,7 @@ def _query_f09_neon_telemetry() -> dict:
                            open_positions_count, quarantined_locked_count, candidates_count,
                            executed_count, trailing_edits_count, is_pre_clock, created_at_utc
                     FROM f09_forward_cycles
-                    ORDER BY account_id, COALESCE(bar_timestamp_ms, EXTRACT(EPOCH FROM created_at_utc)::bigint), created_at_utc DESC
+                    ORDER BY account_id, COALESCE(bar_timestamp_ms, EXTRACT(EPOCH FROM created_at_utc)::bigint), executed_count DESC, created_at_utc ASC
                     """
                 )
                 cycles = sorted([dict(r) for r in cur.fetchall()], key=lambda x: str(x.get("created_at_utc") or ""), reverse=True)[:25]
@@ -2792,7 +2813,7 @@ def _query_all_lanes_readonly() -> dict:
                                risk_equity_usdc, open_positions_count, quarantined_locked_count,
                                executed_count, trailing_edits_count, is_pre_clock, payload_json, created_at_utc
                         FROM f09_forward_cycles
-                        ORDER BY account_id, COALESCE(bar_timestamp_ms, EXTRACT(EPOCH FROM created_at_utc)::bigint), created_at_utc DESC
+                        ORDER BY account_id, COALESCE(bar_timestamp_ms, EXTRACT(EPOCH FROM created_at_utc)::bigint), executed_count DESC, created_at_utc ASC
                         """
                     )
                     cycles = sorted([dict(r) for r in cur.fetchall()], key=lambda x: str(x.get("created_at_utc") or ""), reverse=True)[:60]
@@ -2829,13 +2850,14 @@ def _query_all_lanes_readonly() -> dict:
                                 f09_live["history"].append({
                                     "lane": "F09_LIVE_TESTNET",
                                     "lane_badge": "F09 LIVE TESTNET · f09_",
+                                    "tier": "F09 LIVE TESTNET",
                                     "symbol": ex.get("symbol") or ex.get("instrument_name"),
-                                    "signal": str(ex.get("side") or "BUY").upper(),
-                                    "entry": float(ex.get("entry_price") or ex.get("fill_price") or 0.0),
-                                    "close": float(ex.get("exit_price") or ex.get("fill_price") or 0.0),
-                                    "close_price": float(ex.get("exit_price") or ex.get("fill_price") or 0.0),
+                                    "signal": str(ex.get("direction") or ex.get("side") or "BUY").upper(),
+                                    "entry": float(ex.get("average_fill_price") or ex.get("entry_price") or ex.get("fill_price") or 0.0),
+                                    "close": float(ex.get("exit_price") or ex.get("average_fill_price") or ex.get("fill_price") or 0.0),
+                                    "close_price": float(ex.get("exit_price") or ex.get("average_fill_price") or ex.get("fill_price") or 0.0),
                                     "pnl": float(ex.get("realized_pnl_usdc") or 0.0),
-                                    "close_reason": ex.get("status") or "F09_TESTNET_EXEC",
+                                    "close_reason": ex.get("execution_status") or ex.get("status") or "F09_TESTNET_EXEC",
                                     "opened_at": ts_c,
                                     "client_label": ex.get("entry_label") or "f09_",
                                 })

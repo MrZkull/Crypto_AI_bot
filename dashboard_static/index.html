@@ -916,6 +916,7 @@ nav {
       
 <div id="laneSwitcherBar" style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-bottom:12px;padding:8px 12px;background:var(--bg2);border:1px solid var(--border);border-radius:8px;">
   <span style="font-size:10px;font-weight:700;color:var(--text3);text-transform:uppercase;">Active Trade Lane (Never Pooled):</span>
+  <button class="fbtn" id="laneBtn-ALL" onclick="selectTradeLane('ALL')" style="border-color:var(--blue);color:var(--blue);font-weight:700;">🌐 ALL LANES (View Only)</button>
   <button class="fbtn active" id="laneBtn-F09_LIVE_TESTNET" onclick="selectTradeLane('F09_LIVE_TESTNET')" style="border-color:var(--green);color:var(--green);font-weight:700;">🟢 F09 Live Testnet (f09_)</button>
   <button class="fbtn" id="laneBtn-F09_SHADOW_GATES" onclick="selectTradeLane('F09_SHADOW_GATES')">🔵 F09 Shadow &amp; Gates</button>
   <button class="fbtn" id="laneBtn-F10_LIVE_TESTNET" onclick="selectTradeLane('F10_LIVE_TESTNET')" style="border-color:var(--amber);color:var(--amber);font-weight:700;">🟧 F10 Live Testnet (f10_)</button>
@@ -1058,6 +1059,7 @@ nav {
 
       <div id="historyLaneSwitcherBar" style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:0 16px 10px 16px;padding:8px 12px;background:var(--bg2);border:1px solid var(--border);border-radius:8px;">
         <span style="font-size:10px;font-weight:700;color:var(--text3);text-transform:uppercase;">History Lane (Never Pooled):</span>
+        <button class="fbtn" id="histLaneBtn-ALL" onclick="selectTradeLane('ALL')" style="border-color:var(--blue);color:var(--blue);font-weight:700;">🌐 ALL LANES (View Only)</button>
         <button class="fbtn active" id="histLaneBtn-F09_LIVE_TESTNET" onclick="selectTradeLane('F09_LIVE_TESTNET')">🟢 F09 Live Testnet</button>
         <button class="fbtn" id="histLaneBtn-F09_SHADOW_GATES" onclick="selectTradeLane('F09_SHADOW_GATES')">🔵 F09 Shadow</button>
         <button class="fbtn" id="histLaneBtn-F10_LIVE_TESTNET" onclick="selectTradeLane('F10_LIVE_TESTNET')" style="border-color:var(--amber);color:var(--amber);font-weight:700;">🟧 F10 Live Testnet (f10_)</button>
@@ -2582,7 +2584,7 @@ let cachedLanesOverview = null;
 
 async function selectTradeLane(laneId) {
   activeTradeLane = laneId;
-  ['F09_LIVE_TESTNET', 'F09_SHADOW_GATES', 'F10_LIVE_TESTNET', 'F10_SHADOW_BOOK', 'A01_SHADOW', 'X01_PLUMBING_MONITOR', 'LEGACY_SCANNER_ARCHIVED'].forEach(id => {
+  ['ALL', 'F09_LIVE_TESTNET', 'F09_SHADOW_GATES', 'F10_LIVE_TESTNET', 'F10_SHADOW_BOOK', 'A01_SHADOW', 'X01_PLUMBING_MONITOR', 'LEGACY_SCANNER_ARCHIVED'].forEach(id => {
     const btn = document.getElementById('laneBtn-' + id);
     if (btn) btn.classList.toggle('active', id === laneId);
     const hbtn = document.getElementById('histLaneBtn-' + id);
@@ -2707,6 +2709,32 @@ async function fetchF10Telemetry() {
     ).join('') : 'No F10 shadow positions yet.';
   }
 
+  const lt = document.getElementById('f10LiveTradesTable');
+  if (lt) {
+    const liveOpenHtml = lo.map(t => buildF10OpenTradeCard(t, false)).join('');
+    const liveHistHtml = lh.length ? `<div style="margin-top:8px;">${lh.slice(0, 30).map(t =>
+      `<div style="padding:6px 0;border-bottom:1px solid var(--border);"><span class="tag" style="background:rgba(16,185,129,0.16);color:#6ee7b7;">CLOSED · ${paperEsc(t.close_reason || 'SETTLED')}</span> · <b>${paperEsc(t.symbol)}</b> ${paperEsc(t.signal)} qty=${paperEsc(t.qty)} entry=${paperEsc(t.entry)} close=${paperEsc(t.close_price ?? t.close)} · ${paperEsc(t.closed_at || t.opened_at)}</div>`
+    ).join('')}</div>` : '';
+    lt.innerHTML = (liveOpenHtml + liveHistHtml) || 'No F10 live Testnet trades yet.';
+  }
+
+  const st = document.getElementById('f10ShadowPositionsTable');
+  if (st) {
+    const shOpenHtml = so.map(p => buildF10OpenTradeCard(p, true)).join('');
+    const shHistHtml = sh.length ? `<div style="margin-top:10px;"><div style="font-size:10px;color:var(--text3);font-weight:700;margin-bottom:4px;">CLOSED SHADOW HISTORY (${sh.length})</div>${sh.slice(0, 20).map(p =>
+      `<div style="padding:6px 0;border-bottom:1px solid var(--border);"><span class="tag" style="background:rgba(16,185,129,0.16);color:#6ee7b7;">CLOSED</span> · ${paperEsc(p.lane_badge)} · <b>${paperEsc(p.symbol)}</b> ${paperEsc(p.signal)} entry=${paperEsc(p.entry)} close=${paperEsc(p.close_price ?? p.close)} · pnl_R=${paperEsc(p.pnl)} · ${paperEsc(p.closed_at || p.opened_at)}</div>`
+    ).join('')}</div>` : '';
+    st.innerHTML = (shOpenHtml + shHistHtml) || 'No F10 shadow positions logged yet.';
+  }
+
+  const cft = document.getElementById('f10CounterfactualsTable');
+  if (cft) {
+    cft.innerHTML = cfs.length ? cfs.slice(0, 25).map(c =>
+      `<div style="padding:6px 0;border-bottom:1px solid var(--border);"><b>${paperEsc(c.reason_code)}</b> · ${paperEsc(c.variant_id)} · ${paperEsc(c.symbol)} · action=${paperEsc(c.action)} · ${paperEsc(c.created_at_utc)}</div>`
+    ).join('') : 'No F10 counterfactual skips logged yet.';
+  }
+}
+
 function buildF10OpenTradeCard(t, isShadow) {
   const isBuy = String(t.signal || 'BUY').toUpperCase() === 'BUY';
   const entry = parseFloat(t.entry || 0);
@@ -2819,32 +2847,6 @@ function buildF10OpenTradeCard(t, isShadow) {
       <span>${isShadow ? 'Exit Rule: ATR 3.0× Trail (No fixed TP)' : `Order: ${paperEsc(t.protective_order_id || t.client_label || '—')}`}</span>
     </div>
   </div>`;
-}
-
-  const lt = document.getElementById('f10LiveTradesTable');
-  if (lt) {
-    const liveOpenHtml = lo.map(t => buildF10OpenTradeCard(t, false)).join('');
-    const liveHistHtml = lh.length ? `<div style="margin-top:8px;">${lh.slice(0, 30).map(t =>
-      `<div style="padding:6px 0;border-bottom:1px solid var(--border);"><span class="tag" style="background:rgba(16,185,129,0.16);color:#6ee7b7;">CLOSED · ${paperEsc(t.close_reason || 'SETTLED')}</span> · <b>${paperEsc(t.symbol)}</b> ${paperEsc(t.signal)} qty=${paperEsc(t.qty)} entry=${paperEsc(t.entry)} close=${paperEsc(t.close_price ?? t.close)} · ${paperEsc(t.closed_at || t.opened_at)}</div>`
-    ).join('')}</div>` : '';
-    lt.innerHTML = (liveOpenHtml + liveHistHtml) || 'No F10 live Testnet trades yet.';
-  }
-
-  const st = document.getElementById('f10ShadowPositionsTable');
-  if (st) {
-    const shOpenHtml = so.map(p => buildF10OpenTradeCard(p, true)).join('');
-    const shHistHtml = sh.length ? `<div style="margin-top:10px;"><div style="font-size:10px;color:var(--text3);font-weight:700;margin-bottom:4px;">CLOSED SHADOW HISTORY (${sh.length})</div>${sh.slice(0, 20).map(p =>
-      `<div style="padding:6px 0;border-bottom:1px solid var(--border);"><span class="tag" style="background:rgba(16,185,129,0.16);color:#6ee7b7;">CLOSED</span> · ${paperEsc(p.lane_badge)} · <b>${paperEsc(p.symbol)}</b> ${paperEsc(p.signal)} entry=${paperEsc(p.entry)} close=${paperEsc(p.close_price ?? p.close)} · pnl_R=${paperEsc(p.pnl)} · ${paperEsc(p.closed_at || p.opened_at)}</div>`
-    ).join('')}</div>` : '';
-    st.innerHTML = (shOpenHtml + shHistHtml) || 'No F10 shadow positions logged yet.';
-  }
-
-  const cft = document.getElementById('f10CounterfactualsTable');
-  if (cft) {
-    cft.innerHTML = cfs.length ? cfs.slice(0, 25).map(c =>
-      `<div style="padding:6px 0;border-bottom:1px solid var(--border);"><b>${paperEsc(c.reason_code)}</b> · ${paperEsc(c.variant_id)} · ${paperEsc(c.symbol)} · action=${paperEsc(c.action)} · ${paperEsc(c.created_at_utc)}</div>`
-    ).join('') : 'No F10 counterfactual skips logged yet.';
-  }
 }
 
 async function fetchLanesOverview() {
