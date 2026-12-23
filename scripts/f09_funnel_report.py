@@ -358,6 +358,182 @@ def _resolve_ipv4_doh(hostname: str) -> str | None:
     return None
 
 
+def compute_funding_crowding_diagnostics(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    max_fz: float | None = None,
+) -> dict[str, Any]:
+    """Observation-only Q-A funding z72h diagnostics split by sign alignment vs trade direction.
+
+    Classifies extreme |funding_zscore_72h| >= threshold breakouts as:
+    - CROWD_WITH_TRADE: BUY with fz >= +thr, or SELL with fz <= -thr
+    - CROWD_AGAINST_TRADE: BUY with fz <= -thr, or SELL with fz >= +thr
+    Reports base rate across all eligible rows and bar-clustered effective count (not naive coin count).
+    """
+    thr = float(max_fz if max_fz is not None else (infer_max_fz(rows) or 2.2))
+    eligible_n = 0
+    extreme_eligible_n = 0
+    crowd_with: list[dict[str, Any]] = []
+    crowd_against: list[dict[str, Any]] = []
+    clusters_all: set[int] = set()
+    clusters_with: set[int] = set()
+    clusters_against: set[int] = set()
+
+    for r in rows:
+        code = str(r.get("reason_code") or "")
+        if code.startswith(PRE_GATE_PREFIXES):
+            continue
+        fz = _f(r.get("funding_zscore_72h"))
+        if fz is None:
+            continue
+        eligible_n += 1
+        if abs(fz) >= thr:
+            extreme_eligible_n += 1
+        close, dh, dl = _f(r.get("mainnet_close")), _f(r.get("donchian_high")), _f(r.get("donchian_low"))
+        if None in (close, dh, dl):
+            continue
+        side = "BUY" if close > dh else ("SELL" if close < dl else None)
+        if side is None or abs(fz) < thr:
+            continue
+        bts = int(r.get("bar_timestamp_ms") or 0)
+        is_with = (side == "BUY" and fz >= thr) or (side == "SELL" and fz <= -thr)
+        rec = {
+            "symbol": str(r.get("symbol") or r.get("instrument_name") or "?"),
+            "bar_timestamp_ms": bts,
+            "side": side,
+            "funding_zscore_72h": round(fz, 3),
+            "alignment": "CROWD_WITH_TRADE" if is_with else "CROWD_AGAINST_TRADE",
+            "reason_code": code,
+        }
+        clusters_all.add(bts)
+        if is_with:
+            crowd_with.append(rec)
+            clusters_with.add(bts)
+        else:
+            crowd_against.append(rec)
+            clusters_against.add(bts)
+
+    return {
+        "trial_id": "OBS_FUNDING_SIGN_SPLIT_V1",
+        "mode": "OBSERVATION_ONLY",
+        "max_abs_fz_threshold": thr,
+        "eligible_rows_with_funding": eligible_n,
+        "extreme_abs_fz_rows": extreme_eligible_n,
+        "base_rate_extreme_pct": round(100.0 * extreme_eligible_n / eligible_n, 2) if eligible_n else 0.0,
+        "blocked_breakouts_total": len(crowd_with) + len(crowd_against),
+        "blocked_breakouts_effective_clusters": len(clusters_all),
+        "crowd_with_trade": {
+            "count": len(crowd_with),
+            "effective_clusters": len(clusters_with),
+            "samples": crowd_with[:20],
+        },
+        "crowd_against_trade": {
+            "count": len(crowd_against),
+            "effective_clusters": len(clusters_against),
+            "samples": crowd_against[:20],
+        },
+    }
+
+
+def compute_universe_covariates(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Summarize latest-bar eligible universe size, maturity mix, and deterministic symbol-set hash."""
+    import hashlib
+
+    latest_by_sym: dict[str, Mapping[str, Any]] = {}
+    for r in rows:
+        sym = str(r.get("symbol") or r.get("instrument_name") or "").strip().upper()
+        if not sym:
+            continue
+        bts = int(r.get("bar_timestamp_ms") or 0)
+        prev = latest_by_sym.get(sym)
+        if prev is None or bts >= int(prev.get("bar_timestamp_ms") or 0):
+            latest_by_sym[sym] = r
+
+    eligible_syms: list[str] = []
+    mature_cnt = 0
+    young_top10_cnt = 0
+    per_coin: list[dict[str, Any]] = []
+    for sym, r in sorted(latest_by_sym.items()):
+        age = _f(r.get("coin_age_days"))
+        rank = _f(r.get("liq_rank"))
+        code = str(r.get("reason_code") or "")
+        is_mature = age is not None and age >= 180.0
+        if is_mature:
+            mature_cnt += 1
+        if age is not None and age < 180.0 and rank is not None and rank <= 10.0:
+            young_top10_cnt += 1
+        if not code.startswith(PRE_GATE_PREFIXES):
+            eligible_syms.append(sym)
+        per_coin.append({
+            "symbol": sym,
+            "liq_rank": int(rank) if rank is not None else None,
+            "coin_age_days": round(age, 1) if age is not None else None,
+            "eligible": not code.startswith(PRE_GATE_PREFIXES),
+        })
+
+    sym_hash = hashlib.sha256(",".join(sorted(eligible_syms)).encode("utf-8")).hexdigest()
+    return {
+        "total_symbols_seen": len(latest_by_sym),
+        "eligible_universe_size": len(eligible_syms),
+        "mature_pairs_count": mature_cnt,
+        "young_in_top10_count": young_top10_cnt,
+        "eligible_symbols": sorted(eligible_syms),
+        "eligible_symbols_hash": sym_hash,
+        "per_coin_covariates": sorted(per_coin, key=lambda x: (x["liq_rank"] if x["liq_rank"] is not None else 9999, x["symbol"])),
+    }
+
+
+def summarize_execution_sizing_and_spread(
+    cycles_by_id: Mapping[str, Mapping[str, Any]],
+    *,
+    intended_risk_fraction: float = 0.01,
+    assumed_roundtrip_cost_bps: float = 21.0,
+    assumed_taker_roundtrip_fee_bps: float = 7.0,
+    default_tier_cap_usdc: float = 500.0,
+) -> list[dict[str, Any]]:
+    """Extract intended vs actual USDC risk and spread-vs-cost-budget attribution for executed entries."""
+    out: list[dict[str, Any]] = []
+    for cid, cyc in sorted(cycles_by_id.items()):
+        praw = cyc.get("payload_json")
+        payload: dict[str, Any] = {}
+        if isinstance(praw, Mapping):
+            payload = dict(praw)
+        elif isinstance(praw, str) and praw.strip():
+            try:
+                payload = json.loads(praw)
+            except Exception:
+                payload = {}
+        eq = _f(payload.get("risk_equity_usdc")) or _f(cyc.get("risk_equity_usdc"))
+        for ex in payload.get("executed_entries") or []:
+            if not isinstance(ex, Mapping):
+                continue
+            qty = _f(ex.get("quantity")) or _f(ex.get("filled_quantity")) or 0.0
+            entry_px = _f(ex.get("average_fill_price")) or _f(ex.get("entry_price")) or 0.0
+            stop_px = _f(ex.get("stop_price")) or 0.0
+            spread_bps = _f(ex.get("spread_bps"))
+            stop_dist = abs(stop_px - entry_px) if (entry_px > 0 and stop_px > 0) else 0.0
+            actual_risk = qty * stop_dist
+            intended_risk = (eq * intended_risk_fraction) if eq else None
+            capped_risk = (min(eq, default_tier_cap_usdc) * intended_risk_fraction) if eq else None
+            est_rt_cost_bps = (spread_bps + assumed_taker_roundtrip_fee_bps) if spread_bps is not None else None
+            out.append({
+                "cycle_id": cid,
+                "symbol": str(ex.get("symbol") or ""),
+                "tier_name": str(ex.get("tier_name") or ""),
+                "risk_equity_usdc": round(eq, 2) if eq is not None else None,
+                "intended_risk_usdc": round(intended_risk, 4) if intended_risk is not None else None,
+                "tier_cap_implied_risk_usdc": round(capped_risk, 4) if capped_risk is not None else None,
+                "actual_risk_usdc": round(actual_risk, 4),
+                "actual_risk_pct_of_equity": round(100.0 * actual_risk / eq, 4) if (eq and eq > 0) else None,
+                "entry_spread_bps": round(spread_bps, 3) if spread_bps is not None else None,
+                "taker_fee_roundtrip_bps": assumed_taker_roundtrip_fee_bps,
+                "estimated_total_cost_bps": round(est_rt_cost_bps, 3) if est_rt_cost_bps is not None else None,
+                "assumed_backtest_cost_bps": assumed_roundtrip_cost_bps,
+                "cost_budget_excess_bps": round(est_rt_cost_bps - assumed_roundtrip_cost_bps, 3) if est_rt_cost_bps is not None else None,
+            })
+    return out
+
+
 def _load_db(days: float, account_id: str, dsn_env: str) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
     import psycopg
     from psycopg.rows import dict_row
@@ -386,7 +562,9 @@ def _load_db(days: float, account_id: str, dsn_env: str) -> tuple[list[dict[str,
         conn.read_only = True
         with conn.cursor() as cur:
             cur.execute(
-                """SELECT *
+                """SELECT cycle_id, bar_timestamp_ms, symbol, instrument_name, decision, reason_code,
+                          liq_rank, coin_age_days, mainnet_close, testnet_mark, basis_drift_pct,
+                          donchian_high, donchian_low, price_vs_ema200, btc_ema200, atr, funding_zscore_72h
                    FROM f09_forward_symbol_decisions
                    WHERE account_id = %s AND bar_timestamp_ms >= %s
                    ORDER BY bar_timestamp_ms, cycle_id, symbol""",
@@ -394,8 +572,8 @@ def _load_db(days: float, account_id: str, dsn_env: str) -> tuple[list[dict[str,
             )
             decisions = [dict(r) for r in cur.fetchall()]
             cur.execute(
-                """SELECT cycle_id, bar_timestamp_ms, status, open_positions_count, quarantined_locked_count,
-                          candidates_count, executed_count, payload_json
+                """SELECT cycle_id, bar_timestamp_ms, status, risk_equity_usdc, open_positions_count,
+                          quarantined_locked_count, candidates_count, executed_count, payload_json
                    FROM f09_forward_cycles
                    WHERE account_id = %s AND (bar_timestamp_ms IS NULL OR bar_timestamp_ms >= %s)
                    ORDER BY bar_timestamp_ms NULLS LAST, cycle_id""",
@@ -599,11 +777,17 @@ def main() -> int:
                 encoding="utf-8",
             )
     cov = cycle_coverage((int(r["bar_timestamp_ms"]) for r in rows if r.get("bar_timestamp_ms")), window_days=a.days)
+    funding_diag = compute_funding_crowding_diagnostics(rows, max_fz=a.max_fz)
+    universe_cov = compute_universe_covariates(rows)
+    sizing_spread = summarize_execution_sizing_and_spread(cycles_by_id)
     out = {
         "window_days": a.days,
         "funnel": funnel,
         "post_signal_conversion": post_sig,
         "baseline_streak": baseline_streak,
+        "funding_crowding_diagnostics": funding_diag,
+        "universe_covariates": universe_cov,
+        "execution_sizing_and_spread": sizing_spread,
         "counterfactual_outcomes": cf_outcomes,
         "counterfactual_cluster_summary": cf_cluster_summary,
         "cycle_coverage": cov,
@@ -650,6 +834,26 @@ def main() -> int:
     print("\nClosest approach to a trigger (ATRs; 0 = at the level):")
     for k, v in list(funnel["closest_approach_atr"].items())[:10]:
         print(f"  {k:<14}{v:>6}")
+    print(
+        f"\nUniverse covariates: eligible={universe_cov['eligible_universe_size']} / {universe_cov['total_symbols_seen']}"
+        f" | mature(>=180d)={universe_cov['mature_pairs_count']} | young_in_top10={universe_cov['young_in_top10_count']}"
+        f" | hash={universe_cov['eligible_symbols_hash'][:12]}"
+    )
+    print(
+        f"Funding |z|>={funding_diag['max_abs_fz_threshold']} (Q-A OBS_FUNDING_SIGN_SPLIT_V1):"
+        f" base_rate={funding_diag['base_rate_extreme_pct']}% ({funding_diag['extreme_abs_fz_rows']}/{funding_diag['eligible_rows_with_funding']})"
+        f" | blocked_breakouts={funding_diag['blocked_breakouts_total']} ({funding_diag['blocked_breakouts_effective_clusters']} clusters)"
+        f" | WITH_TRADE={funding_diag['crowd_with_trade']['count']} ({funding_diag['crowd_with_trade']['effective_clusters']}c)"
+        f" vs AGAINST_TRADE={funding_diag['crowd_against_trade']['count']} ({funding_diag['crowd_against_trade']['effective_clusters']}c)"
+    )
+    if sizing_spread:
+        print("\nExecuted Sizing & Spread Attribution:")
+        for sx in sizing_spread:
+            print(
+                f"  {sx['symbol']:<10} | tier={sx['tier_name']} | intended=${sx['intended_risk_usdc']} tier_cap=${sx['tier_cap_implied_risk_usdc']}"
+                f" actual=${sx['actual_risk_usdc']} ({sx['actual_risk_pct_of_equity']}% eq)"
+                f" | spread={sx['entry_spread_bps']}bps + fee={sx['taker_fee_roundtrip_bps']}bps = {sx['estimated_total_cost_bps']}bps (vs {sx['assumed_backtest_cost_bps']}bps)"
+            )
     print(
         f"\n4H cycles evaluated: {cov['bars_evaluated']} / ~{cov['bars_expected_approx']} window ({cov['coverage_pct']}%)"
         f" | span {cov['first_bar_utc']} .. {cov['last_bar_utc']} ({cov['observed_span_days']}d, {cov['span_coverage_pct']}% of span)"

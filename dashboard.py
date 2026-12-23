@@ -302,6 +302,40 @@ EMAIL_REGEX        = r'^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$'
 _cache = {}
 _cache_ts = {}
 CACHE_TTL = 25
+_NEON_READ_CACHE_TTL_SEC = max(60, min(600, int(os.getenv("DASHBOARD_NEON_CACHE_TTL_SEC", "300"))))
+
+
+def _log_query_egress(endpoint: str, rows_count: int, payload_obj: object) -> None:
+    """Log approximate rows and serialized JSON bytes per Neon read query for egress attribution."""
+    try:
+        raw_bytes = len(json.dumps(payload_obj, default=str, separators=(",", ":")).encode("utf-8"))
+    except Exception:
+        raw_bytes = -1
+    log.info(
+        "[NEON_EGRESS] endpoint=%s rows_returned=%d bytes_returned=%d cache_ttl_s=%d",
+        endpoint,
+        int(rows_count),
+        int(raw_bytes),
+        _NEON_READ_CACHE_TTL_SEC,
+    )
+
+
+def _a01_model_operational_tag(model_key: str) -> tuple[str, str]:
+    """Return (operational_status, note) without modifying the frozen A01 spec JSON."""
+    mk = str(model_key or "").strip().lower()
+    if mk == "gemini_flash":
+        return (
+            "MODEL_DRIFT_OBSERVED",
+            "Excluded from analysis post-drift (2026-12-22): Google returned gemini-3.5-flash,gemini-3.6-flash",
+        )
+    if mk in {"openrouter_nemotron_free", "openrouter_glm_free", "openrouter_gemma_free"}:
+        return (
+            "EXPLORATORY_DEGRADED",
+            "Free-tier rate-limited (:free slug, max_retries=1, no alert spam)",
+        )
+    if mk in {"gemini_flash_lite", "groq_gpt_oss", "ensemble_primary_v1"}:
+        return ("PRIMARY_ARM", "Frozen 2-family primary arm (excludes gemini_flash)")
+    return ("EXPLORATORY_ONLY", "Exploratory benchmark slot")
 
 _DERIBIT_CLIENT = None
 _DERIBIT_CLIENT_KEY = None
@@ -1333,14 +1367,31 @@ def api_trade_history():
     lane = str(request.args.get("lane") or "F09_LIVE_TESTNET").strip().upper()
     def _a01_hist_rows() -> list[dict]:
         rep = _query_a01_readonly()
+        is_blinded = bool(rep.get("efficacy_blinded", True))
         hist_rows = []
         for item in rep.get("resolved_history") or []:
             entry_px = float(item.get("entry") or 0.0)
-            r_val = float(item.get("realized_r") or 0.0)
             atr_val = float(item.get("atr") or 0.0)
             side_up = str(item.get("signal") or "BUY").upper()
-            close_px = entry_px + (r_val * 2.0 * atr_val if side_up == "BUY" else -r_val * 2.0 * atr_val) if atr_val > 0 else entry_px
             p_pct = int(round(float(item.get("p_win") or 0.0) * 100.0))
+            if is_blinded or item.get("realized_r") is None:
+                hist_rows.append({
+                    "symbol": item.get("symbol"),
+                    "tier": f"A01 · {item.get('model_key')}",
+                    "signal": side_up,
+                    "entry": round(entry_px, 6),
+                    "close_price": None,
+                    "pnl": None,
+                    "pnl_unit": "R",
+                    "blinded": True,
+                    "close_reason": f"{item.get('action', 'HALF')} ({p_pct}%) · PRE_INTERIM_BLINDED (<125 clusters)",
+                    "opened_at": item.get("opened_at"),
+                    "closed_at": item.get("resolved_at") or item.get("opened_at"),
+                    "lane": "A01_SHADOW",
+                })
+                continue
+            r_val = float(item.get("realized_r") or 0.0)
+            close_px = entry_px + (r_val * 2.0 * atr_val if side_up == "BUY" else -r_val * 2.0 * atr_val) if atr_val > 0 else entry_px
             hist_rows.append({
                 "symbol": item.get("symbol"),
                 "tier": f"A01 · {item.get('model_key')}",
@@ -1349,6 +1400,7 @@ def api_trade_history():
                 "close_price": round(max(0.0, close_px), 6),
                 "pnl": round(r_val, 4),
                 "pnl_unit": "R",
+                "blinded": False,
                 "close_reason": f"{item.get('action', 'HALF')} ({p_pct}%) · {item.get('resolved_reason') or 'RESOLVED'}",
                 "opened_at": item.get("opened_at"),
                 "closed_at": item.get("resolved_at") or item.get("opened_at"),
@@ -2381,6 +2433,7 @@ def _query_f09_neon_telemetry() -> dict:
                            open_positions_count, quarantined_locked_count, candidates_count,
                            executed_count, trailing_edits_count, is_pre_clock, created_at_utc
                     FROM f09_forward_cycles
+                    WHERE created_at_utc >= NOW() - INTERVAL '30 days'
                     ORDER BY account_id, COALESCE(bar_timestamp_ms, EXTRACT(EPOCH FROM created_at_utc)::bigint), executed_count DESC, created_at_utc ASC
                     """
                 )
@@ -2418,12 +2471,14 @@ def _query_f09_neon_telemetry() -> dict:
                     decisions = sorted([dict(r) for r in cur.fetchall()], key=lambda x: (x.get("liq_rank") if x.get("liq_rank") is not None else 9999, str(x.get("symbol") or "")))
                 cur.execute("SELECT COUNT(DISTINCT COALESCE(bar_timestamp_ms::text, cycle_id)) AS cnt FROM f09_forward_cycles WHERE is_pre_clock = FALSE")
                 official_count = int((cur.fetchone() or {}).get("cnt") or 0)
-        return {
+        res_f09 = {
             "ok": True,
             "official_cycles": official_count,
             "cycles": cycles,
             "decisions": decisions,
         }
+        _log_query_egress("/api/f09/telemetry", len(cycles) + len(decisions), res_f09)
+        return res_f09
     except Exception as exc:
         return {"ok": False, "reason": type(exc).__name__, "cycles": [], "decisions": []}
 
@@ -2514,7 +2569,15 @@ def _query_f10_readonly() -> dict:
         with psycopg.connect(f10_reader_dsn, **kw) as conn:
             conn.execute("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY;")
             with conn.cursor() as cur:
-                cur.execute("SELECT * FROM f10_halt_state WHERE account_id = 'deribit_testnet_f10' LIMIT 1")
+                cur.execute(
+                    """
+                    SELECT account_id, halted, halt_reason, drawdown_r, drawdown_pct,
+                           halted_at, cleared_by, cleared_at, updated_at
+                    FROM f10_halt_state
+                    WHERE account_id = 'deribit_testnet_f10'
+                    LIMIT 1
+                    """
+                )
                 hrow = cur.fetchone()
                 if hrow:
                     out["halt_state"] = dict(hrow)
@@ -2714,6 +2777,11 @@ def _query_f10_readonly() -> dict:
                     cf["created_at_utc"] = datetime.fromtimestamp(float(cf["created_at"]), tz=timezone.utc).isoformat()
                     out["counterfactuals"].append(cf)
                 out["ok"] = True
+                _log_query_egress(
+                    "/api/f10/telemetry",
+                    len(out["cycles"]) + len(raw_live_rows) + len(raw_shadow_rows) + len(out["counterfactuals"]),
+                    out,
+                )
     except Exception as exc:
         out["reason"] = f"QUERY_ERROR:{type(exc).__name__}"
     return out
@@ -2841,16 +2909,67 @@ def _query_all_lanes_readonly() -> dict:
                             })
                         f09_live["metrics"]["open_count"] = len(f09_live["open_trades"])
 
+                        seen_labels: set[str] = set()
+                        # Primary truth source: order_intents ledger (never masked by duplicate telemetry cycles)
+                        try:
+                            cur.execute(
+                                """
+                                SELECT intent_id, client_order_id, instrument_id, side, quantity,
+                                       filled_quantity, average_fill_price, state, protection_state,
+                                       created_at, updated_at
+                                FROM order_intents
+                                WHERE account_id = 'deribit_testnet_f09'
+                                  AND reduce_only = FALSE
+                                  AND CAST(filled_quantity AS NUMERIC) > 0
+                                ORDER BY updated_at DESC
+                                LIMIT 100
+                                """
+                            )
+                            for oi in cur.fetchall():
+                                lbl = str(oi.get("client_order_id") or oi.get("intent_id") or "")
+                                if lbl:
+                                    seen_labels.add(lbl)
+                                inst = str(oi.get("instrument_id") or "")
+                                sym_oi = inst.split("_")[0] + "USDT" if "_" in inst else inst
+                                ts_oi = datetime.fromtimestamp(float(oi["created_at"]), tz=timezone.utc).isoformat()
+                                ts_upd_oi = datetime.fromtimestamp(float(oi["updated_at"]), tz=timezone.utc).isoformat()
+                                px_oi = float(oi.get("average_fill_price") or 0.0)
+                                f09_live["history"].append({
+                                    "lane": "F09_LIVE_TESTNET",
+                                    "lane_badge": "F09 LIVE TESTNET · f09_",
+                                    "tier": "F09 LIVE TESTNET",
+                                    "truth_source": "ORDER_INTENTS_LEDGER",
+                                    "symbol": sym_oi,
+                                    "instrument_name": inst,
+                                    "signal": str(oi.get("side") or "BUY").upper(),
+                                    "entry": px_oi,
+                                    "close": px_oi,
+                                    "close_price": px_oi,
+                                    "qty": abs(float(oi.get("filled_quantity") or oi.get("quantity") or 0.0)),
+                                    "pnl": 0.0,
+                                    "close_reason": str(oi.get("protection_state") or oi.get("state") or "F09_TESTNET_EXEC"),
+                                    "opened_at": ts_oi,
+                                    "closed_at": ts_upd_oi,
+                                    "client_label": lbl or "f09_",
+                                })
+                        except Exception:
+                            pass
                         for cyc in cycles:
                             cp = cyc.get("payload_json") or {}
                             if isinstance(cp, str):
                                 cp = json.loads(cp)
                             ts_c = cyc["created_at_utc"].isoformat() if hasattr(cyc["created_at_utc"], "isoformat") else str(cyc["created_at_utc"])
                             for ex in cp.get("executed_entries") or []:
+                                lbl = str(ex.get("entry_label") or "")
+                                if lbl and lbl in seen_labels:
+                                    continue
+                                if lbl:
+                                    seen_labels.add(lbl)
                                 f09_live["history"].append({
                                     "lane": "F09_LIVE_TESTNET",
                                     "lane_badge": "F09 LIVE TESTNET · f09_",
                                     "tier": "F09 LIVE TESTNET",
+                                    "truth_source": "CYCLE_TELEMETRY_FALLBACK",
                                     "symbol": ex.get("symbol") or ex.get("instrument_name"),
                                     "signal": str(ex.get("direction") or ex.get("side") or "BUY").upper(),
                                     "entry": float(ex.get("average_fill_price") or ex.get("entry_price") or ex.get("fill_price") or 0.0),
@@ -2859,7 +2978,7 @@ def _query_all_lanes_readonly() -> dict:
                                     "pnl": float(ex.get("realized_pnl_usdc") or 0.0),
                                     "close_reason": ex.get("execution_status") or ex.get("status") or "F09_TESTNET_EXEC",
                                     "opened_at": ts_c,
-                                    "client_label": ex.get("entry_label") or "f09_",
+                                    "client_label": lbl or "f09_",
                                 })
                         f09_live["metrics"]["closed_count"] = len(f09_live["history"])
                     f09_live["ok"] = True
@@ -2872,6 +2991,7 @@ def _query_all_lanes_readonly() -> dict:
                         SELECT run_id, account_id, cycle_index, mode, chaos_mode, status,
                                commit_sha, spec_hash, ledger_backend, scenarios_json, breaches_json, created_at_utc
                         FROM x01_exercise_runs
+                        WHERE created_at_utc >= NOW() - INTERVAL '30 days'
                         ORDER BY created_at_utc DESC
                         LIMIT 60
                         """
@@ -2922,7 +3042,7 @@ def _query_all_lanes_readonly() -> dict:
         "ok": bool(f10_rep.get("ok")),
     }
 
-    return {
+    lanes_payload = {
         "ok": True,
         "generated_at_utc": now_iso,
         "default_lane": "F09_LIVE_TESTNET",
@@ -2935,12 +3055,14 @@ def _query_all_lanes_readonly() -> dict:
             "LEGACY_SCANNER_ARCHIVED": legacy_lane,
         },
     }
+    _log_query_egress("/api/lanes/overview", len(f09_live["history"]) + len(x01_monitor["runs"]), lanes_payload)
+    return lanes_payload
 
 
 @app.route("/api/f10/telemetry", methods=["GET"])
 def api_f10_telemetry():
     now = time.time()
-    if "f10_neon_telemetry" in _cache and (now - _cache_ts.get("f10_neon_telemetry", 0)) < 20:
+    if "f10_neon_telemetry" in _cache and (now - _cache_ts.get("f10_neon_telemetry", 0)) < _NEON_READ_CACHE_TTL_SEC:
         return jsonify(_cache["f10_neon_telemetry"])
     rep = _query_f10_readonly()
     _cache["f10_neon_telemetry"] = rep
@@ -3005,13 +3127,41 @@ def _query_a01_readonly() -> dict:
                         out["source"] = "A01_NEON_POSTGRES (AWAITING_FIRST_RUN)"
                         out["reason"] = "AWAITING_FIRST_A01_RUN"
                         return out
-                    cur.execute("SELECT * FROM a01_shadow_cycles ORDER BY created_at DESC LIMIT 20")
+                    cur.execute(
+                        """
+                        SELECT cycle_id, prompt_version, prompt_hash, models_json,
+                               candidates_scored, outcomes_resolved, created_at
+                        FROM a01_shadow_cycles
+                        ORDER BY created_at DESC LIMIT 20
+                        """
+                    )
                     cycles = [dict(r) for r in cur.fetchall()]
-                    cur.execute("SELECT * FROM a01_shadow_decisions ORDER BY created_at DESC LIMIT 250")
+                    cutoff_60d = time.time() - (60 * 86400)
+                    cur.execute(
+                        """
+                        SELECT decision_id, cycle_id, candidate_id, symbol, timeframe, side,
+                               bar_ts_ms, decision_ts_ms, entry_price, atr, model_key, family,
+                               p_win, action, reason_code, returned_model, cost_usd, latency_ms,
+                               resolved, y_win, realized_r, resolved_reason, resolved_bar_ts_ms,
+                               resolved_at, created_at
+                        FROM a01_shadow_decisions
+                        WHERE created_at >= %s
+                        ORDER BY created_at DESC LIMIT 250
+                        """,
+                        (cutoff_60d,),
+                    )
                     rows = [dict(r) for r in cur.fetchall()]
                     cur.execute("SELECT to_regclass('public.a01_call_logs') AS cl_reg")
                     if (cur.fetchone() or {}).get("cl_reg"):
-                        cur.execute("SELECT model_key, returned_model, latency_ms, throttled, parse_failed, cost_usd FROM a01_call_logs ORDER BY created_at DESC LIMIT 1000")
+                        cur.execute(
+                            """
+                            SELECT model_key, returned_model, latency_ms, throttled, parse_failed, cost_usd
+                            FROM a01_call_logs
+                            WHERE created_at >= %s
+                            ORDER BY created_at DESC LIMIT 1000
+                            """,
+                            (cutoff_60d,),
+                        )
                         a01_call_rows = [dict(r) for r in cur.fetchall()]
             out["source"] = "A01_NEON_POSTGRES"
             out["ok"] = True
@@ -3159,6 +3309,16 @@ def _query_a01_readonly() -> dict:
         ms["avg_latency_ms"] = round(sum(lats) / len(lats), 1) if lats else None
         ms["cost_usd"] = round(float(cm.get("cost_usd") or 0.0), 4)
         ms["returned_models"] = sorted(cm.get("returned_models") or [])
+        op_status, op_note = _a01_model_operational_tag(mk)
+        ms["operational_status"] = op_status
+        ms["operational_note"] = op_note
+        if mk in {"openrouter_nemotron_free", "openrouter_glm_free", "openrouter_gemma_free"}:
+            ms["provider_status"] = "RATE_LIMITED_FREE" if ms["throttled_calls"] > 0 else "OK_FREE"
+            ms["max_retries"] = 1
+        elif mk == "gemini_flash":
+            ms["provider_status"] = "MODEL_DRIFT_OBSERVED"
+        else:
+            ms["provider_status"] = "OK"
         if efficacy_blinded:
             # Mentor operating rule: hide cumulative R / Brier until OBF interim look (N=125 clusters)
             ms["brier_score"] = None
@@ -3172,15 +3332,25 @@ def _query_a01_readonly() -> dict:
         for item in out["resolved_history"]:
             item["y_win"] = None
             item["realized_r"] = None
+            item["close_price"] = None
+            item["blinded"] = True
             item["resolved_reason"] = "PRE_INTERIM_BLINDED (<125 clusters)"
+        for item in out["decisions"]:
+            if item.get("resolved"):
+                item["y_win"] = None
+                item["realized_r"] = None
+                item["close_price"] = None
+                item["blinded"] = True
+                item["resolved_reason"] = "PRE_INTERIM_BLINDED (<125 clusters)"
     out["cycles"] = cycles
+    _log_query_egress("/api/a01/shadow", len(cycles) + len(rows) + len(a01_call_rows), out)
     return out
 
 
 @app.route("/api/a01/shadow", methods=["GET"])
 def api_a01_shadow():
     now = time.time()
-    if "a01_shadow_cache" in _cache and (now - _cache_ts.get("a01_shadow_cache", 0)) < 30:
+    if "a01_shadow_cache" in _cache and (now - _cache_ts.get("a01_shadow_cache", 0)) < _NEON_READ_CACHE_TTL_SEC:
         return jsonify(_cache["a01_shadow_cache"])
     rep = _query_a01_readonly()
     _cache["a01_shadow_cache"] = rep
@@ -3191,7 +3361,7 @@ def api_a01_shadow():
 @app.route("/api/lanes/overview", methods=["GET"])
 def api_lanes_overview():
     now = time.time()
-    if "lanes_overview" in _cache and (now - _cache_ts.get("lanes_overview", 0)) < 20:
+    if "lanes_overview" in _cache and (now - _cache_ts.get("lanes_overview", 0)) < _NEON_READ_CACHE_TTL_SEC:
         return jsonify(_cache["lanes_overview"])
     payload = _query_all_lanes_readonly()
     _cache["lanes_overview"] = payload
@@ -3202,7 +3372,7 @@ def api_lanes_overview():
 @app.route("/api/f09/telemetry", methods=["GET"])
 def api_f09_telemetry():
     now = time.time()
-    if "f09_neon_telemetry" in _cache and (now - _cache_ts.get("f09_neon_telemetry", 0)) < 30:
+    if "f09_neon_telemetry" in _cache and (now - _cache_ts.get("f09_neon_telemetry", 0)) < _NEON_READ_CACHE_TTL_SEC:
         return jsonify(_cache["f09_neon_telemetry"])
     data = _query_f09_neon_telemetry()
     try:

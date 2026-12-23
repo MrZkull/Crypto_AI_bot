@@ -1886,7 +1886,7 @@ const ALL_LANES_GUIDE_HTML = `
           <tr style="border-bottom:1px solid rgba(255,255,255,0.06);">
             <td style="padding:8px;font-weight:800;color:var(--cyan);">A01 AI Shadow</td>
             <td style="padding:8px;"><span class="tag" style="color:var(--cyan);border-color:var(--cyan);">SHADOW ONLY (0 ORDERS)</span></td>
-            <td style="padding:8px;">Runs $0 free-tier LLM families (Gemini, Groq Qwen/GPT-OSS, OpenRouter) on blinded raw 4H breakout packets in isolated <code>a01db</code>. <b>Places zero orders.</b> Grades every raw breakout across all 9 model rows (e.g., 2 breakouts × 9 models = 18 rows). Always compare <b>Raw Trade</b> vs <b>AI Verdict</b>: a <b>VETO</b> on a losing breakout is a <b>🛡️ AVOIDED LOSS</b>!</td>
+            <td style="padding:8px;">Runs $0 free-tier LLM families (Gemini, Groq Qwen/GPT-OSS, OpenRouter) on blinded raw 4H breakout packets in isolated <code>a01db</code>. <b>Places zero orders.</b> Evaluates every raw breakout across all 9 model slots. To preserve statistical validity, <b>all outcome-paired efficacy labels (WIN/LOSS, Realized R, AVOIDED LOSS) stay strictly blinded until 125 independent bar clusters</b> — only operational health (coverage, ParseFail%, latency, returned model, drift tags) is shown pre-interim.</td>
           </tr>
           <tr style="border-bottom:1px solid rgba(255,255,255,0.06);">
             <td style="padding:8px;font-weight:800;color:var(--purple);">X01 Plumbing</td>
@@ -1993,7 +1993,7 @@ const TAB_GUIDES = {
     c: 'var(--cyan)',
     s: 'Neon a01db (readonly) + live Mainnet prices',
     how: 'Whenever a raw 4H Donchian breakout occurs on the 26-symbol universe, 9 slots (primary 2-family ensemble gemini-3.5-flash-lite + openai/gpt-oss-120b, plus exploratory free LLMs and logistic baseline) output P(+1R before -1R) and PASS / HALF / VETO.',
-    expect: 'IMPORTANT: Each raw breakout produces ~9 rows (1 per model). The "Raw Trade" badge shows what the market did (WIN/LOSS). Check the "AI Verdict" column — if a model said VETO on a losing raw trade, it scored 🛡️ AVOIDED LOSS (a win for the filter!). Efficacy metrics stay blinded until 125 independent bar clusters.'
+    expect: 'IMPORTANT: Each raw breakout produces ~9 rows (1 per model). Pre-interim (<125 independent bar clusters), ONLY operational fields (action, P(+1R), ParseFail%, Throttled, ReturnedModel, drift tags) are displayed so efficacy stays strictly blinded. Outcome-paired Raw Trade & AI Verdict labels unlock automatically once ≥125 clusters resolve.'
   },
   x01: {
     t: 'X01 Plumbing & Chaos Harness',
@@ -2619,7 +2619,11 @@ async function fetchA01Telemetry() {
         ? 'Efficacy=BLINDED (<125 clusters)'
         : `Brier=${m.brier_score ?? '—'} · NetAccR=${m.net_accepted_r}`;
       const retModel = Array.isArray(m.returned_models) && m.returned_models.length ? m.returned_models.join(',') : '—';
-      return `<div style="padding:6px 0;border-bottom:1px solid var(--border);"><b>${paperEsc(m.model_key)}</b> (${paperEsc(m.family)}) · evals=${m.total} · open=${m.open} · resolved=${m.resolved} · ParseFail=${m.parse_failure_pct ?? 0}% · Throttled=${m.throttled_calls ?? 0} · Lat=${m.avg_latency_ms ?? '—'}ms · Cost=$${Number(m.cost_usd || 0).toFixed(2)} · Returned=<code>${paperEsc(retModel)}</code> · ${effStr}</div>`;
+      const opTag = m.operational_status || 'EXPLORATORY_ONLY';
+      const opColor = opTag === 'MODEL_DRIFT_OBSERVED' ? 'var(--red)' : (opTag === 'EXPLORATORY_DEGRADED' ? 'var(--amber)' : (opTag === 'PRIMARY_ARM' ? 'var(--green)' : 'var(--text3)'));
+      const opBadge = `<span class="tag" style="color:${opColor};border-color:${opColor};font-size:9px;margin-left:4px;" title="${paperEsc(m.operational_note || '')}">${paperEsc(opTag)}</span>`;
+      const provStr = m.provider_status ? ` · Prov=${paperEsc(m.provider_status)}` : '';
+      return `<div style="padding:6px 0;border-bottom:1px solid var(--border);"><b>${paperEsc(m.model_key)}</b> (${paperEsc(m.family)})${opBadge} · evals=${m.total} · open=${m.open} · resolved=${m.resolved} · ParseFail=${m.parse_failure_pct ?? 0}% · Throttled=${m.throttled_calls ?? 0} · Lat=${m.avg_latency_ms ?? '—'}ms · Cost=$${Number(m.cost_usd || 0).toFixed(2)} · Returned=<code>${paperEsc(retModel)}</code>${provStr} · ${effStr}</div>`;
     }).join('') : 'No forward A01 shadow decisions yet (schedule runs 20 */4 * * * on main).';
   }
 
@@ -2637,35 +2641,55 @@ async function fetchA01Telemetry() {
   if (rt) {
     if (resList.length) {
       const uniqBars = new Set(resList.map(r => `${r.symbol}|${r.opened_at || ''}`)).size;
-      const summaryLine = `<div style="font-size:12px;font-weight:600;color:var(--text2);margin-bottom:8px;padding:8px 10px;border-radius:8px;background:rgba(34,211,238,0.06);border:1px solid rgba(34,211,238,0.2);">Showing <b>${resList.length}</b> model evaluation rows from <b>${uniqBars}</b> unique breakout(s) × ${ms.length || 'N'} model slots. <b>Raw Trade</b> = what the market did; <b>AI Verdict</b> = whether that model avoided a loss (VETO) or took it (PASS/HALF).</div>`;
-      rt.innerHTML = summaryLine + `<div style="overflow-x:auto;"><table class="htable"><thead><tr><th>#</th><th>Symbol</th><th>Model</th><th>Dir</th><th>Action</th><th>P(+1R)</th><th>Entry</th><th>Stop / +1R</th><th>Realized R</th><th>Raw Trade</th><th>AI Verdict</th><th>Opened</th><th>Reason</th></tr></thead><tbody>${resList.slice(0, 60).map((r, i) => {
-        const dec = (Number(r.entry || 1) < 10) ? 4 : 2;
-        const win = Number(r.y_win || 0) > 0 || Number(r.realized_r || 0) > 0;
-        const act = String(r.action || 'PASS').toUpperCase();
-        const rr = r.realized_r != null ? ((Number(r.realized_r) >= 0 ? '+' : '') + Number(r.realized_r).toFixed(3) + ' R') : '—';
-        let verdictTxt = '', verdictCls = '', verdictStyle = '';
-        if (act === 'VETO' && !win) { verdictTxt = '🛡️ AVOIDED LOSS'; verdictCls = 'win'; }
-        else if (act === 'VETO' && win) { verdictTxt = '⚠️ MISSED WIN'; verdictCls = ''; verdictStyle = 'background:rgba(245,158,11,0.18);color:var(--amber);border:1px solid var(--amber);'; }
-        else if (act === 'HALF' && !win) { verdictTxt = '⚖️ HALF LOSS'; verdictCls = ''; verdictStyle = 'background:rgba(245,158,11,0.15);color:var(--amber);border:1px solid var(--amber);'; }
-        else if (act === 'HALF' && win) { verdictTxt = '⚖️ HALF WIN'; verdictCls = ''; verdictStyle = 'background:rgba(34,211,238,0.15);color:var(--cyan);border:1px solid var(--cyan);'; }
-        else if (!win) { verdictTxt = '✕ TOOK LOSS'; verdictCls = 'loss'; }
-        else { verdictTxt = '✓ TOOK WIN'; verdictCls = 'win'; }
-        return `<tr>
-          <td style="color:var(--text3);font-size:10px">${i + 1}</td>
-          <td style="color:var(--text);font-weight:700">${paperEsc(r.symbol)}</td>
-          <td style="color:var(--text3);font-size:10px">${paperEsc(r.model_key)}</td>
-          <td><span class="tag ${r.signal === 'BUY' ? 'buy' : 'sell'}">${paperEsc(r.signal)}</span></td>
-          <td style="font-weight:700">${paperEsc(act)}</td>
-          <td style="font-family:var(--mono);">${(Number(r.p_win || 0) * 100).toFixed(1)}%</td>
-          <td style="color:var(--blue)">${fp(r.entry, dec)}</td>
-          <td style="color:var(--text3);font-size:10px">${fp(r.stop, dec)} / ${fp(r.tp1, dec)}</td>
-          <td style="color:${win ? 'var(--green)' : 'var(--red)'};font-weight:700">${rr}</td>
-          <td><span class="tag ${win ? 'win' : 'loss'}">${win ? 'RAW WIN' : 'RAW LOSS'}</span></td>
-          <td><span class="tag ${verdictCls}" style="${verdictStyle}white-space:nowrap;">${verdictTxt}</span></td>
-          <td style="color:var(--text3);font-size:10px">${r.opened_at ? new Date(r.opened_at).toLocaleDateString() : '—'}</td>
-          <td style="color:var(--text3);font-size:10px">${paperEsc(r.resolved_reason || '—')}</td>
-        </tr>`;
-      }).join('')}</tbody></table></div>`;
+      if (rep.efficacy_blinded) {
+        const summaryLine = `<div style="font-size:12px;font-weight:600;color:var(--text2);margin-bottom:8px;padding:8px 10px;border-radius:8px;background:rgba(245,158,11,0.08);border:1px solid rgba(245,158,11,0.3);">🔒 <b>Pre-Interim Blinding Active (${rep.effective_clusters ?? 0} / 125 clusters).</b> Showing <b>${resList.length}</b> operational evaluation rows from <b>${uniqBars}</b> unique breakout(s). All outcome-paired fields (Realized R, Raw Win/Loss, Avoided Loss) are redacted until ≥125 independent bar clusters resolve.</div>`;
+        rt.innerHTML = summaryLine + `<div style="overflow-x:auto;"><table class="htable"><thead><tr><th>#</th><th>Symbol</th><th>Model</th><th>Dir</th><th>Action</th><th>P(+1R)</th><th>Entry</th><th>Stop / +1R</th><th>Opened</th><th>Status</th></tr></thead><tbody>${resList.slice(0, 60).map((r, i) => {
+          const dec = (Number(r.entry || 1) < 10) ? 4 : 2;
+          const act = String(r.action || 'PASS').toUpperCase();
+          return `<tr>
+            <td style="color:var(--text3);font-size:10px">${i + 1}</td>
+            <td style="color:var(--text);font-weight:700">${paperEsc(r.symbol)}</td>
+            <td style="color:var(--text3);font-size:10px">${paperEsc(r.model_key)}</td>
+            <td><span class="tag ${r.signal === 'BUY' ? 'buy' : 'sell'}">${paperEsc(r.signal)}</span></td>
+            <td style="font-weight:700">${paperEsc(act)}</td>
+            <td style="font-family:var(--mono);">${(Number(r.p_win || 0) * 100).toFixed(1)}%</td>
+            <td style="color:var(--blue)">${fp(r.entry, dec)}</td>
+            <td style="color:var(--text3);font-size:10px">${fp(r.stop, dec)} / ${fp(r.tp1, dec)}</td>
+            <td style="color:var(--text3);font-size:10px">${r.opened_at ? new Date(r.opened_at).toLocaleDateString() : '—'}</td>
+            <td><span class="tag" style="color:var(--amber);border-color:var(--amber);white-space:nowrap;">BLINDED (&lt;125 clusters)</span></td>
+          </tr>`;
+        }).join('')}</tbody></table></div>`;
+      } else {
+        const summaryLine = `<div style="font-size:12px;font-weight:600;color:var(--text2);margin-bottom:8px;padding:8px 10px;border-radius:8px;background:rgba(34,211,238,0.06);border:1px solid rgba(34,211,238,0.2);">Showing <b>${resList.length}</b> model evaluation rows from <b>${uniqBars}</b> unique breakout(s) × ${ms.length || 'N'} model slots. <b>Raw Trade</b> = what the market did; <b>AI Verdict</b> = whether that model avoided a loss (VETO) or took it (PASS/HALF).</div>`;
+        rt.innerHTML = summaryLine + `<div style="overflow-x:auto;"><table class="htable"><thead><tr><th>#</th><th>Symbol</th><th>Model</th><th>Dir</th><th>Action</th><th>P(+1R)</th><th>Entry</th><th>Stop / +1R</th><th>Realized R</th><th>Raw Trade</th><th>AI Verdict</th><th>Opened</th><th>Reason</th></tr></thead><tbody>${resList.slice(0, 60).map((r, i) => {
+          const dec = (Number(r.entry || 1) < 10) ? 4 : 2;
+          const win = Number(r.y_win || 0) > 0 || Number(r.realized_r || 0) > 0;
+          const act = String(r.action || 'PASS').toUpperCase();
+          const rr = r.realized_r != null ? ((Number(r.realized_r) >= 0 ? '+' : '') + Number(r.realized_r).toFixed(3) + ' R') : '—';
+          let verdictTxt = '', verdictCls = '', verdictStyle = '';
+          if (act === 'VETO' && !win) { verdictTxt = '🛡️ AVOIDED LOSS'; verdictCls = 'win'; }
+          else if (act === 'VETO' && win) { verdictTxt = '⚠️ MISSED WIN'; verdictCls = ''; verdictStyle = 'background:rgba(245,158,11,0.18);color:var(--amber);border:1px solid var(--amber);'; }
+          else if (act === 'HALF' && !win) { verdictTxt = '⚖️ HALF LOSS'; verdictCls = ''; verdictStyle = 'background:rgba(245,158,11,0.15);color:var(--amber);border:1px solid var(--amber);'; }
+          else if (act === 'HALF' && win) { verdictTxt = '⚖️ HALF WIN'; verdictCls = ''; verdictStyle = 'background:rgba(34,211,238,0.15);color:var(--cyan);border:1px solid var(--cyan);'; }
+          else if (!win) { verdictTxt = '✕ TOOK LOSS'; verdictCls = 'loss'; }
+          else { verdictTxt = '✓ TOOK WIN'; verdictCls = 'win'; }
+          return `<tr>
+            <td style="color:var(--text3);font-size:10px">${i + 1}</td>
+            <td style="color:var(--text);font-weight:700">${paperEsc(r.symbol)}</td>
+            <td style="color:var(--text3);font-size:10px">${paperEsc(r.model_key)}</td>
+            <td><span class="tag ${r.signal === 'BUY' ? 'buy' : 'sell'}">${paperEsc(r.signal)}</span></td>
+            <td style="font-weight:700">${paperEsc(act)}</td>
+            <td style="font-family:var(--mono);">${(Number(r.p_win || 0) * 100).toFixed(1)}%</td>
+            <td style="color:var(--blue)">${fp(r.entry, dec)}</td>
+            <td style="color:var(--text3);font-size:10px">${fp(r.stop, dec)} / ${fp(r.tp1, dec)}</td>
+            <td style="color:${win ? 'var(--green)' : 'var(--red)'};font-weight:700">${rr}</td>
+            <td><span class="tag ${win ? 'win' : 'loss'}">${win ? 'RAW WIN' : 'RAW LOSS'}</span></td>
+            <td><span class="tag ${verdictCls}" style="${verdictStyle}white-space:nowrap;">${verdictTxt}</span></td>
+            <td style="color:var(--text3);font-size:10px">${r.opened_at ? new Date(r.opened_at).toLocaleDateString() : '—'}</td>
+            <td style="color:var(--text3);font-size:10px">${paperEsc(r.resolved_reason || '—')}</td>
+          </tr>`;
+        }).join('')}</tbody></table></div>`;
+      }
     } else {
       rt.innerHTML = 'No resolved A01 evaluations yet.';
     }
@@ -4589,11 +4613,14 @@ async function fetchEmailTracker() {
 
 initTheme();
 refreshAll();
-setInterval(refreshAll, 25000);
+// Egress-safe polling: 5 min refresh matching Render Neon TTL cache; skip hidden background tabs.
+setInterval(() => {
+  if (!document.hidden) refreshAll();
+}, 300000);
 setInterval(() => {
   const paperPage = document.getElementById('page-paper');
-  if (paperPage && paperPage.classList.contains('active')) fetchPaperState();
-}, 25000);
+  if (!document.hidden && paperPage && paperPage.classList.contains('active')) fetchPaperState();
+}, 60000);
 
 setInterval(() => {
   const t  = new Date().toLocaleTimeString('en-GB',{timeZone:'UTC'});

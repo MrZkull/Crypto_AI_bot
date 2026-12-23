@@ -124,6 +124,12 @@ jobs:
           GRANT SELECT, INSERT, UPDATE ON TABLE risk_capture_leases TO cryptobot_risk_capture_writer;
           SQL
 
+      - name: Verify schema parity & least-privilege grants (008-015)
+        env:
+          EXECUTION_LEDGER_DSN: ${{ env.DB_ADMIN_DSN }}
+        run: |
+          python scripts/check_schema_parity.py --lane f09 --dsn-env EXECUTION_LEDGER_DSN --check-role cryptobot_writer --check-role cryptobot_risk_capture_writer --strict
+
       - name: Run PostgreSQL integration tests (skips are failures)
         shell: bash
         run: |
