@@ -760,7 +760,44 @@ def test_open_trades_history_sync_and_light_mode_invariants(monkeypatch):
     assert f09_lane["open_trades"] == []
     assert len(f09_lane["history"]) == 1
     assert f09_lane["history"][0]["symbol"] == "NEARUSDT"
-    assert "EXCHANGE_FLAT" in f09_lane["history"][0]["close_reason"]
+    assert "EXCHANGE_FLAT (estimated)" in f09_lane["history"][0]["close_reason"]
+    assert f09_lane["history"][0]["estimated"] is True
+
+    # Verify estimated rows are excluded from _get_live_ledger_summary KPI totals
+    dashboard._cache.pop("live_ledger_summary", None)
+    dashboard._cache_ts.pop("live_ledger_summary", None)
+    monkeypatch.setattr(dashboard, "_singleflight_cached", lambda _k, _t, _fn: ov)
+    kpi = dashboard._get_live_ledger_summary()
+    assert kpi["total_trades"] == 0
+    assert kpi["estimated_count"] == 1
+    assert kpi["total_pnl"] == 0.0
+
+    # Verify Archive placement, collapsed Paper KPIs, UI error banner, and F10 wave heartbeat helper
+    assert "Paper Sandbox (Frozen)" in html
+    assert "uiErrorBanner" in html and "function showUiError(" in html
+    import numpy as np
+    import pandas as pd
+    from f10_daily_ensemble import DAY_MS, compute_f10_wave_heartbeat
+
+    days = [1_700_000_000_000 + i * DAY_MS for i in range(90)]
+    closes = np.linspace(100.0, 200.0, 90)
+    df_1d = pd.DataFrame({
+        "day_ms": days,
+        "open": closes,
+        "high": closes + 0.2,
+        "low": closes - 0.2,
+        "close": closes,
+        "volume": np.full(90, 1000.0),
+    })
+    hb = compute_f10_wave_heartbeat(
+        {"BTC_USDC-PERPETUAL": df_1d},
+        {"variant_id": "1D_ENS_20_40_60_ALIGNED", "lookbacks": [20, 40, 60], "ema_days": 20, "atr_period": 14},
+        now_utc_ms=days[-1] + 3_600_000,
+    )
+    assert hb["symbols_evaluated"] == 1
+    assert hb["wave_counts"]["BUY_WAVE"] == 1
+    assert hb["data_age_hours"] == 1.0
+    assert "BTCUSDT" in hb["days_since_flip_by_symbol"]
 
 
 def test_api_model_health_uses_live_telemetry_not_hardcoded_100s(monkeypatch):

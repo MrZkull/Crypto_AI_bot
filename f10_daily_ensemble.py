@@ -9,6 +9,7 @@ import hashlib
 import json
 import math
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from decimal import Decimal, ROUND_DOWN
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -288,6 +289,71 @@ def evaluate_variant_latest_signals(
     # Volume-ranked tie-breaking descending (strictly from closed bars up to target_day_ms)
     candidates.sort(key=lambda cand: (-cand.usd_vol_30d, cand.symbol))
     return candidates, diagnostics
+
+
+def compute_f10_wave_heartbeat(
+    bars_1d_by_inst: Mapping[str, pd.DataFrame],
+    variant_cfg: Mapping[str, Any],
+    *,
+    btc_instrument: str = "BTC_USDC-PERPETUAL",
+    now_utc_ms: int | None = None,
+) -> dict[str, Any]:
+    """Compute read-only daily wave counts, per-symbol days_since_flip, and pipeline heartbeat."""
+    lookbacks = [int(x) for x in (variant_cfg.get("lookbacks_days") or variant_cfg["lookbacks"])]
+    ema_days = int(variant_cfg["ema_days"])
+    atr_period = int(variant_cfg.get("atr_period", 14))
+    min_warmup = max(lookbacks) + max(atr_period, 14) + 2
+
+    btc_df = bars_1d_by_inst.get(btc_instrument)
+    last_bar_ms = int(btc_df["day_ms"].iloc[-1]) if btc_df is not None and not btc_df.empty else 0
+    last_bar_utc = (
+        datetime.fromtimestamp(last_bar_ms / 1000.0, tz=timezone.utc).isoformat()
+        if last_bar_ms > 0 else None
+    )
+    now_ms = int(now_utc_ms if now_utc_ms is not None else datetime.now(timezone.utc).timestamp() * 1000)
+    data_age_hours = round(max(0.0, (now_ms - last_bar_ms) / 3_600_000.0), 2) if last_bar_ms > 0 else None
+
+    wave_counts = {"BUY_WAVE": 0, "SELL_WAVE": 0, "NEUTRAL": 0}
+    days_since_flip: dict[str, dict[str, Any]] = {}
+    symbols_evaluated = 0
+
+    for inst in sorted(bars_1d_by_inst.keys()):
+        df = bars_1d_by_inst[inst]
+        if df.empty or len(df) < min_warmup:
+            continue
+        sym = inst.split("_USDC-PERPETUAL")[0] + "USDT" if "_USDC-PERPETUAL" in inst else inst
+        symbols_evaluated += 1
+        vote, ema, _atr, _vol, _dh, _dl = _compute_donchian_ensemble_state(
+            df, lookbacks=lookbacks, ema_days=ema_days, atr_period=atr_period,
+        )
+        closes = df["close"].astype(float).to_numpy()
+        states: list[str] = []
+        for idx in range(len(df)):
+            if vote[idx] >= 0.34 and closes[idx] > float(ema[idx]):
+                states.append("BUY_WAVE")
+            elif vote[idx] <= -0.34 and closes[idx] < float(ema[idx]):
+                states.append("SELL_WAVE")
+            else:
+                states.append("NEUTRAL")
+        cur_wave = states[-1]
+        wave_counts[cur_wave] += 1
+        days_flip = 0
+        for idx in range(len(states) - 1, -1, -1):
+            if states[idx] == cur_wave:
+                days_flip += 1
+            else:
+                break
+        days_since_flip[sym] = {"wave": cur_wave, "days_since_flip": max(0, days_flip - 1)}
+
+    return {
+        "variant_id": str(variant_cfg.get("variant_id") or ""),
+        "last_bar_ts_ms": last_bar_ms,
+        "last_bar_utc": last_bar_utc,
+        "symbols_evaluated": symbols_evaluated,
+        "data_age_hours": data_age_hours,
+        "wave_counts": wave_counts,
+        "days_since_flip_by_symbol": days_since_flip,
+    }
 
 
 def size_testnet_order_without_clipping(

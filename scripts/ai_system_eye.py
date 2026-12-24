@@ -442,6 +442,62 @@ def agent_a_ledger_auditor(dsn: str) -> dict[str, Any]:
                 except Exception as _cd_exc:
                     findings["f09_cron_delay"] = {"n": 0, "p90_alert": False, "error": type(_cd_exc).__name__}
 
+                # Check F09 ledger-open intents vs exchange-flat snapshots across >1 consecutive cycle
+                f09_open_vs_flat: list[dict[str, Any]] = []
+                try:
+                    cur.execute(
+                        """
+                        SELECT cycle_id, open_positions_count, payload_json, created_at_utc
+                        FROM f09_forward_cycles
+                        ORDER BY created_at_utc DESC
+                        LIMIT 4
+                        """
+                    )
+                    recent_cyc_rows = [dict(r) for r in cur.fetchall()]
+                    if len(recent_cyc_rows) >= 2:
+                        flat_cycles = []
+                        for rc in recent_cyc_rows[:2]:
+                            pj = rc.get("payload_json") or {}
+                            if isinstance(pj, str):
+                                try:
+                                    pj = json.loads(pj)
+                                except Exception:
+                                    pj = {}
+                            open_pos = pj.get("open_positions") or []
+                            open_insts = {str(p.get("instrument_name") or "") for p in open_pos if isinstance(p, dict)}
+                            ts_dt = rc.get("created_at_utc")
+                            flat_cycles.append((ts_dt, int(rc.get("open_positions_count") or 0), open_insts))
+                        cur.execute(
+                            """
+                            SELECT intent_id, client_order_id, instrument_id, side, filled_quantity, protection_state, created_at
+                            FROM order_intents
+                            WHERE account_id = 'deribit_testnet_f09'
+                              AND reduce_only = FALSE
+                              AND CAST(filled_quantity AS NUMERIC) > 0
+                              AND protection_state NOT IN ('FLAT_VERIFIED', 'FLAT_UNEXPLAINED')
+                            LIMIT 20
+                            """
+                        )
+                        for oi in cur.fetchall():
+                            oi_inst = str(oi.get("instrument_id") or "")
+                            oi_ts = float(oi.get("created_at") or 0.0)
+                            consecutive_flat = 0
+                            for ts_dt, op_cnt, op_insts in flat_cycles:
+                                cyc_ts = ts_dt.astimezone(timezone.utc).timestamp() if isinstance(ts_dt, datetime) else 0.0
+                                if cyc_ts > oi_ts + 60.0 and (op_cnt == 0 or oi_inst not in op_insts):
+                                    consecutive_flat += 1
+                            if consecutive_flat >= 2:
+                                f09_open_vs_flat.append({
+                                    "intent_id": str(oi.get("intent_id") or "")[:12],
+                                    "client_order_id": str(oi.get("client_order_id") or ""),
+                                    "instrument_id": oi_inst,
+                                    "protection_state": str(oi.get("protection_state") or ""),
+                                    "consecutive_flat_cycles": consecutive_flat,
+                                })
+                except Exception as _ovf_exc:
+                    findings["f09_open_vs_exchange_flat_error"] = type(_ovf_exc).__name__
+                findings["f09_open_vs_exchange_flat"] = f09_open_vs_flat
+
                 findings["stale_unresolved_mutations_30m"] = stale_muts
     except Exception as exc:
         return {"status": "ERROR", "reason": f"Neon read-only audit failed: {exc}"}
@@ -794,6 +850,22 @@ def deterministic_judge(bundle: dict[str, Any]) -> dict[str, Any]:
             f"{infra_cnt} aligned F09 signal(s) blocked by infrastructure gate in last 24h (latest: {first_blk.get('symbol', '?')} -> {first_blk.get('blocker', 'INFRA_BLOCK')}).",
         )
 
+    ovf_list = ledger.get("f09_open_vs_exchange_flat") or []
+    if ovf_list:
+        severity = "CRITICAL"
+        for ovf in ovf_list:
+            iid = str(ovf.get("intent_id") or "unknown")
+            _add_issue(
+                f"ledger:f09_open_vs_exchange_flat:{iid}",
+                "LEDGER",
+                "CRITICAL",
+                (
+                    f"F09 ledger-open vs exchange-flat mismatch on {ovf.get('client_order_id') or iid} "
+                    f"({ovf.get('instrument_id', '')}, state={ovf.get('protection_state', '')}) across "
+                    f"{ovf.get('consecutive_flat_cycles', 2)} consecutive flat cycles."
+                ),
+            )
+
     sp = ledger.get("schema_parity") or {}
     sp_hb = ledger.get("schema_parity_heartbeat") or {}
     if sp.get("status") == "SCHEMA_DRIFT":
@@ -999,21 +1071,18 @@ def gemini_judge(bundle: dict[str, Any], api_key: str, model: str = "gemini-3.8-
             try:
                 text = resp["candidates"][0]["content"]["parts"][0]["text"]
                 parsed = json.loads(text)
-                rank = {"OK": 0, "WARN": 1, "CRITICAL": 2}
-                if rank.get(parsed.get("severity"), 0) < rank[base_verdict["severity"]]:
-                    parsed["severity"] = base_verdict["severity"]
-                    parsed["issues"] = list(dict.fromkeys(base_verdict["issues"] + parsed.get("issues", [])))
-                # Prevent self-referential Watchtower or telemetry-probe hallucinations from inflating severity
-                raw_issues = [
-                    str(x) for x in (parsed.get("issues") or [])
-                    if "open_watchtower_incidents" not in str(x).lower() and "open watchtower incidents" not in str(x).lower()
-                ]
-                parsed["issues"] = raw_issues if raw_issues else list(base_verdict.get("issues") or [])
-                if base_verdict["severity"] != "CRITICAL" and str(parsed.get("severity") or "").upper() == "CRITICAL":
-                    parsed["severity"] = "WARN" if base_verdict["severity"] == "WARN" or parsed["issues"] else "OK"
-                parsed["structured_issues"] = list(base_verdict.get("structured_issues") or [])
-                parsed["judge_mode"] = f"gemini:{cand}"
-                return parsed
+                # Strict deterministic alerting: LLM may annotate, NEVER change severity or suppress issues
+                llm_summary = str(parsed.get("summary") or "").strip()
+                llm_action = str(parsed.get("recommended_action") or "").strip()
+                return {
+                    "severity": base_verdict["severity"],
+                    "summary": base_verdict["summary"],
+                    "llm_annotation": llm_summary,
+                    "issues": list(base_verdict.get("issues") or []),
+                    "structured_issues": list(base_verdict.get("structured_issues") or []),
+                    "recommended_action": llm_action or base_verdict["recommended_action"],
+                    "judge_mode": f"deterministic+gemini_note:{cand}",
+                }
             except Exception as exc:
                 last_err = f"{cand}:parse_error:{exc}"
         else:

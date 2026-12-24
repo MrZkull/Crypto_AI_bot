@@ -721,7 +721,6 @@ nav {
     <div class="nav-item" onclick="showPage('signals')" id="nav-signals"><span class="nav-icon">⚡</span><span>Signals</span><span class="nav-badge green" id="signalCount">0</span></div>
     <div class="nav-item" onclick="showPage('market')" id="nav-market"><span class="nav-icon">◎</span><span>Market</span></div>
     <div class="nav-item" onclick="showPage('trades')" id="nav-trades"><span class="nav-icon">◈</span><span>Open Trades</span><span class="nav-badge" id="tradeCount">0</span></div>
-    <div class="nav-item" onclick="showPage('paper')" id="nav-paper"><span class="nav-icon">🧪</span><span>Paper Trading</span><span class="nav-badge green" id="paperCount" style="display:none">0</span></div>
     <div class="nav-item" onclick="showPage('history')" id="nav-history"><span class="nav-icon">≡</span><span>History</span></div>
     <div class="nav-item" onclick="showPage('performance')" id="nav-performance"><span class="nav-icon">△</span><span>Performance</span></div>
     <div class="nav-item" onclick="showPage('quant')" id="nav-quant"><span class="nav-icon">📈</span><span>F09 Shadow &amp; Gates</span></div>
@@ -734,6 +733,8 @@ nav {
     <div class="nav-item" onclick="showPage('modelhealth')" id="nav-modelhealth"><span class="nav-icon">🧠</span><span>Model</span></div>
     <div class="nav-item" onclick="showPage('config')" id="nav-config"><span class="nav-icon">⊙</span><span>Config</span></div>
     <div class="nav-item" onclick="showPage('monitor')" id="nav-monitor"><span class="nav-icon">◉</span><span>Monitor</span><span class="nav-badge amber" id="monitorAlertBadge" style="display:none">0</span></div>
+    <div class="sidebar-section" style="margin-top:10px;">Archive</div>
+    <div class="nav-item" onclick="showPage('paper')" id="nav-paper"><span class="nav-icon">🗄️</span><span>Paper Sandbox (Frozen)</span><span class="nav-badge green" id="paperCount" style="display:none">0</span></div>
   </nav>
   <div class="sidebar-coins">
     <div class="coins-label">Monitored Coins</div>
@@ -783,6 +784,11 @@ nav {
       <div id="deribitAlertTitle" style="font-size:12px;font-weight:800;">DERIBIT MAINTENANCE DETECTED</div>
       <div id="deribitAlertText" style="font-size:11px;opacity:0.9;">Testnet maintenance detected. Bot scanning paused until recovery.</div>
     </div>
+  </div>
+
+  <div id="uiErrorBanner" style="display:none;background:var(--red2);border:1px solid var(--red);color:var(--red);padding:10px 16px;border-radius:10px;margin:12px 24px 0;font-weight:600;align-items:center;justify-content:space-between;gap:12px;">
+    <div style="font-size:11px;"><b>⚠️ Dashboard UI Error:</b> <span id="uiErrorText"></span></div>
+    <button onclick="document.getElementById('uiErrorBanner').style.display='none'" class="fbtn" style="border-color:var(--red);color:var(--red);padding:2px 8px;font-size:10px;">Dismiss</button>
   </div>
 
   <!-- 1. DASHBOARD PAGE -->
@@ -1008,6 +1014,9 @@ nav {
       </div>
     </div>
 
+    <details style="margin-bottom:16px;border:1px solid var(--border);border-radius:10px;background:var(--bg2);padding:12px 14px;">
+      <summary style="cursor:pointer;font-size:12px;font-weight:700;color:var(--text2);">🗄️ Show Frozen Stage 2E Sandbox KPIs &amp; Analytics (Hidden by Default — Not Strategy Evidence &amp; Never Pooled)</summary>
+      <div style="margin-top:12px;">
     <div class="stats-row">
       <div class="stat-card c-cyan"><div class="stat-label">Open Paper Positions</div><div class="stat-value cyan" id="paper-active-count">0</div><div class="stat-sub" id="paper-active-sub">of 8 maximum</div></div>
       <div class="stat-card c-blue"><div class="stat-label">Closed Paper Positions</div><div class="stat-value blue" id="paper-closed-count">0</div><div class="stat-sub">from the Stage 2E ledger</div></div>
@@ -1063,6 +1072,8 @@ nav {
         </div>
       </div>
     </div>
+      </div>
+    </details>
 
     <div class="panel">
       <div class="panel-header"><span class="panel-title">Open Paper Positions</span><span class="panel-badge" id="paper-open-badge">0 active</span></div>
@@ -2280,6 +2291,17 @@ async function apiFetch(path, fallback, opts) {
   }
 }
 
+function showUiError(message) {
+  const txt = String(message || 'Unknown UI error');
+  console.error('[Dashboard UI Error]', txt);
+  const banner = document.getElementById('uiErrorBanner');
+  const el = document.getElementById('uiErrorText');
+  if (el) el.textContent = txt.slice(0, 260);
+  if (banner) banner.style.display = 'flex';
+}
+window.addEventListener('error', (ev) => showUiError(ev.message || 'Unhandled script error'));
+window.addEventListener('unhandledrejection', (ev) => showUiError((ev.reason && ev.reason.message) || String(ev.reason || 'Promise rejected')));
+
 // ── UNIFIED STATE PIPELINE ──
 async function refreshAll() {
   if (refreshInFlight) return;
@@ -2304,7 +2326,7 @@ async function refreshAll() {
     }
     updateCoinChips();
   } catch (err) {
-    console.warn('[Dashboard] Sync warning:', err);
+    showUiError(`refreshAll failed: ${err && err.message ? err.message : err}`);
   } finally {
     refreshInFlight = false;
   }
@@ -2770,12 +2792,30 @@ async function fetchA01Telemetry() {
   setText('a01-source-sub', rep.source || 'awaiting A01 runs');
   setText('a01-open-cnt', String(rep.open_evals_count ?? openList.length));
   setText('a01-res-cnt', String(rep.resolved_evals_count ?? resList.length));
-  setText('a01-cluster-pct', `${effCl} / 125 (${pctCl.toFixed(1)}%)`);
+  const etaInfo = rep.cluster_pace_eta || {};
+  const primHealth = rep.primary_arm_health || {};
+  const etaStr = etaInfo.projected_interim_date ? ` · ETA: ${etaInfo.projected_interim_date} (~${etaInfo.clusters_per_day}/day)` : '';
+  setText('a01-cluster-pct', `${effCl} / 125 (${pctCl.toFixed(1)}%)${etaStr}`);
   const clBar = document.getElementById('a01-cluster-bar');
   if (clBar) clBar.style.width = `${pctCl.toFixed(1)}%`;
-  const validBriers = rep.efficacy_blinded ? [] : ms.map(x => x.brier_score).filter(x => x != null);
+  const primWarn = primHealth.dual_analysis_required
+    ? `<span class="tag loss" style="margin-left:6px;">DUAL ANALYSIS REQ (&gt;10%)</span>`
+    : `<span class="tag win" style="margin-left:6px;">OK</span>`;
+  setText('a01-best-brier-sub', `efficacy blinded until 125 bar clusters${etaStr}`);
+  const a01ProgBox = document.getElementById('a01ClusterProgressBox');
+  if (a01ProgBox && primHealth.models) {
+    let phEl = document.getElementById('a01PrimaryHealthLine');
+    if (!phEl) {
+      phEl = document.createElement('div');
+      phEl.id = 'a01PrimaryHealthLine';
+      phEl.style.cssText = 'margin-top:8px;font-size:10px;color:var(--text2);';
+      a01ProgBox.appendChild(phEl);
+    }
+    phEl.innerHTML = `<b>Primary Arm (${paperEsc(primHealth.models.join(' + '))}):</b> ${primHealth.calls ?? 0} calls · Fail+Throttle=${primHealth.failure_throttle_pct ?? 0}% (thr=10%) ${primWarn} · <i>${paperEsc(primHealth.failure_rule || '')}</i>`;
+  }
   setText('a01-best-brier-label', rep.efficacy_blinded ? 'Interim Cluster Progress' : 'Best Brier Score');
-  setText('a01-best-brier-sub', rep.efficacy_blinded ? 'efficacy blinded until 125 bar clusters' : 'lower is better (vs logistic)');
+  setText('a01-best-brier-sub', rep.efficacy_blinded ? `efficacy blinded until 125 bar clusters${etaStr}` : 'lower is better (vs logistic)');
+  const validBriers = rep.efficacy_blinded ? [] : ms.map(x => x.brier_score).filter(x => x != null);
   setText('a01-best-brier', rep.efficacy_blinded ? `${effCl} / 125` : (validBriers.length ? Math.min(...validBriers).toFixed(4) : '—'));
   setText('pulse-a01-val', rep.efficacy_blinded ? `${effCl} / 125 Clusters` : `${ms.length} Models Live`);
   setText('pulse-a01-sub', `Open: ${rep.open_evals_count ?? openList.length} · Resolved: ${rep.resolved_evals_count ?? resList.length} · 0 Orders`);
@@ -2910,10 +2950,16 @@ async function fetchF10Telemetry() {
         return `<div style="margin-top:4px;"><b>${paperEsc(vid)}</b>: ${rcStr}</div>`;
       }).join('');
       const dr = lcs.daily_risk || {};
+      const wh = lcs.wave_heartbeat || {};
+      const wc = wh.wave_counts || {};
+      const waveLine = (wc.BUY_WAVE != null || wc.SELL_WAVE != null || wc.NEUTRAL != null)
+        ? `<div style="margin-top:5px;"><b>Wave Counts:</b> <span class="tag buy">BUY_WAVE: ${wc.BUY_WAVE ?? 0}</span> <span class="tag sell">SELL_WAVE: ${wc.SELL_WAVE ?? 0}</span> <span class="tag" style="border:1px solid var(--border2);color:var(--text2);">NEUTRAL: ${wc.NEUTRAL ?? 0}</span> · <b>Heartbeat:</b> last_bar=<code>${paperEsc(wh.last_bar_utc || '—')}</code> · symbols=${wh.symbols_evaluated ?? '—'} · age=${wh.data_age_hours != null ? wh.data_age_hours + 'h' : '—'}</div>`
+        : '';
       diagEl.innerHTML = `
         <div><b>Cycle:</b> <code>${paperEsc(lcs.cycle_id)}</code> · <b>Mode:</b> <code>${paperEsc(lcs.mode || '—')}</code> · <b>Daily Risk:</b> <code>${paperEsc(dr.reason || (dr.allowed ? 'ALLOWED' : 'SHADOW'))}</code> · <b>Timestamp:</b> ${paperEsc(lcs.created_at_utc || '—')}</div>
+        ${waveLine}
         ${rcSummary || '<div style="margin-top:4px;color:var(--text3);">Awaiting next 1D cycle reason telemetry.</div>'}
-        <div style="margin-top:6px;font-size:10px;color:var(--text3);">Note: F10 only opens when a coin freshly flips into its 1D vote + EMA200 wave (Day-0 breakout). Existing ongoing trends stay in <code>ALREADY_IN_SIGNAL_WAVE</code> until a new breakout occurs.</div>
+        <div style="margin-top:6px;font-size:10px;color:var(--text3);">Note: F10 is sparse by design — after a stop-out, re-entry waits for a fresh Day-0 wave flip (matches backtest).</div>
       `;
     } else {
       diagEl.textContent = rep.ok ? 'Connected to f10db — awaiting first F10 1D close cycle.' : (rep.reason || 'F10 DB unconfigured');
@@ -4037,13 +4083,15 @@ function _inferHistoryLaneStatus(t) {
 function renderHistoryFiltered() {
   populateDynamicPicklists();
   const real  = getHistFiltered().filter(t => t.signal !== 'RECOVERED');
+  const verifiedReal = real.filter(t => !t.estimated);
+  const estCount = real.length - verifiedReal.length;
   const isAllLanes = String(activeTradeLane || '').toUpperCase() === 'ALL';
   const isWin = t => (parseFloat(t.pnl || 0)) > 0 || ['TP1','TP2','WIN'].some(k => (t.close_reason || '').includes(k));
-  const wins  = real.filter(t => isWin(t));
-  const loss  = real.filter(t => !isWin(t));
-  const total = real.length;
+  const wins  = verifiedReal.filter(t => isWin(t));
+  const loss  = verifiedReal.filter(t => !isWin(t));
+  const total = verifiedReal.length;
   const wr    = total ? (wins.length / total * 100).toFixed(1) : 0;
-  const tpnl  = real.reduce((s,t) => s + (parseFloat(t.pnl || 0)), 0);
+  const tpnl  = verifiedReal.reduce((s,t) => s + (parseFloat(t.pnl || 0)), 0);
 
   const el_t = document.getElementById('h-total');   if(el_t) el_t.textContent = total;
   const el_w = document.getElementById('h-wins');    if(el_w) el_w.textContent = isAllLanes ? '—' : wins.length;
@@ -4078,7 +4126,7 @@ function renderHistoryFiltered() {
   }
 
   const histBadge = document.getElementById('histBadge');
-  if (histBadge) histBadge.textContent = total + (isAllLanes ? ' rows (Mixed view)' : ' trades');
+  if (histBadge) histBadge.textContent = total + (isAllLanes ? ' verified (Mixed view)' : ' verified') + (estCount ? ` + ${estCount} est.` : '');
 
   const tbody = document.getElementById('histBody');
   if (!tbody) return;
@@ -4098,15 +4146,22 @@ function renderHistoryFiltered() {
       Math.round((new Date(t.closed_at) - new Date(t.opened_at)) / 60000) + 'm' : '—';
     const laneBadge = _inferHistoryLaneStatus(t);
     const unitLabel = t.pnl_unit === 'R' ? ' R' : ' USDC';
+    const estBadge = t.estimated ? ' <span class="tag" style="background:var(--amber2);color:var(--amber);border:1px solid var(--amber);">ESTIMATED</span>' : '';
+    const pnlCell = t.estimated
+      ? `<td style="color:var(--amber);font-weight:700" title="Excluded from KPI totals until exchange fill reconciles">~${(parseFloat(t.pnl || 0)>0?'+':'')}${(parseFloat(t.pnl || 0)).toFixed(t.pnl_unit==='R'?3:4)}${unitLabel}</td>`
+      : `<td style="color:${win?'var(--green)':'var(--red)'};font-weight:700">${(parseFloat(t.pnl || 0)>0?'+':'')}${(parseFloat(t.pnl || 0)).toFixed(t.pnl_unit==='R'?3:4)}${unitLabel}</td>`;
+    const resCell = t.estimated
+      ? `<td><span class="tag" style="background:var(--amber2);color:var(--amber);border:1px solid var(--amber);">EST · UNREC</span></td>`
+      : `<td><span class="tag ${win?'win':'loss'}">${win?'WIN':'LOSS'}</span></td>`;
     return `<tr>
       <td style="color:var(--text3);font-size:10px">${idx + 1}</td>
-      <td style="color:var(--text);font-weight:700">${t.symbol}</td>
+      <td style="color:var(--text);font-weight:700">${t.symbol}${estBadge}</td>
       <td style="color:var(--text3);font-size:10px">${getSymbolTier(t.symbol, t.tier)} <span class="tag" style="color:${laneBadge.color};background:${laneBadge.bg};border-color:${laneBadge.color};font-size:9px;margin-left:4px;">${laneBadge.label}</span></td>
       <td><span class="tag ${t.signal==='BUY'?'buy':'sell'}">${t.signal||'—'}</span></td>
       <td style="color:var(--blue)">${fp(t.entry,dec)}</td>
       <td>${fp(t.close_price,dec)}</td>
-      <td style="color:${win?'var(--green)':'var(--red)'};font-weight:700">${(parseFloat(t.pnl || 0)>0?'+':'')}${(parseFloat(t.pnl || 0)).toFixed(t.pnl_unit==='R'?3:4)}${unitLabel}</td>
-      <td><span class="tag ${win?'win':'loss'}">${win?'WIN':'LOSS'}</span></td>
+      ${pnlCell}
+      ${resCell}
       <td style="color:var(--text3)">${t.opened_at?new Date(t.opened_at).toLocaleDateString():' —'}</td>
       <td style="color:var(--text3)">${dur}</td>
       <td style="color:var(--text3);font-size:10px">${t.close_reason||'—'}</td>

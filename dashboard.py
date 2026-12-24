@@ -16,7 +16,7 @@ import uuid
 import importlib
 import threading
 from io import BytesIO
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -1117,15 +1117,17 @@ def _get_live_ledger_summary() -> dict:
     f09_hist = f09_live.get("history") or []
     f09_open = f09_live.get("open_trades") or []
 
-    pnls = [float(t.get("pnl", 0) or 0) for t in f09_hist if t.get("pnl") is not None]
+    verified_hist = [t for t in f09_hist if not bool(t.get("estimated"))]
+    estimated_count = sum(1 for t in f09_hist if bool(t.get("estimated")))
+    pnls = [float(t.get("pnl", 0) or 0) for t in verified_hist if t.get("pnl") is not None]
     wins = [p for p in pnls if p > 0]
     losses = [p for p in pnls if p <= 0]
-    total_trades = len(f09_hist)
+    total_trades = len(verified_hist)
     win_rate = round((len(wins) / len(pnls) * 100.0), 1) if pnls else 0.0
     total_pnl = round(sum(pnls), 4)
-    fees = round(sum(float(t.get("fee", 0) or 0) for t in f09_hist), 4)
-    total_vol = round(sum(abs(float(t.get("entry", 0) or 0) * float(t.get("qty", t.get("size", 0)) or 0)) for t in f09_hist), 2)
-    durations = [float(t.get("duration_min", 0) or 0) / 60.0 for t in f09_hist if t.get("duration_min") is not None]
+    fees = round(sum(float(t.get("fee", 0) or 0) for t in verified_hist), 4)
+    total_vol = round(sum(abs(float(t.get("entry", 0) or 0) * float(t.get("qty", t.get("size", 0)) or 0)) for t in verified_hist), 2)
+    durations = [float(t.get("duration_min", 0) or 0) / 60.0 for t in verified_hist if t.get("duration_min") is not None]
     avg_dur = round(sum(durations) / len(durations), 2) if durations else 0.0
 
     summary = {
@@ -1133,6 +1135,7 @@ def _get_live_ledger_summary() -> dict:
         "history": f09_hist,
         "open_trades": f09_open,
         "total_trades": total_trades,
+        "estimated_count": estimated_count,
         "wins": len(wins),
         "losses": len(losses),
         "win_rate": win_rate,
@@ -2977,6 +2980,7 @@ def _query_f10_readonly() -> dict:
                         "halted": bool(out["cycles"][0].get("halted")),
                         "halt_reason": out["cycles"][0].get("halt_reason"),
                         "shadow_variants": latest_pj.get("shadow_variants") or {},
+                        "wave_heartbeat": latest_pj.get("wave_heartbeat") or {},
                         "daily_risk": latest_pj.get("daily_risk") or {},
                         "live_actions": latest_pj.get("live_actions") or [],
                     }
@@ -3516,22 +3520,24 @@ def _query_all_lanes_readonly() -> dict:
                                     })
                                 continue
                             # If exchange snapshot already confirms position is flat while ledger exit link is still pending,
-                            # estimate exit price from linked stop / trailing ratchet rather than showing a phantom open trade.
+                            # label honestly as ESTIMATED and keep it out of realized KPI totals until operator/exchange fills confirm.
+                            is_estimated = False
                             if not pnl_rec["closed"] and exchange_confirmed_flat and pnl_rec["exit_qty"] <= 0:
+                                is_estimated = True
                                 est_exit = float(prot_meta.get("stop") or latest_trail_stops.get(sym_oi) or px_oi)
                                 side_oi = str(oi.get("side") or "BUY").upper()
                                 qty_oi = abs(float(oi.get("filled_quantity") or oi.get("quantity") or 0.0))
                                 est_gross = qty_oi * ((est_exit - px_oi) if side_oi == "BUY" else (px_oi - est_exit)) if (px_oi > 0 and est_exit > 0) else 0.0
                                 shown_close = round(est_exit, 6)
                                 shown_pnl = round(est_gross - pnl_rec["fees_usdc"] + pnl_rec["funding_usdc"], 6)
-                                close_reason_str = f"{pstate_str} · EXCHANGE_FLAT (trail stop ref)"
+                                close_reason_str = f"{pstate_str} · EXCHANGE_FLAT (estimated)"
                             else:
                                 close_reason_str = f"{pstate_str} · {pnl_rec['exit_fills_count']} exit(s)"
                             f09_live["history"].append({
                                 "lane": "F09_LIVE_TESTNET",
                                 "lane_badge": "F09 LIVE TESTNET · f09_",
                                 "tier": "F09 LIVE TESTNET",
-                                "truth_source": "ORDER_INTENTS_EXIT_LINKS",
+                                "truth_source": "ORDER_INTENTS_EXCHANGE_FLAT_ESTIMATED" if is_estimated else "ORDER_INTENTS_EXIT_LINKS",
                                 "symbol": sym_oi,
                                 "instrument_name": inst,
                                 "signal": str(oi.get("side") or "BUY").upper(),
@@ -3546,6 +3552,8 @@ def _query_all_lanes_readonly() -> dict:
                                 "funding_usdc": pnl_rec["funding_usdc"],
                                 "exit_fills_count": pnl_rec["exit_fills_count"],
                                 "closed": True,
+                                "estimated": is_estimated,
+                                "reconcile_pending": is_estimated,
                                 "close_reason": close_reason_str,
                                 "opened_at": ts_oi,
                                 "closed_at": ts_upd_oi,
@@ -3986,6 +3994,34 @@ def _query_a01_readonly() -> dict:
         }
         for c in cycles
     ]
+    # Primary-arm failure/throttle health (>10% triggers dual as-is + per-protocol analysis) & pace-based ETA
+    prim_keys = {"gemini_flash_lite", "groq_gpt_oss"}
+    p_calls = sum(int((call_meta.get(k) or {}).get("calls") or 0) for k in prim_keys)
+    p_fail = sum(int((call_meta.get(k) or {}).get("parse_failed") or 0) for k in prim_keys)
+    p_thr = sum(int((call_meta.get(k) or {}).get("throttled") or 0) for k in prim_keys)
+    p_rate = round(100.0 * (p_fail + p_thr) / p_calls, 2) if p_calls > 0 else 0.0
+    cycle_ts_list = [float(c["created_at"]) for c in cycles if c.get("created_at")]
+    span_days = ((max(cycle_ts_list) - min(cycle_ts_list)) / 86400.0) if len(cycle_ts_list) >= 2 else 0.0
+    pace_per_day = round(resolved_clusters / max(span_days, 1.0), 2) if resolved_clusters > 0 else 1.0
+    if pace_per_day <= 0.1 or span_days < 2.0:
+        pace_per_day = 1.0
+    rem_clusters = max(0, 125 - resolved_clusters)
+    eta_dt = datetime.now(timezone.utc) + timedelta(days=int(round(rem_clusters / pace_per_day)))
+    out["primary_arm_health"] = {
+        "models": sorted(prim_keys),
+        "calls": p_calls,
+        "parse_failed": p_fail,
+        "throttled": p_thr,
+        "failure_throttle_pct": p_rate,
+        "threshold_pct": 10.0,
+        "dual_analysis_required": p_rate > 10.0,
+        "failure_rule": "Failed primary-arm calls still count as PASS and stay in the 125-cluster sample.",
+    }
+    out["cluster_pace_eta"] = {
+        "clusters_per_day": pace_per_day,
+        "remaining_to_interim": rem_clusters,
+        "projected_interim_date": eta_dt.strftime("%Y-%m-%d"),
+    }
     _log_query_egress("/api/a01/shadow", len(cycles) + len(rows) + len(a01_call_rows), out)
     return out
 
