@@ -502,11 +502,52 @@ def agent_c_render_health_probe(health_url: str) -> dict[str, Any]:
     code, body = _http_json(health_url, timeout=55.0)
     if code != 200:
         code, body = _http_json(health_url, timeout=30.0)
-    return {"url": health_url, "http_status": code, "healthy": code == 200, "snippet": str(body)[:120]}
+    if isinstance(body, dict):
+        sanitized = {k: v for k, v in body.items() if k != "open_watchtower_incidents"}
+        snippet_str = str(sanitized)[:160]
+    else:
+        snippet_str = str(body)[:160]
+    return {"url": health_url, "http_status": code, "healthy": code == 200, "snippet": snippet_str}
 
 
 NEON_FREE_COMPUTE_CUH_LIMIT = 100.0
 NEON_FREE_TRANSFER_BYTES_LIMIT = 5_000_000_000  # 5 GB monthly Free plan allowance
+
+
+def _discover_neon_org_id(hdrs: dict[str, str]) -> str:
+    env_org = os.getenv("NEON_ORG_ID", "").strip()
+    if env_org:
+        return env_org
+    status, data = _http_json("https://console.neon.tech/api/v2/users/me/organizations", headers=hdrs, timeout=12.0)
+    if status == 200 and isinstance(data, dict):
+        orgs = data.get("organizations") or []
+        if isinstance(orgs, list):
+            for org in orgs:
+                if isinstance(org, dict) and org.get("id"):
+                    return str(org["id"]).strip()
+    return ""
+
+
+def _parse_neon_project_consumption(proj: Mapping[str, Any]) -> tuple[float, float]:
+    """Extract (compute_sec, transfer_bytes) supporting both v2 (compute_unit_seconds) & v1 schemas."""
+    compute_sec = 0.0
+    transfer_bytes = 0.0
+    for period in proj.get("periods") or []:
+        if not isinstance(period, Mapping):
+            continue
+        for row in (period.get("consumption") or []):
+            if not isinstance(row, Mapping):
+                continue
+            for metric in (row.get("metrics") or []):
+                if not isinstance(metric, Mapping):
+                    continue
+                m_name = str(metric.get("metric_name") or "")
+                m_val = float(metric.get("value") or 0.0)
+                if m_name in {"compute_unit_seconds", "compute_time_seconds"}:
+                    compute_sec += m_val
+                elif m_name == "public_network_transfer_bytes":
+                    transfer_bytes += m_val
+    return compute_sec, transfer_bytes
 
 
 def collect_neon_consumption(
@@ -514,6 +555,7 @@ def collect_neon_consumption(
     project_ids: list[str] | None = None,
     *,
     now_utc: datetime | None = None,
+    org_id: str | None = None,
 ) -> dict[str, Any]:
     """Read-only Neon Consumption API probe tracking compute CU-hours (100 CU-h) & egress (5 GB)."""
     token = (os.getenv("NEON_API_KEY", "") if api_key is None else api_key).strip()
@@ -537,70 +579,116 @@ def collect_neon_consumption(
             if val and val not in pids:
                 pids.append(val)
 
-    url = (
-        "https://console.neon.tech/api/v2/consumption_history/v2/projects?"
-        + urllib.parse.urlencode({
-            "from": month_start.strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "to": now_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "granularity": "daily",
-            **({"project_ids": ",".join(pids)} if pids else {}),
-        })
-    )
-    status, data = _http_json(url, headers=hdrs, timeout=20.0)
-    if status != 200 or not isinstance(data, dict):
-        return {
-            "status": "ERROR",
-            "http_status": status,
-            "reason": f"Neon Consumption API HTTP {status}",
-            "projects": [],
-            "alerts": [],
-        }
+    resolved_org = (org_id if org_id is not None else _discover_neon_org_id(hdrs)).strip()
+    base_params: dict[str, str] = {
+        "from": month_start.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "to": now_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "granularity": "daily",
+        "metrics": "compute_unit_seconds,public_network_transfer_bytes",
+    }
+    if resolved_org:
+        base_params["org_id"] = resolved_org
+    if pids:
+        base_params["project_ids"] = ",".join(pids)
+
+    candidate_urls = [
+        "https://console.neon.tech/api/v2/consumption_history/v2/projects?" + urllib.parse.urlencode(base_params),
+        "https://console.neon.tech/api/v2/consumption_history/projects?" + urllib.parse.urlencode({
+            k: v for k, v in base_params.items() if k != "metrics"
+        }),
+    ]
+    status, data = 0, {}
+    for cand_url in candidate_urls:
+        status, data = _http_json(cand_url, headers=hdrs, timeout=20.0)
+        if status == 200 and isinstance(data, dict):
+            break
 
     projects_out: list[dict[str, Any]] = []
     alerts: list[dict[str, Any]] = []
-    for proj in data.get("projects") or []:
-        if not isinstance(proj, dict):
-            continue
-        pid = str(proj.get("project_id") or "")
-        if pids and pid not in pids:
-            continue
-        compute_sec = 0.0
-        transfer_bytes = 0.0
-        for period in proj.get("periods") or []:
-            for row in (period.get("consumption") or []):
-                for metric in (row.get("metrics") or []):
-                    m_name = str(metric.get("metric_name") or "")
-                    m_val = float(metric.get("value") or 0.0)
-                    if m_name in {"compute_time_seconds", "active_time_seconds"} and m_name == "compute_time_seconds":
-                        compute_sec += m_val
-                    elif m_name == "public_network_transfer_bytes":
-                        transfer_bytes += m_val
-        cu_hours = round(compute_sec / 3600.0, 2)
-        compute_pct = round(100.0 * cu_hours / NEON_FREE_COMPUTE_CUH_LIMIT, 1)
-        transfer_gb = round(transfer_bytes / 1_000_000_000.0, 3)
-        transfer_pct = round(100.0 * transfer_bytes / NEON_FREE_TRANSFER_BYTES_LIMIT, 1)
-        max_pct = max(compute_pct, transfer_pct)
-        proj_sev = "CRITICAL" if max_pct >= 80.0 else ("WARN" if max_pct >= 60.0 else "OK")
-        rec = {
-            "project_id": pid,
-            "compute_cu_hours": cu_hours,
-            "compute_limit_cu_hours": NEON_FREE_COMPUTE_CUH_LIMIT,
-            "compute_pct": compute_pct,
-            "transfer_gb": transfer_gb,
-            "transfer_limit_gb": round(NEON_FREE_TRANSFER_BYTES_LIMIT / 1_000_000_000.0, 1),
-            "transfer_pct": transfer_pct,
-            "severity": proj_sev,
-        }
-        projects_out.append(rec)
-        if proj_sev in {"WARN", "CRITICAL"}:
-            alerts.append(rec)
 
-    overall_status = "CRITICAL" if any(a["severity"] == "CRITICAL" for a in alerts) else ("WARN" if alerts else "OK")
+    if status == 200 and isinstance(data, dict):
+        for proj in data.get("projects") or []:
+            if not isinstance(proj, dict):
+                continue
+            pid = str(proj.get("project_id") or "")
+            if pids and pid not in pids:
+                continue
+            compute_sec, transfer_bytes = _parse_neon_project_consumption(proj)
+            cu_hours = round(compute_sec / 3600.0, 2)
+            compute_pct = round(100.0 * cu_hours / NEON_FREE_COMPUTE_CUH_LIMIT, 1)
+            transfer_gb = round(transfer_bytes / 1_000_000_000.0, 3)
+            transfer_pct = round(100.0 * transfer_bytes / NEON_FREE_TRANSFER_BYTES_LIMIT, 1)
+            max_pct = max(compute_pct, transfer_pct)
+            proj_sev = "CRITICAL" if max_pct >= 80.0 else ("WARN" if max_pct >= 60.0 else "OK")
+            rec = {
+                "project_id": pid,
+                "compute_cu_hours": cu_hours,
+                "compute_limit_cu_hours": NEON_FREE_COMPUTE_CUH_LIMIT,
+                "compute_pct": compute_pct,
+                "transfer_gb": transfer_gb,
+                "transfer_limit_gb": round(NEON_FREE_TRANSFER_BYTES_LIMIT / 1_000_000_000.0, 1),
+                "transfer_pct": transfer_pct,
+                "severity": proj_sev,
+            }
+            projects_out.append(rec)
+            if proj_sev in {"WARN", "CRITICAL"}:
+                alerts.append(rec)
+
+        overall_status = "CRITICAL" if any(a["severity"] == "CRITICAL" for a in alerts) else ("WARN" if alerts else "OK")
+        return {
+            "status": overall_status,
+            "source": "consumption_history",
+            "window_start_utc": month_start.isoformat(),
+            "projects": projects_out,
+            "alerts": alerts,
+        }
+
+    # Per-project metadata fallback (Free plan keys often lack consumption_history_v2 org entitlement)
+    for pid in pids[:6]:
+        p_code, p_data = _http_json(f"https://console.neon.tech/api/v2/projects/{urllib.parse.quote(pid)}", headers=hdrs, timeout=15.0)
+        if p_code == 200 and isinstance(p_data, dict):
+            proj_obj = p_data.get("project") if isinstance(p_data.get("project"), dict) else p_data
+            compute_sec = float(proj_obj.get("compute_time_seconds") or proj_obj.get("active_time_seconds") or 0.0)
+            transfer_bytes = float(proj_obj.get("data_transfer_bytes") or proj_obj.get("public_network_transfer_bytes") or 0.0)
+            cu_hours = round(compute_sec / 3600.0, 2)
+            compute_pct = round(100.0 * cu_hours / NEON_FREE_COMPUTE_CUH_LIMIT, 1)
+            transfer_gb = round(transfer_bytes / 1_000_000_000.0, 3)
+            transfer_pct = round(100.0 * transfer_bytes / NEON_FREE_TRANSFER_BYTES_LIMIT, 1)
+            max_pct = max(compute_pct, transfer_pct)
+            proj_sev = "CRITICAL" if max_pct >= 80.0 else ("WARN" if max_pct >= 60.0 else "OK")
+            rec = {
+                "project_id": pid,
+                "name": str(proj_obj.get("name") or pid),
+                "compute_cu_hours": cu_hours,
+                "compute_limit_cu_hours": NEON_FREE_COMPUTE_CUH_LIMIT,
+                "compute_pct": compute_pct,
+                "transfer_gb": transfer_gb,
+                "transfer_limit_gb": round(NEON_FREE_TRANSFER_BYTES_LIMIT / 1_000_000_000.0, 1),
+                "transfer_pct": transfer_pct,
+                "quota_reset_at": proj_obj.get("quota_reset_at"),
+                "severity": proj_sev,
+            }
+            projects_out.append(rec)
+            if proj_sev in {"WARN", "CRITICAL"}:
+                alerts.append(rec)
+
+    if projects_out:
+        overall_status = "CRITICAL" if any(a["severity"] == "CRITICAL" for a in alerts) else ("WARN" if alerts else "OK")
+        return {
+            "status": overall_status,
+            "source": "project_metadata_fallback",
+            "consumption_api_http_status": status,
+            "window_start_utc": month_start.isoformat(),
+            "projects": projects_out,
+            "alerts": alerts,
+        }
+
     return {
-        "status": overall_status,
-        "window_start_utc": month_start.isoformat(),
-        "projects": projects_out,
-        "alerts": alerts,
+        "status": "ERROR",
+        "http_status": status,
+        "reason": f"Neon Consumption API HTTP {status}",
+        "projects": [],
+        "alerts": [],
     }
 
 
@@ -883,10 +971,15 @@ def gemini_judge(bundle: dict[str, Any], api_key: str, model: str = "gemini-3.8-
         return base_verdict
 
     prompt = (
-        "You are the 'Eye of the Project' ? an institutional quantitative trading risk and operations watchtower "
+        "You are the 'Eye of the Project' — an institutional quantitative trading risk and operations watchtower "
         "for Crypto_AI_bot (Deribit perp execution + Neon Postgres ledger + GitHub Actions + Render dashboard).\n"
-        "Analyze the structured telemetry below from Agents A, B, and C. Correlate cross-system mismatches.\n"
-        "Never downgrade a deterministic CRITICAL issue. Return ONLY valid JSON with keys:\n"
+        "Analyze the structured telemetry below from Agents A, B, C, and D. Correlate cross-system mismatches.\n"
+        "IMPORTANT RULES:\n"
+        "1. Never downgrade a deterministic CRITICAL issue.\n"
+        "2. Do NOT escalate severity or create new issues for 'open_watchtower_incidents' echoed from Render /health, "
+        "because Watchtower itself manages that counter.\n"
+        "3. Do NOT upgrade WARN to CRITICAL solely for transient telemetry API probes (e.g. Neon consumption API).\n"
+        "Return ONLY valid JSON with keys:\n"
         '{"severity":"OK|WARN|CRITICAL","summary":"1-2 sentence synthesis","issues":["..."],"recommended_action":"concrete step"}\n\n'
         f"TELEMETRY:\n{json.dumps(bundle, default=str)}"
     )
@@ -910,6 +1003,14 @@ def gemini_judge(bundle: dict[str, Any], api_key: str, model: str = "gemini-3.8-
                 if rank.get(parsed.get("severity"), 0) < rank[base_verdict["severity"]]:
                     parsed["severity"] = base_verdict["severity"]
                     parsed["issues"] = list(dict.fromkeys(base_verdict["issues"] + parsed.get("issues", [])))
+                # Prevent self-referential Watchtower or telemetry-probe hallucinations from inflating severity
+                raw_issues = [
+                    str(x) for x in (parsed.get("issues") or [])
+                    if "open_watchtower_incidents" not in str(x).lower() and "open watchtower incidents" not in str(x).lower()
+                ]
+                parsed["issues"] = raw_issues if raw_issues else list(base_verdict.get("issues") or [])
+                if base_verdict["severity"] != "CRITICAL" and str(parsed.get("severity") or "").upper() == "CRITICAL":
+                    parsed["severity"] = "WARN" if base_verdict["severity"] == "WARN" or parsed["issues"] else "OK"
                 parsed["structured_issues"] = list(base_verdict.get("structured_issues") or [])
                 parsed["judge_mode"] = f"gemini:{cand}"
                 return parsed

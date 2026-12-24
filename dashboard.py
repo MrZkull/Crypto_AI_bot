@@ -1186,15 +1186,20 @@ def api_dashboard_state():
         today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         t_sigs = [s for s in signals if str(s.get("generated_at", "")).startswith(today)]
 
-        accuracy = perf_data.get("test_accuracy") or perf_data.get("accuracy") or "Rule-Based F09"
-        if isinstance(accuracy, (int, float)):
-            accuracy = f"{accuracy*100:.1f}%" if accuracy <= 1.0 else f"{accuracy:.1f}%"
+        active_spec_id = str(latest_cycle.get("spec_id") or "")
+        is_rule_based = active_spec_id.startswith("F09") or "DONCHIAN" in active_spec_id
+        legacy_acc = perf_data.get("test_accuracy") or perf_data.get("accuracy")
+        if isinstance(legacy_acc, (int, float)):
+            legacy_acc = f"{legacy_acc*100:.1f}%" if legacy_acc <= 1.0 else f"{legacy_acc:.1f}%"
+        accuracy = "Rule-Based F09" if is_rule_based else (legacy_acc or "Rule-Based F09")
 
         open_trades_list = []
+        exchange_positions_ok = False
         client = deribit_client()
         if client:
             try:
                 positions = client.get_positions() or []
+                exchange_positions_ok = True
                 for p in positions:
                     size = float(p.get("size", 0) or 0)
                     if abs(size) <= 0.00001:
@@ -1215,8 +1220,21 @@ def api_dashboard_state():
                     })
             except Exception as e:
                 log.warning(f"Exchange position fetch failed: {e}")
-        if not open_trades_list and live_ledger.get("open_trades"):
+        if not exchange_positions_ok and not open_trades_list and live_ledger.get("open_trades"):
             open_trades_list = live_ledger["open_trades"]
+        elif exchange_positions_ok and not open_trades_list:
+            open_trades_list = []
+        elif exchange_positions_ok and open_trades_list and live_ledger.get("open_trades"):
+            # Merge stop/trailing metadata from live_ledger for instruments actually open on Deribit
+            by_inst = {str(x.get("instrument_name") or x.get("symbol") or ""): x for x in live_ledger["open_trades"]}
+            for op in open_trades_list:
+                meta = by_inst.get(str(op.get("instrument") or "")) or by_inst.get(str(op.get("symbol") or ""))
+                if meta:
+                    op["lane"] = meta.get("lane", "F09_LIVE_TESTNET")
+                    op["stop"] = meta.get("stop") or op.get("stop", 0.0)
+                    op["trailing_only"] = meta.get("trailing_only", True)
+                    op["client_label"] = meta.get("client_label", "")
+                    op["opened_at"] = meta.get("opened_at") or op["opened_at"]
 
         now = time.time()
         base_offset = float(scan_status.get("probation_offset", cfg["probation_offset"]))
@@ -1443,7 +1461,10 @@ def api_status():
     latest_cycle = f09_cycles[0] if f09_cycles else {}
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     t_sigs = [s for s in signals if str(s.get("generated_at", "")).startswith(today)]
-    accuracy = perf_data.get("test_accuracy") or perf_data.get("accuracy") or "Rule-Based F09"
+    active_spec_id = str(latest_cycle.get("spec_id") or "")
+    accuracy = "Rule-Based F09" if (active_spec_id.startswith("F09") or "DONCHIAN" in active_spec_id) else (
+        perf_data.get("test_accuracy") or perf_data.get("accuracy") or "Rule-Based F09"
+    )
     if isinstance(accuracy, (int, float)):
         accuracy = f"{accuracy*100:.1f}%" if accuracy <= 1.0 else f"{accuracy:.1f}%"
     live_mode = str(latest_cycle.get("mode") or cfg.get("execution_mode", "F09_TESTNET")).upper()
@@ -2090,20 +2111,67 @@ def api_model_health():
     spec = _load_f09_spec()
     perf = get(PERFORMANCE_FILE, {})
     model_meta = get_model_metadata()
+    f09_tel = _cached_f09_telemetry()
+    a01_rep = _cached_a01_shadow()
+    lanes_ov = _cached_lanes_overview()
+    lanes = lanes_ov.get("lanes") or {}
+
+    f09_cycles = f09_tel.get("cycles") or []
+    f09_latest = f09_cycles[0] if f09_cycles else {}
+    f09_decs = f09_tel.get("decisions") or []
+    locked_cnt = int(f09_latest.get("quarantined_locked_count") or 0)
+    universe_ok_pct = round(max(0.0, 100.0 * (32 - locked_cnt) / 32.0), 1)
+    eligible_cnt = sum(1 for d in f09_decs if str(d.get("reason_code") or "").startswith(("SKIP_NO_BREAKOUT", "SKIP_EMA", "SKIP_BTC", "SKIP_FUNDING", "DONCHIAN")))
+    eligible_pct = round(min(100.0, 100.0 * eligible_cnt / max(1, len(f09_decs))), 1) if f09_decs else 0.0
+
+    a01_ms = a01_rep.get("model_stats") or []
+    if a01_ms:
+        labels = [str(m.get("model_key") or "unknown")[:18] for m in a01_ms]
+        target = [100.0 for _ in a01_ms]
+        live = [round(max(0.0, 100.0 - float(m.get("parse_failure_pct") or 0.0)), 1) for m in a01_ms]
+        chart_title = "A01 Model Operational Parse Success Rate (%) vs 100% Target"
+    else:
+        gate_st = (lanes.get("F09_SHADOW_GATES") or {}).get("gate_status") or {}
+        x01_sum = gate_st.get("x01_summary") or {}
+        x01_pct = round(min(100.0, 100.0 * float(x01_sum.get("x01_clean_days") or 0) / 14.0), 1)
+        f09_closed = len((lanes.get("F09_LIVE_TESTNET") or {}).get("history") or [])
+        gate_e_pct = round(min(100.0, 100.0 * f09_closed / 80.0), 1)
+        labels = ["F09 Universe Unlocked %", "F09 Eligible Pool %", "Gate O Clean Days %", "Gate E Sample %"]
+        target = [100.0, 31.3, 100.0, 100.0]
+        live = [universe_ok_pct, eligible_pct, x01_pct, gate_e_pct]
+        chart_title = "Live System & Gate Readiness (%) vs Study Targets"
+
     raw_acc = perf.get("test_accuracy") or perf.get("accuracy")
-    acc_str = f"{float(raw_acc)*100:.1f}%" if isinstance(raw_acc, (int, float)) and float(raw_acc) <= 1.0 else (f"{float(raw_acc):.1f}%" if isinstance(raw_acc, (int, float)) else "Rule-Based F09")
-    cal = perf.get("calibration") if isinstance(perf.get("calibration"), dict) else {
-        "labels": ["Donchian 40", "EMA200 Regime", "Funding Z72h", "ATR 2.5x Stop"],
-        "target": [100, 100, 100, 100],
-        "live": [100, 100, 100, 100],
-    }
+    legacy_acc = f"{float(raw_acc)*100:.1f}%" if isinstance(raw_acc, (int, float)) and float(raw_acc) <= 1.0 else (f"{float(raw_acc):.1f}%" if isinstance(raw_acc, (int, float)) else "—")
+    a01_clusters = int(a01_rep.get("effective_clusters") or 0)
+    a01_open = int(a01_rep.get("open_evals_count") or 0)
+    a01_res = int(a01_rep.get("resolved_evals_count") or 0)
+
     return jsonify({
         "ok": True,
-        "ensemble_name": spec.get("spec_id") or model_meta["model_name"],
-        "test_accuracy": acc_str,
+        "ensemble_name": spec.get("spec_id") or "F09_SWING_4H_DONCHIAN_TRAIL_EV_META",
+        "test_accuracy": f"Rule-Based F09 ({len(f09_cycles)} Neon cycles sampled)",
+        "legacy_ml_accuracy": legacy_acc,
         "rec_buy_threshold": model_meta["rec_buy_conf"],
         "rec_sell_threshold": model_meta["rec_sell_conf"],
-        "calibration": cal,
+        "chart_title": chart_title,
+        "calibration": {
+            "labels": labels,
+            "target": target,
+            "live": live,
+        },
+        "telemetry": {
+            "f09_cycles_sampled": len(f09_cycles),
+            "f09_official_cycles": int(f09_tel.get("official_cycles") or 0),
+            "f09_universe_unlocked_pct": universe_ok_pct,
+            "f09_eligible_symbols": eligible_cnt,
+            "f09_total_symbols": len(f09_decs) or 32,
+            "a01_models_count": len(a01_ms),
+            "a01_clusters": a01_clusters,
+            "a01_open_evals": a01_open,
+            "a01_resolved_evals": a01_res,
+            "a01_blinded": bool(a01_rep.get("efficacy_blinded", True)),
+        },
     })
 
 @app.route("/api/analytics")
@@ -2896,7 +2964,22 @@ def _query_f10_readonly() -> dict:
                 for r in cur.fetchall():
                     rec = dict(r)
                     rec["created_at_utc"] = datetime.fromtimestamp(float(rec["created_at"]), tz=timezone.utc).isoformat()
+                    pj = _extract_json_dict(rec.get("payload_json"))
+                    rec["parsed_payload"] = pj
                     out["cycles"].append(rec)
+                if out["cycles"]:
+                    latest_pj = out["cycles"][0].get("parsed_payload") or {}
+                    out["latest_cycle_summary"] = {
+                        "cycle_id": out["cycles"][0].get("cycle_id"),
+                        "created_at_utc": out["cycles"][0].get("created_at_utc"),
+                        "day_bar_ms": out["cycles"][0].get("day_bar_ms"),
+                        "mode": out["cycles"][0].get("mode"),
+                        "halted": bool(out["cycles"][0].get("halted")),
+                        "halt_reason": out["cycles"][0].get("halt_reason"),
+                        "shadow_variants": latest_pj.get("shadow_variants") or {},
+                        "daily_risk": latest_pj.get("daily_risk") or {},
+                        "live_actions": latest_pj.get("live_actions") or [],
+                    }
 
                 cur.execute(
                     """
@@ -3250,14 +3333,26 @@ def _query_all_lanes_readonly() -> dict:
                         """
                     )
                     cycles = sorted([dict(r) for r in cur.fetchall()], key=lambda x: str(x.get("created_at_utc") or ""), reverse=True)[:60]
+                    latest_cycle_ts = 0.0
+                    live_open_insts: set[str] = set()
+                    latest_trail_stops: dict[str, float] = {}
+                    has_latest_exchange_snapshot = bool(cycles)
                     if cycles:
                         latest = cycles[0]
                         f09_live["freshness_utc"] = latest["created_at_utc"].isoformat() if hasattr(latest["created_at_utc"], "isoformat") else str(latest["created_at_utc"])
+                        if hasattr(latest["created_at_utc"], "timestamp"):
+                            latest_cycle_ts = float(latest["created_at_utc"].timestamp())
+                        else:
+                            try:
+                                latest_cycle_ts = datetime.fromisoformat(str(latest["created_at_utc"]).replace("Z", "+00:00")).timestamp()
+                            except Exception:
+                                latest_cycle_ts = 0.0
                         f09_live["metrics"]["equity_usdc"] = float(latest["risk_equity_usdc"]) if latest.get("risk_equity_usdc") is not None else None
-                        p_latest = latest.get("payload_json") or {}
-                        if isinstance(p_latest, str):
-                            p_latest = json.loads(p_latest)
+                        p_latest = _extract_json_dict(latest.get("payload_json"))
                         for pos in p_latest.get("open_positions") or []:
+                            inst_p = str(pos.get("instrument_name") or "")
+                            if inst_p:
+                                live_open_insts.add(inst_p)
                             f09_live["open_trades"].append({
                                 "lane": "F09_LIVE_TESTNET",
                                 "lane_badge": "F09 LIVE TESTNET · f09_",
@@ -3267,11 +3362,19 @@ def _query_all_lanes_readonly() -> dict:
                                 "entry": float(pos.get("entry_price") or pos.get("average_price") or 0.0),
                                 "live_price": float(pos.get("mark_price") or 0.0),
                                 "stop": float(pos.get("stop_price") or 0.0),
+                                "trailing_only": True,
                                 "qty": abs(float(pos.get("quantity") or pos.get("size") or 0.0)),
                                 "unrealised": float(pos.get("unrealized_pnl") or 0.0),
                                 "client_label": pos.get("entry_label") or "f09_",
                                 "opened_at": f09_live["freshness_utc"],
                             })
+                        for cyc_t in cycles[:12]:
+                            cpt = _extract_json_dict(cyc_t.get("payload_json"))
+                            for tu in cpt.get("trailing_updates") or []:
+                                t_sym = str(tu.get("symbol") or "")
+                                t_px = float(tu.get("target_stop") or 0.0)
+                                if t_sym and t_px > 0 and t_sym not in latest_trail_stops:
+                                    latest_trail_stops[t_sym] = t_px
                         f09_live["metrics"]["open_count"] = len(f09_live["open_trades"])
 
                     seen_labels: set[str] = set()
@@ -3380,7 +3483,12 @@ def _query_all_lanes_readonly() -> dict:
                             shown_pnl = pnl_rec["net_realized_pnl_usdc"] if (pnl_rec["closed"] or pnl_rec["exit_qty"] > 0) else 0.0
                             pstate_str = str(oi.get("protection_state") or oi.get("state") or "F09_TESTNET_EXEC")
                             prot_meta = f09_prot_by_parent.get(str(oi["intent_id"])) or {}
-                            if not pnl_rec["closed"]:
+                            exchange_confirmed_flat = (
+                                has_latest_exchange_snapshot
+                                and latest_cycle_ts > float(oi.get("created_at") or 0.0) + 60.0
+                                and inst not in live_open_insts
+                            )
+                            if not pnl_rec["closed"] and not exchange_confirmed_flat:
                                 matched_op = next((op for op in f09_live["open_trades"] if str(op.get("client_label") or "") == lbl), None)
                                 if matched_op is not None:
                                     if float(matched_op.get("stop") or 0.0) <= 0.0 and float(prot_meta.get("stop") or 0.0) > 0.0:
@@ -3407,6 +3515,18 @@ def _query_all_lanes_readonly() -> dict:
                                         "opened_at": ts_oi,
                                     })
                                 continue
+                            # If exchange snapshot already confirms position is flat while ledger exit link is still pending,
+                            # estimate exit price from linked stop / trailing ratchet rather than showing a phantom open trade.
+                            if not pnl_rec["closed"] and exchange_confirmed_flat and pnl_rec["exit_qty"] <= 0:
+                                est_exit = float(prot_meta.get("stop") or latest_trail_stops.get(sym_oi) or px_oi)
+                                side_oi = str(oi.get("side") or "BUY").upper()
+                                qty_oi = abs(float(oi.get("filled_quantity") or oi.get("quantity") or 0.0))
+                                est_gross = qty_oi * ((est_exit - px_oi) if side_oi == "BUY" else (px_oi - est_exit)) if (px_oi > 0 and est_exit > 0) else 0.0
+                                shown_close = round(est_exit, 6)
+                                shown_pnl = round(est_gross - pnl_rec["fees_usdc"] + pnl_rec["funding_usdc"], 6)
+                                close_reason_str = f"{pstate_str} · EXCHANGE_FLAT (trail stop ref)"
+                            else:
+                                close_reason_str = f"{pstate_str} · {pnl_rec['exit_fills_count']} exit(s)"
                             f09_live["history"].append({
                                 "lane": "F09_LIVE_TESTNET",
                                 "lane_badge": "F09 LIVE TESTNET · f09_",
@@ -3426,7 +3546,7 @@ def _query_all_lanes_readonly() -> dict:
                                 "funding_usdc": pnl_rec["funding_usdc"],
                                 "exit_fills_count": pnl_rec["exit_fills_count"],
                                 "closed": True,
-                                "close_reason": f"{pstate_str} · {pnl_rec['exit_fills_count']} exit(s)",
+                                "close_reason": close_reason_str,
                                 "opened_at": ts_oi,
                                 "closed_at": ts_upd_oi,
                                 "client_label": lbl or "f09_",
@@ -3517,6 +3637,17 @@ def _query_all_lanes_readonly() -> dict:
                     for xr in xrows:
                         xr["created_at_utc"] = xr["created_at_utc"].isoformat() if hasattr(xr["created_at_utc"], "isoformat") else str(xr["created_at_utc"])
                         x01_monitor["runs"].append(xr)
+                    today_utc = now_iso[:10]
+                    today_runs = [xr for xr in x01_monitor["runs"] if str(xr.get("created_at_utc") or "").startswith(today_utc)]
+                    today_non_chaos = sum(
+                        1 for xr in today_runs
+                        if str(xr.get("chaos_mode") or "NONE").upper() == "NONE"
+                        and str(xr.get("status") or "").upper() == "LIVE_TESTNET_EXERCISED"
+                    )
+                    x01_monitor["today_utc"] = today_utc
+                    x01_monitor["today_total_runs"] = len(today_runs)
+                    x01_monitor["today_non_chaos"] = today_non_chaos
+                    x01_monitor["today_target_cycles"] = 43
                     x01_monitor["ok"] = True
 
         from scripts.check_f09_gate_status import evaluate_all_gates_readonly
