@@ -56,6 +56,7 @@ from f10_daily_ensemble import (
     check_manual_halt_required,
     compute_drawdown_r_and_pct,
     compute_f10_spec_hash,
+    compute_f10_wave_heartbeat,
     compute_funding_r_between,
     evaluate_variant_latest_signals,
     load_f10_spec,
@@ -1006,6 +1007,7 @@ def execute_f10_cycle(
                     "stop_price": stop_aligned,
                 })
 
+    wave_heartbeat = compute_f10_wave_heartbeat(bars_1d_by_inst, live_vcfg, now_utc_ms=now_ms)
     result = {
         "cycle_id": cycle_id,
         "account_id": F10_ACCOUNT_ID,
@@ -1017,6 +1019,7 @@ def execute_f10_cycle(
         "halt_reason": halt_reason,
         "shadow_drawdown_r": round(dd_r, 3),
         "shadow_drawdown_pct": round(dd_pct, 5),
+        "wave_heartbeat": wave_heartbeat,
         "shadow_variants": shadow_report,
         "recovery": recovery_report,
         "daily_risk": daily_risk_status,

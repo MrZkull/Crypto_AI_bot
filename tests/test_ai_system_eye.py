@@ -59,6 +59,7 @@ def test_watchtower_agent_a_ledger_auditor_smoke(monkeypatch):
         [],            # infra_blocked_list
         [{"cycle_id": "c1", "bar_timestamp_ms": 1797912000000, "spec_id": "F09_SWING_4H_DONCHIAN_TRAIL_EV_META",
           "commit_sha": "abc", "created_at_utc": datetime.fromtimestamp(1797926520, tz=timezone.utc)}],
+        [],            # f09_open_vs_exchange_flat recent cycles (<2)
     ]
 
     class _FakePsycopg:
@@ -241,4 +242,25 @@ def test_neon_consumption_v2_org_and_fallback_plus_no_self_loop(monkeypatch):
         api_key="gem_k",
     )
     assert verdict["severity"] == "OK"
-    assert all("open watchtower incidents" not in i.lower() for i in verdict["issues"])
+    assert verdict["judge_mode"].startswith("deterministic+gemini_note:")
+    assert "llm_annotation" in verdict
+    assert verdict["issues"] == []
+
+
+def test_watchtower_f09_open_vs_exchange_flat_deterministic_critical():
+    verdict = eye.deterministic_judge({
+        "agent_a_ledger": {
+            "status": "OK",
+            "f09_open_vs_exchange_flat": [{
+                "intent_id": "near-12345678",
+                "client_order_id": "f09e_nearusdt_1797926400000_f09v1",
+                "instrument_id": "NEAR_USDC-PERPETUAL",
+                "protection_state": "PROTECTED",
+                "consecutive_flat_cycles": 2,
+            }],
+        },
+        "agent_b_workflows": {"latest_workflow_runs": {}},
+        "agent_c_render": {"http_status": 200},
+    })
+    assert verdict["severity"] == "CRITICAL"
+    assert any(i["issue_key"].startswith("ledger:f09_open_vs_exchange_flat:") for i in verdict["structured_issues"])
