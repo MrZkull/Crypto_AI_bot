@@ -57,33 +57,63 @@ async function logoutDashboard() {
 }
 
 body.light-theme {
-  --bg: #f1f5f9;
+  --bg: #f3f6fa;
   --bg2: #ffffff;
   --bg3: #f8fafc;
   --bg4: #e2e8f0;
-  --border: #e2e8f0;
-  --border2: #cbd5e1;
-  --card-shadow: 0 1px 3px 0 rgba(15, 23, 42, 0.06), 0 1px 2px -1px rgba(15, 23, 42, 0.04);
+  --border: #dce3ec;
+  --border2: #c4cfd9;
+  --card-shadow: 0 1px 4px rgba(15, 23, 42, 0.06), 0 1px 2px rgba(15, 23, 42, 0.04);
 
   --text: #0f172a;
   --text2: #334155;
   --text3: #64748b;
 
   --green: #059669;
-  --green2: rgba(5, 150, 105, 0.08);
+  --green2: rgba(5, 150, 105, 0.10);
   --green-glow: rgba(5, 150, 105, 0.2);
-  --red: #e11d48;
-  --red2: rgba(225, 29, 72, 0.08);
-  --red-glow: rgba(225, 29, 72, 0.2);
+  --red: #dc2626;
+  --red2: rgba(220, 38, 38, 0.10);
+  --red-glow: rgba(220, 38, 38, 0.2);
   --amber: #d97706;
-  --amber2: rgba(217, 119, 6, 0.08);
+  --amber2: rgba(217, 119, 6, 0.12);
   --blue: #2563eb;
-  --blue2: rgba(37, 99, 235, 0.08);
+  --blue2: rgba(37, 99, 235, 0.10);
   --purple: #7c3aed;
-  --purple2: rgba(124, 58, 237, 0.08);
-  --cyan: #0284c7;
-  --cyan2: rgba(2, 132, 199, 0.08);
+  --purple2: rgba(124, 58, 237, 0.10);
+  --cyan: #0369a1;
+  --cyan2: rgba(3, 105, 161, 0.10);
 }
+body.light-theme .tab-guide-box {
+  background: #ffffff !important;
+  border-color: var(--border) !important;
+  box-shadow: var(--card-shadow);
+}
+body.light-theme .tab-guide-pill {
+  background: var(--bg3) !important;
+}
+body.light-theme .htable thead th {
+  background: #f1f5f9;
+  color: #475569;
+  border-bottom: 1px solid #cbd5e1;
+}
+body.light-theme .top-stat {
+  background: #f8fafc;
+  border-color: #cbd5e1;
+  color: #334155;
+}
+body.light-theme .top-stat span { color: #0f172a; font-weight: 700; }
+body.light-theme .fselect { background: #ffffff; border-color: #cbd5e1; color: #0f172a; }
+body.light-theme .coin-chip { background: #ffffff; border-color: #cbd5e1; color: #334155; }
+body.light-theme .nav-item.active { background: rgba(37, 99, 235, 0.10); color: #1d4ed8; border-color: rgba(37, 99, 235, 0.28); }
+body.light-theme .scan-mode-bar.active-mode { background: #ecfdf5; border-color: #a7f3d0; color: #065f46; }
+body.light-theme .qsrc-btn { background: #ffffff; border-color: #cbd5e1; color: #334155; }
+body.light-theme .qsrc-btn.active-neon { background: #ecfdf5; border-color: #059669; color: #065f46; }
+body.light-theme .qsrc-btn.active-legacy { background: #eff6ff; border-color: #2563eb; color: #1e40af; }
+body.light-theme .wt-sev-crit { background: #fee2e2 !important; color: #991b1b !important; border: 1px solid #fca5a5 !important; }
+body.light-theme .wt-sev-warn { background: #fef3c7 !important; color: #92400e !important; border: 1px solid #fcd34d !important; }
+body.light-theme .wt-sev-ok { background: #dcfce7 !important; color: #166534 !important; border: 1px solid #86efac !important; }
+body.light-theme .wt-sev-pend { background: #e2e8f0 !important; color: #334155 !important; border: 1px solid #cbd5e1 !important; }
 
 * { box-sizing: border-box; margin: 0; padding: 0; }
 body {
@@ -547,16 +577,19 @@ nav {
 .fbtn.active { background: var(--blue); border-color: var(--blue); color: #fff !important; box-shadow: 0 1px 4px rgba(59, 130, 246, 0.35); }
 .fbtn.buy-btn.active { background: var(--green); border-color: var(--green); color: #fff !important; box-shadow: 0 1px 4px rgba(16, 185, 129, 0.35); }
 .fbtn.sell-btn.active { background: var(--red); border-color: var(--red); color: #fff !important; box-shadow: 0 1px 4px rgba(244, 63, 94, 0.35); }
-.fbtn.fbtn-lane-all { border-color: var(--blue); color: var(--blue); font-weight: 700; }
+.fbtn.fbtn-lane-all { border-color: var(--border2); border-left: 3px solid var(--blue); color: var(--text2); font-weight: 700; }
 .fbtn.fbtn-lane-all.active { background: var(--blue); border-color: var(--blue); color: #ffffff !important; }
-.fbtn.fbtn-lane-f09 { border-color: var(--green); color: var(--green); font-weight: 700; }
+.fbtn.fbtn-lane-f09 { border-color: var(--border2); border-left: 3px solid var(--green); color: var(--text2); font-weight: 700; }
 .fbtn.fbtn-lane-f09.active { background: var(--green); border-color: var(--green); color: #ffffff !important; }
-.fbtn.fbtn-lane-f10 { border-color: var(--amber); color: var(--amber); font-weight: 700; }
+.fbtn.fbtn-lane-f10 { border-color: var(--border2); border-left: 3px solid var(--amber); color: var(--text2); font-weight: 700; }
 .fbtn.fbtn-lane-f10.active { background: var(--amber); border-color: var(--amber); color: #0b1120 !important; }
-.fbtn.fbtn-lane-a01 { border-color: var(--cyan); color: var(--cyan); font-weight: 700; }
-.fbtn.fbtn-lane-a01.active { background: var(--cyan); border-color: var(--cyan); color: #0b1120 !important; }
-.fbtn.fbtn-lane-x01 { border-color: var(--purple); color: var(--purple); font-weight: 700; }
+.fbtn.fbtn-lane-a01 { border-color: var(--border2); border-left: 3px solid var(--cyan); color: var(--text2); font-weight: 700; }
+.fbtn.fbtn-lane-a01.active { background: var(--cyan); border-color: var(--cyan); color: #ffffff !important; }
+.fbtn.fbtn-lane-x01 { border-color: var(--border2); border-left: 3px solid var(--purple); color: var(--text2); font-weight: 700; }
 .fbtn.fbtn-lane-x01.active { background: var(--purple); border-color: var(--purple); color: #ffffff !important; }
+.qsrc-btn { cursor: pointer; padding: 5px 12px; border-radius: 6px; font-size: 12px; font-weight: 600; border: 1px solid var(--border2); background: var(--bg3); color: var(--text2); }
+.qsrc-btn.active-neon { font-weight: 700; border-color: #10b981; background: #064e3b; color: #6ee7b7; }
+.qsrc-btn.active-legacy { font-weight: 700; border-color: #38bdf8; background: #0c4a6e; color: #bae6fd; }
 
 .fselect {
   font-family: var(--sans);
@@ -944,7 +977,10 @@ nav {
   <span id="laneFreshnessBadge" style="margin-left:auto;font-family:var(--mono);font-size:10px;color:var(--text3);">Freshness: —</span>
 </div>
 
-      <div class="panel-header"><span class="panel-title" id="openTradesLaneTitle">Active Positions · F09 Live Testnet (deribit_testnet_f09)</span></div>
+      <div class="panel-header" style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+        <span class="panel-title" id="openTradesLaneTitle">Active Positions · F09 Live Testnet (deribit_testnet_f09)</span>
+        <span class="panel-badge" id="openTradesCountPill" style="color:var(--blue);border-color:var(--blue);">0 open</span>
+      </div>
       <div class="panel-body" id="openTradesFullBody">
         <div class="empty"><div class="eicon" style="font-size:28px;margin-bottom:8px;">📡</div><div class="emsg">No open trades in selected lane.<br>F09 checks every closed 4H bar; F10 checks every 1D close.</div></div>
       </div>
@@ -955,8 +991,8 @@ nav {
     <div class="panel" style="border-color:var(--cyan);">
       <div class="panel-header">
         <div>
-          <span class="panel-title">🧪 Stage 2E Paper Trading</span>
-          <div style="font-size:10px;color:var(--text3);margin-top:5px;">Separate paper ledger · Read-only dashboard · No exchange orders</div>
+          <span class="panel-title">🧪 Stage 2E Paper Trading · Frozen Historical Sandbox (Oct 2026)</span>
+          <div style="font-size:10px;color:var(--text3);margin-top:5px;">Frozen Stage 2E historical simulation ledger · Read-only archival baseline · Separate from active F09 / F10 / A01 forward studies</div>
         </div>
         <div style="display:flex;align-items:center;gap:8px;">
           <span class="panel-badge" id="paperModeBadge" style="color:var(--cyan);border-color:var(--cyan)">PAPER_ONLY</span>
@@ -1070,7 +1106,10 @@ nav {
     
     <div class="panel">
       <div class="panel-header">
-        <span class="panel-title">Trade History &amp; Institutional Analytics</span>
+        <div>
+          <span class="panel-title" id="historyLaneTitle">Trade History &amp; Attribution · F09 Live Testnet</span>
+          <div style="font-size:10px;color:var(--text3);margin-top:3px;" id="historyLaneSub">Strictly isolated per-lane ledger · Switch lane below to inspect closed trades</div>
+        </div>
         <span class="panel-badge" id="histBadge">0 trades</span>
       </div>
 
@@ -1264,21 +1303,25 @@ nav {
           <div class="stat-card c-purple"><div class="stat-label">Counterfactual Skips</div><div class="stat-value purple" id="f10-cf-count">0</div><div class="stat-sub">locked / min-lot / capped</div></div>
         </div>
         <div style="margin-top:14px;display:grid;grid-template-columns:1fr;gap:14px;">
+          <div style="padding:12px 14px;border-radius:10px;background:var(--bg3);border:1px solid var(--border);" id="f10CycleDiagBanner">
+            <div style="font-size:11px;font-weight:700;color:var(--text);margin-bottom:4px;">Latest 1D Cycle &amp; Signal Screening Breakdown (Why 0 or N Trades)</div>
+            <div id="f10CycleDiagText" style="font-size:11px;color:var(--text2);line-height:1.5;">Syncing latest F10 1D scan metrics from <code>f10db</code>…</div>
+          </div>
           <div>
-            <div style="font-size:11px;font-weight:700;color:var(--text2);margin-bottom:6px;">Mainnet 3-Variant Shadow Comparison (Real Deribit Funding Accrued)</div>
-            <div id="f10VariantsTable" style="font-family:var(--mono);font-size:11px;color:var(--text2);">Loading F10 shadow variants…</div>
+            <div style="font-size:11px;font-weight:700;color:var(--text2);margin-bottom:6px;">Mainnet 3-Variant Shadow Comparison (Real Deribit Funding Accrued · 3.0× ATR Trail)</div>
+            <div id="f10VariantsTable" style="font-size:11px;color:var(--text2);">Loading F10 shadow variants…</div>
           </div>
           <div>
             <div style="font-size:11px;font-weight:700;color:var(--text2);margin-bottom:6px;">Live Testnet Open &amp; Closed Trades (deribit_testnet_f10)</div>
-            <div id="f10LiveTradesTable" style="font-family:var(--mono);font-size:11px;color:var(--text2);">Loading F10 live trades…</div>
+            <div id="f10LiveTradesTable" style="font-size:11px;color:var(--text2);">Loading F10 live trades…</div>
           </div>
           <div>
             <div style="font-size:11px;font-weight:700;color:var(--text2);margin-bottom:6px;">Shadow Open Positions &amp; Closed History</div>
-            <div id="f10ShadowPositionsTable" style="font-family:var(--mono);font-size:11px;color:var(--text2);">Loading F10 shadow positions…</div>
+            <div id="f10ShadowPositionsTable" style="font-size:11px;color:var(--text2);">Loading F10 shadow positions…</div>
           </div>
           <div>
             <div style="font-size:11px;font-weight:700;color:var(--text2);margin-bottom:6px;">Skipped Entries / Counterfactual Log (No Silent Clipping)</div>
-            <div id="f10CounterfactualsTable" style="font-family:var(--mono);font-size:11px;color:var(--text2);">Loading counterfactuals…</div>
+            <div id="f10CounterfactualsTable" style="font-size:11px;color:var(--text2);">Loading counterfactuals…</div>
           </div>
         </div>
       </div>
@@ -1305,17 +1348,32 @@ nav {
           <div class="stat-card c-amber"><div class="stat-label" id="a01-best-brier-label">Best Brier Score</div><div class="stat-value amber" id="a01-best-brier">—</div><div class="stat-sub" id="a01-best-brier-sub">lower is better (vs logistic)</div></div>
         </div>
         <div style="margin-top:14px;display:grid;grid-template-columns:1fr;gap:14px;">
+          <div id="a01ClusterProgressBox" style="padding:12px 14px;border-radius:10px;background:var(--bg3);border:1px solid var(--border);">
+            <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:6px;">
+              <span style="font-size:11px;font-weight:700;color:var(--text);">Pre-Interim Efficacy Blinding Progress (Unlocks at 125 Independent 4H Clusters)</span>
+              <span id="a01-cluster-pct" style="font-family:var(--mono);font-size:11px;font-weight:700;color:var(--cyan);">0 / 125 (0.0%)</span>
+            </div>
+            <div style="height:8px;border-radius:4px;background:var(--bg4);overflow:hidden;margin-bottom:8px;">
+              <div id="a01-cluster-bar" style="height:100%;width:0%;background:linear-gradient(90deg,var(--cyan),var(--green));transition:width 0.4s ease;"></div>
+            </div>
+            <div style="display:flex;flex-wrap:wrap;gap:10px;font-size:10px;color:var(--text2);">
+              <span><b style="color:var(--green);">PASS</b> = 1.0× Full Size (high P(+1R))</span>
+              <span><b style="color:var(--amber);">HALF</b> = 0.5× Half Size (borderline)</span>
+              <span><b style="color:var(--red);">VETO</b> = 0.0× Skipped (negative expectancy filter)</span>
+              <span>· <b>0 real orders placed</b></span>
+            </div>
+          </div>
           <div>
-            <div style="font-size:11px;font-weight:700;color:var(--text2);margin-bottom:6px;">Model Family Scorecard (Brier, Accepted R, Free-Tier $0 Cost)</div>
-            <div id="a01ModelsTable" style="font-family:var(--mono);font-size:11px;color:var(--text2);">Loading A01 shadow scorecard…</div>
+            <div style="font-size:11px;font-weight:700;color:var(--text2);margin-bottom:6px;">Model Family Scorecard (Operational Health, Latency, Parse Rate &amp; $0 Cost)</div>
+            <div id="a01ModelsTable" style="font-size:11px;color:var(--text2);">Loading A01 shadow scorecard…</div>
           </div>
           <div>
             <div style="font-size:11px;font-weight:700;color:var(--text2);margin-bottom:6px;">Live Forward AI Shadow Decisions (Current Price vs Entry / -1R Stop / +1R &amp; +2R Tracker)</div>
-            <div id="a01OpenCards" style="font-family:var(--mono);font-size:11px;color:var(--text2);">Loading A01 open shadow evaluations…</div>
+            <div id="a01OpenCards" style="font-size:11px;color:var(--text2);">Loading A01 open shadow evaluations…</div>
           </div>
           <div>
             <div style="font-size:11px;font-weight:700;color:var(--text2);margin-bottom:6px;">Resolved Shadow Decisions &amp; Weekly Scorecard</div>
-            <div id="a01ResolvedTable" style="font-family:var(--mono);font-size:11px;color:var(--text2);">No resolved A01 evaluations yet.</div>
+            <div id="a01ResolvedTable" style="font-size:11px;color:var(--text2);">No resolved A01 evaluations yet.</div>
           </div>
         </div>
       </div>
@@ -1333,11 +1391,21 @@ nav {
       </div>
       <div class="panel-body">
         <div class="stats-row" style="margin:0;">
-          <div class="stat-card c-green"><div class="stat-label">X01 Clean Days (Gate O)</div><div class="stat-value green" id="x01-clean-days">0 / 14</div><div class="stat-sub">&ge;90% daily cycles &amp; 0 breaches</div></div>
+          <div class="stat-card c-green"><div class="stat-label">X01 Clean Days (Gate O)</div><div class="stat-value green" id="x01-clean-days">0 / 14</div><div class="stat-sub" id="x01-clean-sub">Requires ≥43 non-chaos runs/UTC day &amp; 0 breaches</div></div>
           <div class="stat-card c-red"><div class="stat-label">Unprovoked Breaches</div><div class="stat-value" id="x01-breaches">0</div><div class="stat-sub">halt_required if &gt; 0</div></div>
-          <div class="stat-card c-blue"><div class="stat-label">Recent Neon Runs</div><div class="stat-value blue" id="x01-run-count">0</div><div class="stat-sub">from x01_exercise_runs</div></div>
+          <div class="stat-card c-blue"><div class="stat-label">Recent Neon Runs</div><div class="stat-value blue" id="x01-run-count">0</div><div class="stat-sub" id="x01-today-progress-sub">Today: 0 / 43 non-chaos cycles</div></div>
         </div>
-        <div id="x01RunsTable" style="margin-top:12px;font-family:var(--mono);font-size:11px;color:var(--text2);">Loading X01 Neon telemetry…</div>
+        <div style="margin-top:12px;padding:10px 14px;border-radius:8px;background:var(--bg3);border:1px solid var(--border);">
+          <div style="display:flex;justify-content:space-between;align-items:center;font-size:11px;margin-bottom:6px;">
+            <span style="font-weight:700;color:var(--text);">Today's Gate O UTC Clean-Day Qualification Progress</span>
+            <span id="x01-today-pct" style="font-family:var(--mono);font-weight:700;color:var(--purple);">0 / 43 (0%)</span>
+          </div>
+          <div style="height:8px;border-radius:4px;background:var(--bg4);overflow:hidden;">
+            <div id="x01-today-bar" style="height:100%;width:0%;background:linear-gradient(90deg,var(--purple),var(--green));transition:width 0.4s ease;"></div>
+          </div>
+          <div style="font-size:10px;color:var(--text3);margin-top:6px;">A Clean Day is credited after a UTC day reaches ≥43 <code>LIVE_TESTNET_EXERCISED</code> (<code>chaos=NONE</code>) runs with 0 leftover positions &amp; ≥80% non-chaos ratio.</div>
+        </div>
+        <div id="x01RunsTable" style="margin-top:12px;font-size:11px;color:var(--text2);">Loading X01 Neon telemetry…</div>
       </div>
     </div>
   </div>
@@ -1352,16 +1420,16 @@ nav {
       <div class="stat-card c-red"><div class="stat-label">Max Drawdown</div><div class="stat-value red" id="q-maxdd">—</div><div class="stat-sub">Peak to Trough</div></div>
     </div>
 
-    <div id="quant-live-toolbar" style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;padding:12px 14px;margin-bottom:14px;border:1px solid var(--border,#243044);border-radius:10px;background:var(--card,#111827);">
+    <div id="quant-live-toolbar" style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;padding:12px 14px;margin-bottom:14px;border:1px solid var(--border);border-radius:10px;background:var(--bg2);box-shadow:var(--card-shadow);">
       <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-        <button id="qsrc-neon" onclick="window.setQuantSource('NEON')" style="cursor:pointer;padding:5px 12px;border-radius:6px;font-size:12px;font-weight:700;border:1px solid #10b981;background:#064e3b;color:#6ee7b7;">Live Neon F09</button>
-        <button id="qsrc-legacy" onclick="window.setQuantSource('LEGACY')" style="cursor:pointer;padding:5px 12px;border-radius:6px;font-size:12px;font-weight:600;border:1px solid #334155;background:#0f172a;color:#94a3b8;">Legacy Archive</button>
-        <span id="quant-source-meta" style="font-size:11px;color:#94a3b8;"></span>
+        <button id="qsrc-neon" class="qsrc-btn active-neon" onclick="window.setQuantSource('NEON')">Live Neon F09</button>
+        <button id="qsrc-legacy" class="qsrc-btn" onclick="window.setQuantSource('LEGACY')">Legacy Archive</button>
+        <span id="quant-source-meta" style="font-size:11px;color:var(--text3);"></span>
       </div>
       <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
-        <label for="quant-range-slider" style="font-size:11px;color:#94a3b8;">Window:</label>
-        <input id="quant-range-slider" type="range" min="5" max="50" value="50" oninput="window.applyQuantSlider()" style="width:150px;accent-color:#10b981;cursor:pointer;" />
-        <span id="quant-range-label" style="font-size:11px;font-weight:700;color:#e2e8f0;min-width:64px;">All pts</span>
+        <label for="quant-range-slider" style="font-size:11px;color:var(--text2);">Window:</label>
+        <input id="quant-range-slider" type="range" min="5" max="50" value="50" oninput="window.applyQuantSlider()" style="width:150px;accent-color:var(--green);cursor:pointer;" />
+        <span id="quant-range-label" style="font-size:11px;font-weight:700;color:var(--text);min-width:64px;">All pts</span>
       </div>
     </div>
     <div class="panel">
@@ -1426,13 +1494,13 @@ nav {
   <!-- 9. INTELLIGENCE PAGE -->
   <div class="page" id="page-intel">
     <!-- Eye of the Project Watchtower & Post-Trade Forensic Autopsy -->
-    <div id="ai-watchtower-section" style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;padding:12px 16px;margin-bottom:14px;border:1px solid var(--border,#243044);border-radius:10px;background:var(--card,#111827);">
+    <div id="ai-watchtower-section" style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;padding:12px 16px;margin-bottom:14px;border:1px solid var(--border);border-radius:10px;background:var(--bg2);box-shadow:var(--card-shadow);">
       <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:13px;">
-        <span>&#128065; <b>AI Watchtower &amp; Forensics:</b></span>
-        <span id="intel-eye-badge" style="padding:2px 9px;border-radius:999px;font-size:11px;font-weight:700;background:#1e293b;color:#94a3b8;">LOADING</span>
-        <span id="intel-eye-snippet" style="color:#cbd5e1;">Checking system telemetry...</span>
+        <span style="color:var(--text);">&#128065; <b>AI Watchtower &amp; Forensics:</b></span>
+        <span id="intel-eye-badge" class="wt-pill wt-sev-pend">LOADING</span>
+        <span id="intel-eye-snippet" style="color:var(--text2);">Checking system telemetry...</span>
       </div>
-      <button onclick="showPage('watchtower')" style="cursor:pointer;border:1px solid #38bdf8;background:#0f172a;color:#38bdf8;border-radius:6px;padding:5px 12px;font-size:12px;font-weight:600;">Open AI Watchtower Tree &rarr;</button>
+      <button onclick="showPage('watchtower')" class="fbtn" style="border-color:var(--cyan);color:var(--cyan);font-size:12px;font-weight:700;">Open AI Watchtower Tree &rarr;</button>
     </div>
   
     <div class="stats-row">    
@@ -1461,34 +1529,34 @@ nav {
   <!-- 9B. AI WATCHTOWER & FORENSICS PAGE -->
   <div class="page" id="page-watchtower">
     <style>
-      .wt-tree details { border: 1px solid var(--border, #243044); border-radius: 8px; background: var(--card, #111827); margin-bottom: 10px; overflow: hidden; }
-      .wt-tree details > summary { list-style: none; cursor: pointer; padding: 11px 14px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; user-select: none; background: rgba(15, 23, 42, 0.65); }
+      .wt-tree details { border: 1px solid var(--border); border-radius: 8px; background: var(--bg2); margin-bottom: 10px; overflow: hidden; box-shadow: var(--card-shadow); }
+      .wt-tree details > summary { list-style: none; cursor: pointer; padding: 11px 14px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; user-select: none; background: var(--bg3); color: var(--text); }
       .wt-tree details > summary::-webkit-details-marker { display: none; }
-      .wt-tree details > summary:hover { background: rgba(30, 41, 59, 0.75); }
-      .wt-caret { display: inline-block; transition: transform 0.15s ease; font-size: 11px; color: #94a3b8; margin-right: 6px; }
+      .wt-tree details > summary:hover { background: var(--bg4); }
+      .wt-caret { display: inline-block; transition: transform 0.15s ease; font-size: 11px; color: var(--text3); margin-right: 6px; }
       .wt-tree details[open] > summary .wt-caret { transform: rotate(90deg); }
-      .wt-body { padding: 12px 16px; border-top: 1px solid #1e293b; font-size: 12px; color: #cbd5e1; }
-      .wt-branch { margin-left: 12px; border-left: 2px solid #334155; padding-left: 12px; margin-top: 8px; }
-      .wt-branch details { background: #0b1220; margin-bottom: 7px; }
-      .wt-branch details > summary { padding: 8px 12px; background: rgba(15, 23, 42, 0.4); font-size: 12px; }
+      .wt-body { padding: 12px 16px; border-top: 1px solid var(--border); font-size: 12px; color: var(--text2); background: var(--bg2); }
+      .wt-branch { margin-left: 12px; border-left: 2px solid var(--border2); padding-left: 12px; margin-top: 8px; }
+      .wt-branch details { background: var(--bg3); margin-bottom: 7px; }
+      .wt-branch details > summary { padding: 8px 12px; background: var(--bg3); font-size: 12px; color: var(--text); }
       .wt-pill { padding: 2px 8px; border-radius: 999px; font-size: 10px; font-weight: 700; letter-spacing: 0.3px; }
-      .wt-ctrl { background: #0f172a; color: #e2e8f0; border: 1px solid #334155; border-radius: 6px; padding: 5px 10px; font-size: 12px; }
+      .wt-ctrl { background: var(--bg2); color: var(--text); border: 1px solid var(--border2); border-radius: 6px; padding: 5px 10px; font-size: 12px; }
     </style>
 
     <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;margin-bottom:14px;">
       <div>
-        <div style="font-size:18px;font-weight:700;">&#128065; AI Watchtower &amp; Forensic Tree</div>
-        <div style="font-size:12px;color:#94a3b8;">Date-grouped, category-structured diagnostics across X01 Ledger, GitHub Workflows, Render Health, Post-Trade Autopsy &amp; Alt-Data Moat</div>
+        <div style="font-size:18px;font-weight:700;color:var(--text);">&#128065; AI Watchtower &amp; Forensic Tree</div>
+        <div style="font-size:12px;color:var(--text3);">Date-grouped, category-structured diagnostics across X01 Ledger, GitHub Workflows, Render Health, Post-Trade Autopsy &amp; Alt-Data Moat</div>
       </div>
       <div style="display:flex;gap:8px;flex-wrap:wrap;">
         <button class="wt-ctrl" style="cursor:pointer;" onclick="window.wtToggleAll(true)">Expand All</button>
         <button class="wt-ctrl" style="cursor:pointer;" onclick="window.wtToggleAll(false)">Collapse All</button>
-        <button class="wt-ctrl" style="cursor:pointer;border-color:#38bdf8;color:#38bdf8;" onclick="window.loadAiIntelligencePanel()">Refresh Telemetry</button>
+        <button class="wt-ctrl" style="cursor:pointer;border-color:var(--cyan);color:var(--cyan);font-weight:700;" onclick="window.loadAiIntelligencePanel()">Refresh Telemetry</button>
       </div>
     </div>
 
     <!-- Filter & Sort Toolbar -->
-    <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;padding:12px;margin-bottom:14px;border:1px solid var(--border,#243044);border-radius:10px;background:var(--card,#111827);">
+    <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;padding:12px;margin-bottom:14px;border:1px solid var(--border);border-radius:10px;background:var(--bg2);box-shadow:var(--card-shadow);">
       <select id="wt-filter-status" class="wt-ctrl" onchange="window.renderWatchtowerTree()">
         <option value="ALL">Issue Status: All (Open &amp; Resolved)</option>
         <option value="OPEN">OPEN Issues Only</option>
@@ -1513,26 +1581,29 @@ nav {
         <option value="ASC">Sort: Oldest Date First</option>
       </select>
       <input id="wt-search" class="wt-ctrl" type="text" placeholder="Search intent ID, coin, workflow, error..." oninput="window.renderWatchtowerTree()" style="flex:1;min-width:200px;" />
-      <span id="wt-count-label" style="font-size:11px;color:#94a3b8;">0 runs</span>
+      <span id="wt-count-label" style="font-size:11px;color:var(--text3);">0 runs</span>
     </div>
 
     <!-- Collapsible Tree Container -->
     <div id="wt-tree-root" class="wt-tree">
-      <div style="padding:20px;text-align:center;color:#94a3b8;">Loading Watchtower telemetry tree...</div>
+      <div style="padding:20px;text-align:center;color:var(--text3);">Loading Watchtower telemetry tree...</div>
     </div>
   </div>
 
   <!-- 10. MODEL HEALTH PAGE -->
   <div class="page" id="page-modelhealth">
     <div class="stats-row">
-      <div class="stat-card c-purple"><div class="stat-label">Active Model Ensemble</div><div class="stat-value purple" id="mh-name">—</div><div class="stat-sub">Live Serialization</div></div>
-      <div class="stat-card c-green"><div class="stat-label">Test Accuracy</div><div class="stat-value green" id="mh-acc">—</div><div class="stat-sub">Holdout Set Validation</div></div>
-      <div class="stat-card c-cyan"><div class="stat-label">EV Buy Hurdle</div><div class="stat-value cyan" id="mh-buy-hurdle">—</div><div class="stat-sub">Min Confidence Required</div></div>
+      <div class="stat-card c-purple"><div class="stat-label">Primary Live Strategy Spec</div><div class="stat-value purple" id="mh-name" style="font-size:14px;">—</div><div class="stat-sub" id="mh-name-sub">Hash-Locked Rule-Based Engine</div></div>
+      <div class="stat-card c-green"><div class="stat-label">Execution Model / Status</div><div class="stat-value green" id="mh-acc" style="font-size:15px;">—</div><div class="stat-sub" id="mh-acc-sub">Live Neon + Spec Parity</div></div>
+      <div class="stat-card c-cyan"><div class="stat-label">A01 AI Models &amp; Legacy Hurdle</div><div class="stat-value cyan" id="mh-buy-hurdle" style="font-size:14px;">—</div><div class="stat-sub" id="mh-hurdle-sub">A01 Pre-Interim Blinding &amp; Legacy Ref</div></div>
     </div>
     <div class="panel">
-      <div class="panel-header"><span class="panel-title">Confidence Calibration vs. Actual Win Rate</span></div>
+      <div class="panel-header">
+        <span class="panel-title" id="mh-chart-title">Live Strategy &amp; Model Operational Readiness vs Targets</span>
+        <span class="panel-badge" style="color:var(--green);border-color:var(--green)">LIVE TELEMETRY</span>
+      </div>
       <div class="panel-body">
-        <div style="height:220px"><canvas id="calibrationChart"></canvas></div>
+        <div style="height:240px"><canvas id="calibrationChart"></canvas></div>
       </div>
     </div>
   </div>
@@ -1881,6 +1952,8 @@ function toggleTheme() {
 
   if (allEquityPoints.length) renderEquityChart(allEquityPoints);
   if (allDailyPnlPoints.length) renderDailyPnlChart(allDailyPnlPoints);
+  if (lastGateBars && lastGateBars.length) window.renderF09GateChart(lastGateBars);
+  if (lastModelHealthCal) renderDynamicCalibrationChart(lastModelHealthCal);
 }
 
 const ALL_LANES_GUIDE_HTML = `
@@ -2137,10 +2210,10 @@ function injectTabGuides() {
     if (!pg || pg.querySelector('.tab-guide-box')) return;
     const bar = document.createElement('div');
     bar.className = 'tab-guide-box';
-    bar.style.cssText = 'margin-bottom:14px;border:1px solid var(--border,#243044);border-left:4px solid ' + (g.c || 'var(--cyan)') + ';border-radius:10px;background:rgba(15,23,42,0.72);padding:10px 14px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;';
+    bar.style.cssText = 'margin-bottom:14px;border:1px solid var(--border);border-left:4px solid ' + (g.c || 'var(--cyan)') + ';border-radius:10px;background:var(--bg2);padding:10px 14px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;';
     bar.innerHTML = `
       <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;min-width:0;flex:1;">
-        <span style="font-size:11px;font-weight:800;letter-spacing:0.04em;padding:3px 9px;border-radius:999px;border:1px solid ${g.c || 'var(--cyan)'};color:${g.c || 'var(--cyan)'};background:rgba(15,23,42,0.9);white-space:nowrap;">${paperEsc(g.m)}</span>
+        <span class="tab-guide-pill" style="font-size:11px;font-weight:800;letter-spacing:0.04em;padding:3px 9px;border-radius:999px;border:1px solid ${g.c || 'var(--cyan)'};color:${g.c || 'var(--cyan)'};background:var(--bg3);white-space:nowrap;">${paperEsc(g.m)}</span>
         <span style="font-size:14px;font-weight:800;color:var(--text);">${paperEsc(g.t)}</span>
         <span style="font-size:13px;font-weight:600;color:var(--text2);">${paperEsc(g.d)}</span>
       </div>
@@ -2310,26 +2383,40 @@ function applyDashboardState(d) {
   }
 
   const tradesData = Array.isArray(d.trades) ? d.trades : [];
-  allTrades = {};
-  tradesData.forEach(t => { if (t && t.symbol) allTrades[t.symbol] = t; });
-
   const count = tradesData.length;
-  const tradeCountEl = document.getElementById('tradeCount');
-  if (tradeCountEl) {
-    tradeCountEl.textContent = count;
-    tradeCountEl.style.display = count > 0 ? '' : 'none';
-  }
-  const openBadge = document.getElementById('openBadge');
-  if (openBadge) openBadge.textContent = count + ' active';
   document.getElementById('statOpen').textContent = count;
 
-  const html = count ? tradesData.map(t => renderTradeCard(t)).join('') :
-    '<div class="empty" style="text-align:center;padding:40px;color:var(--text3);"><div style="font-size:36px;margin-bottom:10px;">📭</div><div>No open trades.<br><small>' + (mode === 'PREDICT_ONLY' ? 'Bot is running in PREDICT_ONLY mode.' : 'F09 checks every closed 4H bar; F10 checks every 1D close.') + '</small></div></div>';
+  if (activeTradeLane === 'F09_LIVE_TESTNET') {
+    allTrades = {};
+    tradesData.forEach(t => { if (t && t.symbol) allTrades[t.symbol] = t; });
+    const tradeCountEl = document.getElementById('tradeCount');
+    if (tradeCountEl) {
+      tradeCountEl.textContent = count;
+      tradeCountEl.style.display = count > 0 ? '' : 'none';
+    }
+    const openBadge = document.getElementById('openBadge');
+    if (openBadge) openBadge.textContent = count + ' active';
+    const otCountEl = document.getElementById('ot-count');
+    if (otCountEl) otCountEl.textContent = count;
+    const otPillEl = document.getElementById('openTradesCountPill');
+    if (otPillEl) otPillEl.textContent = count + ' open';
+    const otUpnlEl = document.getElementById('ot-upnl');
+    if (otUpnlEl) {
+      const sumPnl = tradesData.reduce((s, t) => s + parseFloat(t.unrealised || 0), 0);
+      otUpnlEl.textContent = (sumPnl >= 0 ? '+' : '') + sumPnl.toFixed(4);
+      otUpnlEl.style.color = sumPnl >= 0 ? 'var(--green)' : 'var(--red)';
+    }
 
-  ['openTradesBody','openTradesFullBody'].forEach(id => {
-    const el = document.getElementById(id);
-    if (el) el.innerHTML = html;
-  });
+    const html = count ? tradesData.map(t => renderTradeCard(t)).join('') :
+      '<div class="empty" style="text-align:center;padding:40px;color:var(--text3);"><div style="font-size:36px;margin-bottom:10px;">📭</div><div>No open trades in F09 Live Testnet.<br><small>' + (mode === 'PREDICT_ONLY' ? 'Bot is running in PREDICT_ONLY mode.' : 'F09 evaluates at every closed 4H bar (00/04/08/12/16/20 UTC).') + '</small></div></div>';
+
+    ['openTradesBody','openTradesFullBody'].forEach(id => {
+      const el = document.getElementById(id);
+      if (el) el.innerHTML = html;
+    });
+  } else {
+    fetchOpenTrades(true);
+  }
 
   if (d.config) {
     ALL_COINS = d.config.symbols || [];
@@ -2634,6 +2721,17 @@ async function fetchBalance() {
 }
 
 
+const LANE_DISPLAY_LABELS = {
+  ALL: 'All Lanes (View Only · Mixed Units)',
+  F09_LIVE_TESTNET: 'F09 Live Testnet (LiquidityBot · f09_)',
+  F09_SHADOW_GATES: 'F09 Prospective Shadow & Gate O/E',
+  F10_LIVE_TESTNET: 'F10 Live Testnet (deribit_testnet_f10 · f10_)',
+  F10_SHADOW_BOOK: 'F10 3-Variant Mainnet Shadow Book',
+  A01_SHADOW: 'A01 AI Shadow Meta-Filter (0 Real Orders)',
+  X01_PLUMBING_MONITOR: 'X01 Plumbing & Chaos Harness (x01_)',
+  LEGACY_SCANNER_ARCHIVED: 'Legacy 15m Scanner (Archived)',
+};
+
 let activeTradeLane = 'F09_LIVE_TESTNET';
 let cachedLanesOverview = null;
 
@@ -2645,6 +2743,13 @@ async function selectTradeLane(laneId) {
     const hbtn = document.getElementById('histLaneBtn-' + id);
     if (hbtn) hbtn.classList.toggle('active', id === laneId);
   });
+  const laneLbl = LANE_DISPLAY_LABELS[laneId] || laneId;
+  const otTitle = document.getElementById('openTradesLaneTitle');
+  if (otTitle) otTitle.textContent = `Active Positions · ${laneLbl}`;
+  const histTitle = document.getElementById('historyLaneTitle');
+  if (histTitle) histTitle.textContent = `Trade History & Attribution · ${laneLbl}`;
+  const histSub = document.getElementById('historyLaneSub');
+  if (histSub) histSub.textContent = `Showing isolated history for ${laneLbl}`;
   await fetchLanesOverview();
   await Promise.all([fetchOpenTrades(true), fetchHistory(true)]);
 }
@@ -2658,31 +2763,53 @@ async function fetchA01Telemetry() {
   const ms = rep.model_stats || [];
   const openList = rep.open_shadow_trades || [];
   const resList = rep.resolved_history || [];
+  const effCl = Number(rep.effective_clusters ?? 0);
+  const pctCl = Math.min(100.0, (effCl / 125.0) * 100.0);
   const setText = (id, v) => { const e = document.getElementById(id); if (e) e.textContent = v; };
   setText('a01-models-cnt', String(ms.length));
   setText('a01-source-sub', rep.source || 'awaiting A01 runs');
   setText('a01-open-cnt', String(rep.open_evals_count ?? openList.length));
   setText('a01-res-cnt', String(rep.resolved_evals_count ?? resList.length));
+  setText('a01-cluster-pct', `${effCl} / 125 (${pctCl.toFixed(1)}%)`);
+  const clBar = document.getElementById('a01-cluster-bar');
+  if (clBar) clBar.style.width = `${pctCl.toFixed(1)}%`;
   const validBriers = rep.efficacy_blinded ? [] : ms.map(x => x.brier_score).filter(x => x != null);
   setText('a01-best-brier-label', rep.efficacy_blinded ? 'Interim Cluster Progress' : 'Best Brier Score');
   setText('a01-best-brier-sub', rep.efficacy_blinded ? 'efficacy blinded until 125 bar clusters' : 'lower is better (vs logistic)');
-  setText('a01-best-brier', rep.efficacy_blinded ? `${rep.effective_clusters ?? 0} / 125` : (validBriers.length ? Math.min(...validBriers).toFixed(4) : '—'));
-  setText('pulse-a01-val', rep.efficacy_blinded ? `${rep.effective_clusters ?? 0} / 125 Clusters` : `${ms.length} Models Live`);
+  setText('a01-best-brier', rep.efficacy_blinded ? `${effCl} / 125` : (validBriers.length ? Math.min(...validBriers).toFixed(4) : '—'));
+  setText('pulse-a01-val', rep.efficacy_blinded ? `${effCl} / 125 Clusters` : `${ms.length} Models Live`);
   setText('pulse-a01-sub', `Open: ${rep.open_evals_count ?? openList.length} · Resolved: ${rep.resolved_evals_count ?? resList.length} · 0 Orders`);
 
   const mt = document.getElementById('a01ModelsTable');
   if (mt) {
-    mt.innerHTML = ms.length ? ms.map(m => {
-      const effStr = rep.efficacy_blinded
-        ? 'Efficacy=BLINDED (<125 clusters)'
-        : `Brier=${m.brier_score ?? '—'} · NetAccR=${m.net_accepted_r}`;
-      const retModel = Array.isArray(m.returned_models) && m.returned_models.length ? m.returned_models.join(',') : '—';
-      const opTag = m.operational_status || 'EXPLORATORY_ONLY';
-      const opColor = opTag === 'MODEL_DRIFT_OBSERVED' ? 'var(--red)' : (opTag === 'EXPLORATORY_DEGRADED' ? 'var(--amber)' : (opTag === 'PRIMARY_ARM' ? 'var(--green)' : 'var(--text3)'));
-      const opBadge = `<span class="tag" style="color:${opColor};border-color:${opColor};font-size:9px;margin-left:4px;" title="${paperEsc(m.operational_note || '')}">${paperEsc(opTag)}</span>`;
-      const provStr = m.provider_status ? ` · Prov=${paperEsc(m.provider_status)}` : '';
-      return `<div style="padding:6px 0;border-bottom:1px solid var(--border);"><b>${paperEsc(m.model_key)}</b> (${paperEsc(m.family)})${opBadge} · evals=${m.total} · open=${m.open} · resolved=${m.resolved} · ParseFail=${m.parse_failure_pct ?? 0}% · Throttled=${m.throttled_calls ?? 0} · Lat=${m.avg_latency_ms ?? '—'}ms · Cost=$${Number(m.cost_usd || 0).toFixed(2)} · Returned=<code>${paperEsc(retModel)}</code>${provStr} · ${effStr}</div>`;
-    }).join('') : 'No forward A01 shadow decisions yet (schedule runs 20 */4 * * * on main).';
+    if (ms.length) {
+      mt.innerHTML = `<div class="htable-wrapper" style="border:1px solid var(--border);border-radius:8px;"><table class="htable">
+        <thead><tr><th>Model Slot</th><th>Role</th><th>Coverage</th><th>Parse Fail %</th><th>Throttled</th><th>Avg Latency</th><th>Provider / Status</th><th>$ Cost</th><th>Efficacy</th></tr></thead>
+        <tbody>${ms.map(m => {
+          const effStr = rep.efficacy_blinded
+            ? `<span class="tag" style="background:var(--amber2);color:var(--amber);border:1px solid rgba(245,158,11,0.3);">BLINDED (&lt;125)</span>`
+            : `Brier=${m.brier_score ?? '—'} · NetR=${m.net_accepted_r ?? '—'}`;
+          const retModel = Array.isArray(m.returned_models) && m.returned_models.length ? m.returned_models.join(', ') : '—';
+          const opTag = m.operational_status || 'EXPLORATORY_ONLY';
+          const opColor = opTag === 'MODEL_DRIFT_OBSERVED' ? 'var(--red)' : (opTag === 'EXPLORATORY_DEGRADED' ? 'var(--amber)' : (opTag === 'PRIMARY_ARM' ? 'var(--green)' : 'var(--text3)'));
+          const pf = Number(m.parse_failure_pct ?? 0);
+          const pfCol = pf === 0 ? 'var(--green)' : pf < 20 ? 'var(--amber)' : 'var(--red)';
+          return `<tr>
+            <td><b style="color:var(--text);">${paperEsc(m.model_key)}</b><div style="font-size:9px;color:var(--text3);">${paperEsc(m.family)} · <code>${paperEsc(retModel)}</code></div></td>
+            <td><span class="tag" style="color:${opColor};border:1px solid ${opColor};" title="${paperEsc(m.operational_note || '')}">${paperEsc(opTag)}</span></td>
+            <td><b>${m.total ?? 0}</b> evals <div style="font-size:9px;color:var(--text3);">${m.open ?? 0} open · ${m.resolved ?? 0} res</div></td>
+            <td style="color:${pfCol};font-weight:700;">${pf.toFixed(1)}%</td>
+            <td>${m.throttled_calls ?? 0}</td>
+            <td>${m.avg_latency_ms != null ? m.avg_latency_ms + 'ms' : '—'}</td>
+            <td><span class="tag" style="border:1px solid var(--border2);color:var(--text2);">${paperEsc(m.provider_status || 'OK')}</span></td>
+            <td style="color:var(--green);font-weight:700;">$${Number(m.cost_usd || 0).toFixed(2)}</td>
+            <td>${effStr}</td>
+          </tr>`;
+        }).join('')}</tbody>
+      </table></div>`;
+    } else {
+      mt.innerHTML = '<div style="padding:14px;text-align:center;color:var(--text3);">No forward A01 shadow decisions yet (schedule runs 20 */4 * * * on main).</div>';
+    }
   }
 
   const oc = document.getElementById('a01OpenCards');
@@ -2769,37 +2896,105 @@ async function fetchF10Telemetry() {
   const cfEl = document.getElementById('f10-cf-count');
   if (cfEl) cfEl.textContent = String(cfs.length);
 
+  const diagEl = document.getElementById('f10CycleDiagText');
+  if (diagEl) {
+    const lcs = rep.latest_cycle_summary;
+    if (lcs && lcs.cycle_id) {
+      const svMap = lcs.shadow_variants || {};
+      const svEntries = Object.entries(svMap);
+      const rcSummary = svEntries.map(([vid, info]) => {
+        const rc = info.reason_counts || {};
+        const rcStr = Object.keys(rc).length
+          ? Object.entries(rc).map(([k, v]) => `<code>${paperEsc(k)}</code>: <b>${v}</b>`).join(' · ')
+          : `opened=${info.opened_this_cycle ?? 0}, open_after=${info.open_after ?? 0}`;
+        return `<div style="margin-top:4px;"><b>${paperEsc(vid)}</b>: ${rcStr}</div>`;
+      }).join('');
+      const dr = lcs.daily_risk || {};
+      diagEl.innerHTML = `
+        <div><b>Cycle:</b> <code>${paperEsc(lcs.cycle_id)}</code> · <b>Mode:</b> <code>${paperEsc(lcs.mode || '—')}</code> · <b>Daily Risk:</b> <code>${paperEsc(dr.reason || (dr.allowed ? 'ALLOWED' : 'SHADOW'))}</code> · <b>Timestamp:</b> ${paperEsc(lcs.created_at_utc || '—')}</div>
+        ${rcSummary || '<div style="margin-top:4px;color:var(--text3);">Awaiting next 1D cycle reason telemetry.</div>'}
+        <div style="margin-top:6px;font-size:10px;color:var(--text3);">Note: F10 only opens when a coin freshly flips into its 1D vote + EMA200 wave (Day-0 breakout). Existing ongoing trends stay in <code>ALREADY_IN_SIGNAL_WAVE</code> until a new breakout occurs.</div>
+      `;
+    } else {
+      diagEl.textContent = rep.ok ? 'Connected to f10db — awaiting first F10 1D close cycle.' : (rep.reason || 'F10 DB unconfigured');
+    }
+  }
+
   const vt = document.getElementById('f10VariantsTable');
   if (vt) {
     const vs = rep.variant_stats || [];
-    vt.innerHTML = vs.length ? vs.map(v =>
-      `<div style="padding:6px 0;border-bottom:1px solid var(--border);"><b>${paperEsc(v.variant_id)}</b> · open=${v.open} · closed=${v.closed} · WR=${v.win_rate_pct ?? '—'}% · mean_R=${v.mean_r ?? '—'} · total_R=${v.total_r} · funding_R=${v.total_funding_r}</div>`
-    ).join('') : 'No F10 shadow positions yet.';
+    vt.innerHTML = vs.length ? `<div class="htable-wrapper" style="border:1px solid var(--border);border-radius:8px;"><table class="htable">
+      <thead><tr><th>Variant ID</th><th>Open</th><th>Closed</th><th>Win Rate</th><th>Mean R</th><th>Total R</th><th>Funding R</th></tr></thead>
+      <tbody>${vs.map(v => {
+        const totCol = Number(v.total_r || 0) >= 0 ? 'var(--green)' : 'var(--red)';
+        return `<tr>
+          <td><b style="color:var(--text);">${paperEsc(v.variant_id)}</b></td>
+          <td style="font-weight:700;">${v.open}</td>
+          <td>${v.closed}</td>
+          <td>${v.win_rate_pct != null ? v.win_rate_pct + '%' : '—'}</td>
+          <td>${v.mean_r ?? '—'}</td>
+          <td style="color:${totCol};font-weight:700;">${v.total_r ?? 0}</td>
+          <td>${v.total_funding_r ?? 0}</td>
+        </tr>`;
+      }).join('')}</tbody>
+    </table></div>` : `<div style="padding:12px;border-radius:8px;background:var(--bg3);border:1px solid var(--border);color:var(--text2);">No F10 shadow positions opened yet (0 fresh Day-0 1D wave flips across active pairs since study start).</div>`;
   }
 
   const lt = document.getElementById('f10LiveTradesTable');
   if (lt) {
     const liveOpenHtml = lo.map(t => buildF10OpenTradeCard(t, false)).join('');
-    const liveHistHtml = lh.length ? `<div style="margin-top:8px;">${lh.slice(0, 30).map(t =>
-      `<div style="padding:6px 0;border-bottom:1px solid var(--border);"><span class="tag" style="background:rgba(16,185,129,0.16);color:#6ee7b7;">CLOSED · ${paperEsc(t.close_reason || 'SETTLED')}</span> · <b>${paperEsc(t.symbol)}</b> ${paperEsc(t.signal)} qty=${paperEsc(t.qty)} entry=${paperEsc(t.entry)} close=${paperEsc(t.close_price ?? t.close)} · ${paperEsc(t.closed_at || t.opened_at)}</div>`
-    ).join('')}</div>` : '';
-    lt.innerHTML = (liveOpenHtml + liveHistHtml) || 'No F10 live Testnet trades yet.';
+    const liveHistHtml = lh.length ? `<div class="htable-wrapper" style="margin-top:8px;border:1px solid var(--border);border-radius:8px;"><table class="htable">
+      <thead><tr><th>Status</th><th>Symbol</th><th>Dir</th><th>Qty</th><th>Entry</th><th>Close</th><th>PnL (USDC)</th><th>Closed (UTC)</th></tr></thead>
+      <tbody>${lh.slice(0, 30).map(t => {
+        const pnlV = Number(t.pnl || 0);
+        return `<tr>
+          <td><span class="tag win">${paperEsc(t.close_reason || 'CLOSED')}</span></td>
+          <td><b>${paperEsc(t.symbol)}</b></td>
+          <td><span class="tag ${String(t.signal)==='BUY'?'buy':'sell'}">${paperEsc(t.signal)}</span></td>
+          <td>${paperEsc(t.qty)}</td>
+          <td>${paperEsc(t.entry)}</td>
+          <td>${paperEsc(t.close_price ?? t.close)}</td>
+          <td style="color:${pnlV>=0?'var(--green)':'var(--red)'};font-weight:700;">${pnlV>=0?'+':''}${pnlV.toFixed(4)}</td>
+          <td style="color:var(--text3);">${paperEsc(t.closed_at || t.opened_at)}</td>
+        </tr>`;
+      }).join('')}</tbody>
+    </table></div>` : '';
+    lt.innerHTML = (liveOpenHtml + liveHistHtml) || '<div style="padding:10px 12px;border-radius:8px;background:var(--bg3);border:1px solid var(--border);color:var(--text3);">No F10 live Testnet trades yet (20_40_60_ALIGNED requires fresh Day-0 breakout without catchup).</div>';
   }
 
   const st = document.getElementById('f10ShadowPositionsTable');
   if (st) {
     const shOpenHtml = so.map(p => buildF10OpenTradeCard(p, true)).join('');
-    const shHistHtml = sh.length ? `<div style="margin-top:10px;"><div style="font-size:10px;color:var(--text3);font-weight:700;margin-bottom:4px;">CLOSED SHADOW HISTORY (${sh.length})</div>${sh.slice(0, 20).map(p =>
-      `<div style="padding:6px 0;border-bottom:1px solid var(--border);"><span class="tag" style="background:rgba(16,185,129,0.16);color:#6ee7b7;">CLOSED</span> · ${paperEsc(p.lane_badge)} · <b>${paperEsc(p.symbol)}</b> ${paperEsc(p.signal)} entry=${paperEsc(p.entry)} close=${paperEsc(p.close_price ?? p.close)} · pnl_R=${paperEsc(p.pnl)} · ${paperEsc(p.closed_at || p.opened_at)}</div>`
-    ).join('')}</div>` : '';
-    st.innerHTML = (shOpenHtml + shHistHtml) || 'No F10 shadow positions logged yet.';
+    const shHistHtml = sh.length ? `<div style="margin-top:10px;"><div style="font-size:10px;color:var(--text3);font-weight:700;margin-bottom:4px;">CLOSED SHADOW HISTORY (${sh.length})</div><div class="htable-wrapper" style="border:1px solid var(--border);border-radius:8px;"><table class="htable">
+      <thead><tr><th>Variant</th><th>Symbol</th><th>Dir</th><th>Entry</th><th>Close</th><th>Net R</th><th>Closed (UTC)</th></tr></thead>
+      <tbody>${sh.slice(0, 20).map(p => {
+        const rr = Number(p.pnl || 0);
+        return `<tr>
+          <td>${paperEsc(p.lane_badge)}</td>
+          <td><b>${paperEsc(p.symbol)}</b></td>
+          <td><span class="tag ${String(p.signal)==='BUY'?'buy':'sell'}">${paperEsc(p.signal)}</span></td>
+          <td>${paperEsc(p.entry)}</td>
+          <td>${paperEsc(p.close_price ?? p.close)}</td>
+          <td style="color:${rr>=0?'var(--green)':'var(--red)'};font-weight:700;">${rr>=0?'+':''}${rr.toFixed(3)} R</td>
+          <td style="color:var(--text3);">${paperEsc(p.closed_at || p.opened_at)}</td>
+        </tr>`;
+      }).join('')}</tbody>
+    </table></div></div>` : '';
+    st.innerHTML = (shOpenHtml + shHistHtml) || '<div style="padding:10px 12px;border-radius:8px;background:var(--bg3);border:1px solid var(--border);color:var(--text3);">No F10 shadow positions logged yet.</div>';
   }
 
   const cft = document.getElementById('f10CounterfactualsTable');
   if (cft) {
-    cft.innerHTML = cfs.length ? cfs.slice(0, 25).map(c =>
-      `<div style="padding:6px 0;border-bottom:1px solid var(--border);"><b>${paperEsc(c.reason_code)}</b> · ${paperEsc(c.variant_id)} · ${paperEsc(c.symbol)} · action=${paperEsc(c.action)} · ${paperEsc(c.created_at_utc)}</div>`
-    ).join('') : 'No F10 counterfactual skips logged yet.';
+    cft.innerHTML = cfs.length ? `<div class="htable-wrapper" style="border:1px solid var(--border);border-radius:8px;"><table class="htable">
+      <thead><tr><th>Reason Code</th><th>Variant</th><th>Symbol</th><th>Action</th><th>Timestamp (UTC)</th></tr></thead>
+      <tbody>${cfs.slice(0, 25).map(c => `<tr>
+        <td><b>${paperEsc(c.reason_code)}</b></td>
+        <td>${paperEsc(c.variant_id)}</td>
+        <td><b>${paperEsc(c.symbol)}</b></td>
+        <td>${paperEsc(c.action)}</td>
+        <td style="color:var(--text3);">${paperEsc(c.created_at_utc)}</td>
+      </tr>`).join('')}</tbody>
+    </table></div>` : '<div style="padding:10px 12px;border-radius:8px;background:var(--bg3);border:1px solid var(--border);color:var(--text3);">No F10 counterfactual skips logged yet.</div>';
   }
 }
 
@@ -2925,8 +3120,11 @@ async function fetchLanesOverview(forceRefresh = false) {
     const laneObj = lanesMap[activeTradeLane] || {};
     const fb = document.getElementById('laneFreshnessBadge');
     if (fb) fb.textContent = `Lane: ${laneObj.label || activeTradeLane} · Freshness: ${laneObj.freshness_utc || ov.generated_at_utc}`;
+    const laneLbl = LANE_DISPLAY_LABELS[activeTradeLane] || laneObj.label || activeTradeLane;
     const titleEl = document.getElementById('openTradesLaneTitle');
-    if (titleEl) titleEl.textContent = `Active Positions · ${laneObj.label || activeTradeLane}`;
+    if (titleEl) titleEl.textContent = `Active Positions · ${laneLbl}`;
+    const histTitleEl = document.getElementById('historyLaneTitle');
+    if (histTitleEl) histTitleEl.textContent = `Trade History & Attribution · ${laneLbl}`;
 
     // Update Overview Multi-Lane Pulse Strip
     const f09 = lanesMap.F09_LIVE_TESTNET || {};
@@ -2944,10 +3142,13 @@ async function fetchLanesOverview(forceRefresh = false) {
     if (pf10Sub) pf10Sub.textContent = `Closed: ${(f10l.history || []).length} live · ${(f10s.history || []).length} shadow`;
 
     const x01 = lanesMap.X01_PLUMBING_MONITOR || {};
+    const xToday = Number(x01.today_non_chaos || 0);
+    const xTarget = Number(x01.today_target_cycles || 43);
+    const xPct = Math.min(100, Math.round((xToday / Math.max(1, xTarget)) * 100));
     const px01El = document.getElementById('pulse-x01-val');
     if (px01El) px01El.textContent = `${x01.clean_days || 0} / 14 Clean Days`;
     const px01Sub = document.getElementById('pulse-x01-sub');
-    if (px01Sub) px01Sub.textContent = `Breaches: ${x01.breaches || 0} · Runs: ${(x01.runs || []).length}`;
+    if (px01Sub) px01Sub.textContent = `Breaches: ${x01.breaches || 0} · Today: ${xToday}/${xTarget} (${xPct}%)`;
 
     const cdEl = document.getElementById('x01-clean-days');
     if (cdEl) cdEl.textContent = `${x01.clean_days || 0} / 14`;
@@ -2955,13 +3156,31 @@ async function fetchLanesOverview(forceRefresh = false) {
     if (brEl) brEl.textContent = String(x01.breaches || 0);
     const rcEl = document.getElementById('x01-run-count');
     if (rcEl) rcEl.textContent = String((x01.runs || []).length);
+    const xpSub = document.getElementById('x01-today-progress-sub');
+    if (xpSub) xpSub.textContent = `Today: ${xToday} / ${xTarget} non-chaos cycles`;
+    const xpPct = document.getElementById('x01-today-pct');
+    if (xpPct) xpPct.textContent = `${xToday} / ${xTarget} (${xPct}%)`;
+    const xpBar = document.getElementById('x01-today-bar');
+    if (xpBar) xpBar.style.width = `${xPct}%`;
     const xfEl = document.getElementById('x01FreshnessBadge');
     if (xfEl) xfEl.textContent = `Freshness: ${x01.freshness_utc || '—'}`;
     const tblEl = document.getElementById('x01RunsTable');
     if (tblEl && Array.isArray(x01.runs)) {
-      tblEl.innerHTML = x01.runs.slice(0, 15).map(r =>
-        `<div style="padding:6px 0;border-bottom:1px solid var(--border);"><b>${paperEsc(r.run_id)}</b> · cycle=${paperEsc(r.cycle_index)} · chaos=${paperEsc(r.chaos_mode)} · status=${paperEsc(r.status)} · backend=${paperEsc(r.ledger_backend || 'sqlite')} · ${paperEsc(r.created_at_utc)}</div>`
-      ).join('') || 'No X01 runs in Neon yet.';
+      tblEl.innerHTML = x01.runs.length ? `<div class="htable-wrapper" style="border:1px solid var(--border);border-radius:8px;"><table class="htable">
+        <thead><tr><th>Run ID</th><th>Cycle</th><th>Chaos Mode</th><th>Status</th><th>Backend</th><th>Timestamp (UTC)</th></tr></thead>
+        <tbody>${x01.runs.slice(0, 20).map(r => {
+          const stStr = String(r.status || '');
+          const isOk = stStr.includes('EXERCISED') || stStr.includes('OK') || stStr.includes('PASSED');
+          return `<tr>
+            <td><code>${paperEsc(r.run_id)}</code></td>
+            <td><b>${paperEsc(r.cycle_index)}</b></td>
+            <td><span class="tag" style="border:1px solid var(--border2);color:${String(r.chaos_mode)==='NONE'?'var(--green)':'var(--amber)'};">${paperEsc(r.chaos_mode)}</span></td>
+            <td><span class="tag ${isOk ? 'win' : 'loss'}">${paperEsc(stStr)}</span></td>
+            <td>${paperEsc(r.ledger_backend || 'sqlite')}</td>
+            <td style="color:var(--text3);">${paperEsc(r.created_at_utc)}</td>
+          </tr>`;
+        }).join('')}</tbody>
+      </table></div>` : '<div style="padding:12px;color:var(--text3);">No X01 runs in Neon yet.</div>';
     }
   }
   return ov;
@@ -2981,6 +3200,16 @@ async function fetchOpenTrades(skipOverview = false, forceRefresh = false) {
     tradeCountEl.textContent = count;
     tradeCountEl.style.display = count > 0 ? '' : 'none';
   }
+  const otCountEl = document.getElementById('ot-count');
+  if (otCountEl) otCountEl.textContent = count;
+  const otPillEl = document.getElementById('openTradesCountPill');
+  if (otPillEl) otPillEl.textContent = count + ' open';
+  const otUpnlEl = document.getElementById('ot-upnl');
+  if (otUpnlEl) {
+    const sumPnl = tradesArray.reduce((s, t) => s + parseFloat(t.unrealised || 0), 0);
+    otUpnlEl.textContent = (sumPnl >= 0 ? '+' : '') + sumPnl.toFixed(4);
+    otUpnlEl.style.color = sumPnl >= 0 ? 'var(--green)' : 'var(--red)';
+  }
 
   const badge = document.getElementById('openBadge');
   if (badge) badge.textContent = count + ' active';
@@ -2992,10 +3221,12 @@ async function fetchOpenTrades(skipOverview = false, forceRefresh = false) {
   ).join('') :
     '<div class="empty" style="text-align:center;padding:40px;color:var(--text3);"><div style="font-size:36px;margin-bottom:10px;">📭</div><div>No open trades in selected lane.<br><small>F09 evaluates closed 4H candles; F10 evaluates daily 1D closes.</small></div></div>';
 
-  ['openTradesBody','openTradesFullBody'].forEach(id => {
-    const el = document.getElementById(id);
-    if (el) el.innerHTML = html;
-  });
+  if (activeTradeLane === 'F09_LIVE_TESTNET') {
+    const dashBody = document.getElementById('openTradesBody');
+    if (dashBody) dashBody.innerHTML = html;
+  }
+  const fullBody = document.getElementById('openTradesFullBody');
+  if (fullBody) fullBody.innerHTML = html;
 }
 
 function paperEsc(value) {
@@ -3367,11 +3598,13 @@ function buildTradeProgress(t, isBuy, pnl, sigCol) {
     </div>`;
   }
   if (isTrailingOnly && tp1 <= 0 && tp2 <= 0) {
+    const fmtPx = (v, d) => (v != null && !isNaN(v) && parseFloat(v) > 0) ? parseFloat(v).toFixed(d) : '—';
+    const dec = (entry > 0 && entry < 10) ? 4 : 2;
     const riskD = Math.max(1e-8, Math.abs(entry - sl));
     const curR = isBuy ? ((live - entry) / riskD) : ((entry - live) / riskD);
     return `<div style="padding:8px 0">
       <div style="display:flex;justify-content:space-between;font-family:var(--mono);font-size:10px;color:var(--text2);margin-bottom:4px;">
-        <span>ATR Trailing Stop Active: <b style="color:var(--amber)">$${fmt(sl, (entry < 10 ? 4 : 2))}</b></span>
+        <span>ATR Trailing Stop Active: <b style="color:var(--amber)">$${fmtPx(sl, dec)}</b></span>
         <span style="color:${curR >= 0 ? 'var(--green)' : 'var(--red)'};font-weight:700;">Live ${curR >= 0 ? '+' : ''}${curR.toFixed(2)}R</span>
       </div>
       <div style="font-size:10px;color:var(--text3);">No fixed TP1/TP2 — exits strictly via ATR trailing stop on Deribit.</div>
@@ -3850,7 +4083,11 @@ function renderHistoryFiltered() {
   const tbody = document.getElementById('histBody');
   if (!tbody) return;
   if (!real.length) {
-    tbody.innerHTML = '<tr><td colspan="11" style="text-align:center;padding:24px;color:var(--text3)">No trades match selected picklist filters</td></tr>';
+    if (String(activeTradeLane) === 'A01_SHADOW') {
+      tbody.innerHTML = '<tr><td colspan="11" style="text-align:center;padding:24px;color:var(--amber);">🔒 Strict Pre-Interim Blinding Active: A01 resolved per-trade symbols/outcomes remain blinded until ≥125 bar clusters resolve. View operational telemetry on the A01 AI Shadow tab.</td></tr>';
+    } else {
+      tbody.innerHTML = '<tr><td colspan="11" style="text-align:center;padding:24px;color:var(--text3)">No trades match selected picklist filters</td></tr>';
+    }
     return;
   }
 
@@ -4151,14 +4388,23 @@ async function fetchExecutionData() {
   document.getElementById('ex-net').textContent = `${d.net_pnl >= 0 ? '+' : ''}$${d.net_pnl.toFixed(2)} USDT`;
 }
 
+let lastModelHealthCal = null;
+
 async function fetchModelHealth() {
   const d = await apiFetch('/api/model_health', null);
   if (!d || !d.ok) return;
 
-  document.getElementById('mh-name').textContent = d.ensemble_name;
-  document.getElementById('mh-acc').textContent = d.test_accuracy;
-  document.getElementById('mh-buy-hurdle').textContent = `BUY ≥${d.rec_buy_threshold}% | SELL ≥${d.rec_sell_threshold}%`;
+  const setText = (id, v) => { const e = document.getElementById(id); if (e) e.textContent = v; };
+  setText('mh-name', d.ensemble_name || 'F09_SWING_4H_DONCHIAN_TRAIL_EV_META');
+  setText('mh-acc', d.test_accuracy || 'Rule-Based F09');
+  const t = d.telemetry || {};
+  setText('mh-name-sub', `F09 Official: ${t.f09_official_cycles ?? 0} cycles · ${t.f09_eligible_symbols ?? 0}/${t.f09_total_symbols ?? 32} eligible · ${t.f09_universe_unlocked_pct ?? 100}% unlocked`);
+  setText('mh-acc-sub', `Live Neon Telemetry + Frozen Study Specs`);
+  setText('mh-buy-hurdle', t.a01_models_count ? `${t.a01_models_count} A01 Slots (${t.a01_clusters ?? 0}/125)` : `BUY ≥${d.rec_buy_threshold}% | SELL ≥${d.rec_sell_threshold}%`);
+  setText('mh-hurdle-sub', `Legacy ML Ref: ${d.legacy_ml_accuracy || '—'} · Hurdle: BUY ≥${d.rec_buy_threshold}% | SELL ≥${d.rec_sell_threshold}%`);
+  if (d.chart_title) setText('mh-chart-title', d.chart_title);
 
+  lastModelHealthCal = d.calibration;
   renderDynamicCalibrationChart(d.calibration);
 }
 
@@ -4297,23 +4543,25 @@ function renderDynamicCalibrationChart(calData) {
   if (calibrationChartInst) calibrationChartInst.destroy();
 
   const isLight = document.body.classList.contains('light-theme');
-  const labelColor = isLight ? '#64748b' : '#94a3b8';
+  const labelColor = isLight ? '#475569' : '#94a3b8';
+  const gridColor = isLight ? 'rgba(15,23,42,0.08)' : 'rgba(255,255,255,0.06)';
 
   calibrationChartInst = new Chart(ctx, {
     type: 'bar',
     data: {
       labels: calData?.labels || ['45-55% Conf', '55-65% Conf', '65-75% Conf', '75%+ Conf'],
       datasets: [
-        { label: 'Target Win Rate', data: calData?.target || [55, 65, 75, 85], backgroundColor: 'rgba(59,130,246,0.5)', borderRadius: 4 },
-        { label: 'Live Win Rate', data: calData?.live || [0, 0, 0, 0], backgroundColor: 'rgba(16,185,129,0.8)', borderRadius: 4 }
+        { label: 'Target (%)', data: calData?.target || [100, 100, 100, 100], backgroundColor: isLight ? 'rgba(37,99,235,0.45)' : 'rgba(59,130,246,0.5)', borderRadius: 4 },
+        { label: 'Observed Live (%)', data: calData?.live || [0, 0, 0, 0], backgroundColor: isLight ? 'rgba(5,150,105,0.85)' : 'rgba(16,185,129,0.8)', borderRadius: 4 }
       ]
     },
     options: {
       responsive: true,
       maintainAspectRatio: false,
+      plugins: { legend: { labels: { color: labelColor, font: { size: 11 } } } },
       scales: {
-        x: { ticks: { color: labelColor, font: { family: 'JetBrains Mono', size: 10 } } },
-        y: { max: 100, ticks: { color: labelColor, font: { family: 'JetBrains Mono', size: 10 } } }
+        x: { grid: { color: gridColor }, ticks: { color: labelColor, font: { family: 'JetBrains Mono', size: 10 } } },
+        y: { max: 100, grid: { color: gridColor }, ticks: { color: labelColor, font: { family: 'JetBrains Mono', size: 10 } } }
       }
     }
   });
@@ -4794,15 +5042,32 @@ window._fmtIstParts = function(iso) {
   return { dateKey, full: `${dateKey} ${timeIst} (${timeUtc})` };
 };
 
-window._sevStyle = function(sev) {
+window._sevClass = function(sev) {
   const s = String(sev || 'PENDING').toUpperCase();
-  const map = {
+  if (s === 'CRITICAL') return 'wt-sev-crit';
+  if (s === 'WARN') return 'wt-sev-warn';
+  if (s === 'OK' || s === 'NONE') return 'wt-sev-ok';
+  return 'wt-sev-pend';
+};
+
+window._sevStyle = function(sev) {
+  const isLight = document.body.classList.contains('light-theme');
+  const s = String(sev || 'PENDING').toUpperCase();
+  const darkMap = {
     CRITICAL: 'background:#7f1d1d;color:#fca5a5;',
     WARN: 'background:#78350f;color:#fcd34d;',
     OK: 'background:#064e3b;color:#6ee7b7;',
     NONE: 'background:#064e3b;color:#6ee7b7;',
     PENDING: 'background:#1e293b;color:#94a3b8;'
   };
+  const lightMap = {
+    CRITICAL: 'background:#fee2e2;color:#991b1b;border:1px solid #fca5a5;',
+    WARN: 'background:#fef3c7;color:#92400e;border:1px solid #fcd34d;',
+    OK: 'background:#dcfce7;color:#166534;border:1px solid #86efac;',
+    NONE: 'background:#dcfce7;color:#166534;border:1px solid #86efac;',
+    PENDING: 'background:#e2e8f0;color:#334155;border:1px solid #cbd5e1;'
+  };
+  const map = isLight ? lightMap : darkMap;
   return map[s] || map.PENDING;
 };
 
@@ -4955,10 +5220,10 @@ window.renderWatchtowerTree = function() {
 
   html += `<details open>
     <summary>
-      <div><span class="wt-caret">&#9654;</span><b>&#128203; Issue Lifecycle Ledger (Auto-Resolved &amp; Open History)</b> &mdash; <span style="color:#94a3b8;">Retains all historical issues without deletion</span></div>
+      <div><span class="wt-caret">&#9654;</span><b>&#128203; Issue Lifecycle Ledger (Auto-Resolved &amp; Open History)</b> &mdash; <span style="color:var(--text3);">Retains all historical issues without deletion</span></div>
       <div style="display:flex;gap:8px;align-items:center;">
         <span class="wt-pill" style="${openTotal > 0 ? window._sevStyle('CRITICAL') : window._sevStyle('OK')}">${openTotal} OPEN</span>
-        <span class="wt-pill" style="background:rgba(16,185,129,0.16);color:#6ee7b7;border:1px solid rgba(16,185,129,0.35);">${resolvedTotal} RESOLVED</span>
+        <span class="wt-pill" style="${window._sevStyle('OK')}">${resolvedTotal} RESOLVED</span>
       </div>
     </summary>
     <div class="wt-body">
@@ -4966,18 +5231,18 @@ window.renderWatchtowerTree = function() {
         const isOpen = String(it.status || '').toUpperCase() === 'OPEN';
         const stBadge = isOpen
           ? `<span class="wt-pill" style="${window._sevStyle(it.severity || 'CRITICAL')}">OPEN &bull; ${window._esc(it.severity || 'WARN')}</span>`
-          : `<span class="wt-pill" style="background:rgba(16,185,129,0.16);color:#6ee7b7;border:1px solid rgba(16,185,129,0.35);">RESOLVED</span>`;
+          : `<span class="wt-pill" style="${window._sevStyle('OK')}">RESOLVED</span>`;
         const firstIst = window._fmtIstParts(it.first_seen_utc || '').full;
         const lastIst = window._fmtIstParts(it.last_seen_utc || '').full;
         const resIst = it.resolved_at_utc ? window._fmtIstParts(it.resolved_at_utc).full : 'Active';
-        return `<div style="padding:8px 10px;margin-bottom:6px;border-radius:6px;background:${isOpen ? 'rgba(127,29,29,0.18)' : 'rgba(15,23,42,0.65)'};border:1px solid ${isOpen ? 'rgba(248,113,113,0.35)' : '#1e293b'};">
+        return `<div style="padding:8px 10px;margin-bottom:6px;border-radius:6px;background:${isOpen ? 'var(--red2)' : 'var(--bg3)'};border:1px solid ${isOpen ? 'rgba(244,63,94,0.35)' : 'var(--border)'};">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:4px;">
-            <div>${stBadge} <code style="margin-left:6px;color:#38bdf8;">${window._esc(it.issue_key || '')}</code></div>
-            <span style="font-size:11px;color:#94a3b8;">Seen ${window._esc(it.occurrences || 1)}x &bull; First: ${window._esc(firstIst)} &bull; ${isOpen ? `Last: ${window._esc(lastIst)}` : `Resolved: <b style="color:#6ee7b7;">${window._esc(resIst)}</b>`}</span>
+            <div>${stBadge} <code style="margin-left:6px;color:var(--cyan);">${window._esc(it.issue_key || '')}</code></div>
+            <span style="font-size:11px;color:var(--text3);">Seen ${window._esc(it.occurrences || 1)}x &bull; First: ${window._esc(firstIst)} &bull; ${isOpen ? `Last: ${window._esc(lastIst)}` : `Resolved: <b style="color:var(--green);">${window._esc(resIst)}</b>`}</span>
           </div>
-          <div style="font-size:12px;color:#e2e8f0;">${window._esc(it.message || '')}</div>
+          <div style="font-size:12px;color:var(--text);">${window._esc(it.message || '')}</div>
         </div>`;
-      }).join('') : '<div style="color:#94a3b8;">No tracked issues match the current status/severity filter.</div>'}
+      }).join('') : '<div style="color:var(--text3);">No tracked issues match the current status/severity filter.</div>'}
     </div>
   </details>`;
 
@@ -4995,7 +5260,7 @@ window.renderWatchtowerTree = function() {
         <div><span class="wt-caret">&#9654;</span><b>&#128300; Live Post-Trade Forensic Autopsy &amp; Alt-Data Moat</b></div>
         <div style="display:flex;gap:8px;align-items:center;">
           <span class="wt-pill" style="${window._sevStyle(dom)}">FAILURE MODE: ${window._esc(dom)}</span>
-          <span class="wt-pill" style="background:#1e293b;color:#38bdf8;">${window._esc(res.total_trials || 0)} TRIALS</span>
+          <span class="wt-pill" style="background:var(--bg3);color:var(--cyan);border:1px solid var(--border2);">${window._esc(res.total_trials || 0)} TRIALS</span>
         </div>
       </summary>
       <div class="wt-body">
@@ -5003,25 +5268,25 @@ window.renderWatchtowerTree = function() {
           ${(catFilter === 'ALL' || catFilter === 'AUTOPSY') ? `
           <details open>
             <summary>
-              <div><span class="wt-caret">&#9654;</span><b>4. Post-Trade Forensic Autopsy (Read-Only)</b> &mdash; <span style="color:#94a3b8;">${window._esc(aSum.headline || 'Awaiting run')}</span></div>
-              <span class="wt-pill" style="background:#0f172a;color:#94a3b8;">${window._esc(aSum.engine || 'n/a')}</span>
+              <div><span class="wt-caret">&#9654;</span><b>4. Post-Trade Forensic Autopsy (Read-Only)</b> &mdash; <span style="color:var(--text3);">${window._esc(aSum.headline || 'Awaiting run')}</span></div>
+              <span class="wt-pill" style="background:var(--bg2);color:var(--text2);border:1px solid var(--border);">${window._esc(aSum.engine || 'n/a')}</span>
             </summary>
             <div class="wt-body">
               <div style="margin-bottom:6px;"><b>Buckets:</b> <code>${window._esc(bCounts)}</code></div>
-              ${aTrades.length ? aTrades.map(t => `<div style="padding:4px 0;border-top:1px solid #1e293b;"><code>${window._esc(t.intent_id)}</code> &bull; <b>${window._esc(t.instrument_id)}</b> (${window._esc(t.side)}) &rarr; <b>${window._esc(t.root_cause)}</b> <span style="color:#94a3b8;">&mdash; ${window._esc(t.note || '')}</span></div>`).join('') : '<div>No closed trades logged yet.</div>'}
-              ${aSum.research_recommendation ? `<div style="margin-top:8px;color:#38bdf8;"><b>Offline Research Next:</b> ${window._esc(aSum.research_recommendation)}</div>` : ''}
+              ${aTrades.length ? aTrades.map(t => `<div style="padding:4px 0;border-top:1px solid var(--border);"><code>${window._esc(t.intent_id)}</code> &bull; <b>${window._esc(t.instrument_id)}</b> (${window._esc(t.side)}) &rarr; <b>${window._esc(t.root_cause)}</b> <span style="color:var(--text3);">&mdash; ${window._esc(t.note || '')}</span></div>`).join('') : '<div>No closed trades logged yet.</div>'}
+              ${aSum.research_recommendation ? `<div style="margin-top:8px;color:var(--cyan);"><b>Offline Research Next:</b> ${window._esc(aSum.research_recommendation)}</div>` : ''}
             </div>
           </details>` : ''}
 
           ${(catFilter === 'ALL' || catFilter === 'RESEARCH') ? `
           <details open>
             <summary>
-              <div><span class="wt-caret">&#9654;</span><b>5. Alt-Data Moat &amp; Evolutionary Trial Registry</b> &mdash; <span style="color:#94a3b8;">BTC DVOL: ${window._esc(altCtx.btc_dvol ?? 'synced')} | ETH DVOL: ${window._esc(altCtx.eth_dvol ?? 'synced')}</span></div>
-              <span class="wt-pill" style="background:#0f172a;color:#38bdf8;">${(res.features || []).length} FEATURES</span>
+              <div><span class="wt-caret">&#9654;</span><b>5. Alt-Data Moat &amp; Evolutionary Trial Registry</b> &mdash; <span style="color:var(--text3);">BTC DVOL: ${window._esc(altCtx.btc_dvol ?? 'synced')} | ETH DVOL: ${window._esc(altCtx.eth_dvol ?? 'synced')}</span></div>
+              <span class="wt-pill" style="background:var(--bg2);color:var(--cyan);border:1px solid var(--border);">${(res.features || []).length} FEATURES</span>
             </summary>
             <div class="wt-body">
               <div style="margin-bottom:6px;"><b>Latest Snapshot:</b> <code>${window._esc(altCtx.snapshot_file || (res.alt_data_archive || {}).latest_snapshot || 'pending')}</code> &nbsp;|&nbsp; <b>Features:</b> <code>${window._esc(feats)}</code></div>
-              ${trials.length ? trials.slice().reverse().map(tr => `<div style="padding:4px 0;border-top:1px solid #1e293b;"><code>${window._esc(tr.trial_id)}</code> &bull; <b>${window._esc(tr.status)}</b>: ${window._esc(tr.hypothesis || '')}</div>`).join('') : '<div>No offline trials logged yet.</div>'}
+              ${trials.length ? trials.slice().reverse().map(tr => `<div style="padding:4px 0;border-top:1px solid var(--border);"><code>${window._esc(tr.trial_id)}</code> &bull; <b>${window._esc(tr.status)}</b>: ${window._esc(tr.hypothesis || '')}</div>`).join('') : '<div>No offline trials logged yet.</div>'}
             </div>
           </details>` : ''}
         </div>
@@ -5030,7 +5295,7 @@ window.renderWatchtowerTree = function() {
   }
 
   if (!groups.size) {
-    html += `<div style="padding:24px;text-align:center;border:1px dashed #334155;border-radius:8px;color:#94a3b8;">No Watchtower runs match the selected filters.</div>`;
+    html += `<div style="padding:24px;text-align:center;border:1px dashed var(--border2);border-radius:8px;color:var(--text3);">No Watchtower runs match the selected filters.</div>`;
     root.innerHTML = html;
     return;
   }
@@ -5040,12 +5305,12 @@ window.renderWatchtowerTree = function() {
     const openDayRuns = dayRuns.filter(x => evaluateRunStatus(x) === 'OPEN').length;
     const resolvedDayRuns = dayRuns.length - openDayRuns;
     const dayBadge = openDayRuns > 0
-      ? `<span class="wt-pill" style="${window._sevStyle('CRITICAL')}">${openDayRuns} OPEN</span>${resolvedDayRuns > 0 ? `<span class="wt-pill" style="background:rgba(16,185,129,0.16);color:#6ee7b7;border:1px solid rgba(16,185,129,0.35);margin-left:6px;">${resolvedDayRuns} RESOLVED</span>` : ''}`
-      : `<span class="wt-pill" style="background:rgba(16,185,129,0.16);color:#6ee7b7;border:1px solid rgba(16,185,129,0.35);">ALL RESOLVED (${dayRuns.length})</span>`;
+      ? `<span class="wt-pill" style="${window._sevStyle('CRITICAL')}">${openDayRuns} OPEN</span>${resolvedDayRuns > 0 ? `<span class="wt-pill" style="${window._sevStyle('OK')}margin-left:6px;">${resolvedDayRuns} RESOLVED</span>` : ''}`
+      : `<span class="wt-pill" style="${window._sevStyle('OK')}">ALL RESOLVED (${dayRuns.length})</span>`;
 
     html += `<details ${dateIdx === 0 ? 'open' : ''}>
       <summary>
-        <div><span class="wt-caret">&#9654;</span><b>&#128197; ${window._esc(dateKey)} (IST)</b> &mdash; <span style="color:#94a3b8;">${dayRuns.length} Watchtower scan${dayRuns.length === 1 ? '' : 's'}</span></div>
+        <div><span class="wt-caret">&#9654;</span><b>&#128197; ${window._esc(dateKey)} (IST)</b> &mdash; <span style="color:var(--text3);">${dayRuns.length} Watchtower scan${dayRuns.length === 1 ? '' : 's'}</span></div>
         <div>${dayBadge}</div>
       </summary>
       <div class="wt-body">
@@ -5056,8 +5321,8 @@ window.renderWatchtowerTree = function() {
       const sev = String(run.severity || 'OK').toUpperCase();
       const runSt = evaluateRunStatus(run);
       const runStBadge = runSt === 'RESOLVED'
-        ? `<span class="wt-pill" style="background:rgba(16,185,129,0.16);color:#6ee7b7;border:1px solid rgba(16,185,129,0.35);">RESOLVED</span>`
-        : `<span class="wt-pill" style="background:rgba(239,68,68,0.2);color:#fca5a5;border:1px solid rgba(248,113,113,0.45);">OPEN</span>`;
+        ? `<span class="wt-pill" style="${window._sevStyle('OK')}">RESOLVED</span>`
+        : `<span class="wt-pill" style="${window._sevStyle('CRITICAL')}">OPEN</span>`;
       const issues = Array.isArray(run.issues) ? run.issues : [];
       const l = run.agent_a_ledger || {};
       const w = run.agent_b_workflows || {};
@@ -5074,25 +5339,25 @@ window.renderWatchtowerTree = function() {
             ${runStBadge}
             <span class="wt-pill" style="${window._sevStyle(sev)}">${window._esc(sev)}</span>
             <b>${window._esc(full)}</b>
-            <span style="color:#94a3b8;">&mdash; ${window._esc((run.summary || '').slice(0, 110))}${(run.summary || '').length > 110 ? '...' : ''}</span>
+            <span style="color:var(--text3);">&mdash; ${window._esc((run.summary || '').slice(0, 110))}${(run.summary || '').length > 110 ? '...' : ''}</span>
           </div>
-          <span style="font-size:11px;color:#64748b;">${issues.length} issue${issues.length === 1 ? '' : 's'} &bull; ${window._esc(run.judge_mode || '')}</span>
+          <span style="font-size:11px;color:var(--text3);">${issues.length} issue${issues.length === 1 ? '' : 's'} &bull; ${window._esc(run.judge_mode || '')}</span>
         </summary>
         <div class="wt-body">
           <div style="margin-bottom:8px;line-height:1.5;">
             <div><b>&#129504; AI Synthesis:</b> ${window._esc(run.summary || 'None')}</div>
-            <div style="margin-top:4px;"><b>&#127919; Recommended Action:</b> <code style="color:#38bdf8;">${window._esc(run.recommended_action || 'None required.')}</code></div>
+            <div style="margin-top:4px;"><b>&#127919; Recommended Action:</b> <code style="color:var(--cyan);">${window._esc(run.recommended_action || 'None required.')}</code></div>
           </div>
 
-          ${issues.length ? `<div style="margin-bottom:10px;padding:8px 10px;border-radius:6px;background:${runSt === 'RESOLVED' ? 'rgba(16,185,129,0.08)' : 'rgba(127,29,29,0.22)'};border:1px solid ${runSt === 'RESOLVED' ? 'rgba(16,185,129,0.25)' : 'rgba(248,113,113,0.3)'};">
-            <div style="font-weight:700;color:${runSt === 'RESOLVED' ? '#6ee7b7' : '#fca5a5'};margin-bottom:4px;">Flagged Issues (${issues.length}):</div>
+          ${issues.length ? `<div style="margin-bottom:10px;padding:8px 10px;border-radius:6px;background:${runSt === 'RESOLVED' ? 'var(--green2)' : 'var(--red2)'};border:1px solid ${runSt === 'RESOLVED' ? 'rgba(16,185,129,0.28)' : 'rgba(244,63,94,0.32)'};">
+            <div style="font-weight:700;color:${runSt === 'RESOLVED' ? 'var(--green)' : 'var(--red)'};margin-bottom:4px;">Flagged Issues (${issues.length}):</div>
             <ul style="margin:0;padding-left:18px;line-height:1.65;">${issues.map((iss, iIdx) => {
               const sList = Array.isArray(run.structured_issues) ? run.structured_issues : [];
               const tracked = resolveIssueEntry(iss, sList[iIdx]);
               const isResolved = tracked ? isIssueHistoricalForRun(tracked, Date.parse(run.timestamp_utc || '') || 0) : (runSt === 'RESOLVED');
               const badge = isResolved
-                ? '<span class="wt-pill" style="background:rgba(16,185,129,0.16);color:#6ee7b7;border:1px solid rgba(16,185,129,0.35);margin-right:6px;">RESOLVED</span>'
-                : '<span class="wt-pill" style="background:rgba(239,68,68,0.2);color:#fca5a5;border:1px solid rgba(248,113,113,0.45);margin-right:6px;">OPEN</span>';
+                ? `<span class="wt-pill" style="${window._sevStyle('OK')}margin-right:6px;">RESOLVED</span>`
+                : `<span class="wt-pill" style="${window._sevStyle('CRITICAL')}margin-right:6px;">OPEN</span>`;
               return `<li>${badge}${window._esc(iss)}</li>`;
             }).join('')}</ul>
           </div>` : ''}
@@ -5102,7 +5367,7 @@ window.renderWatchtowerTree = function() {
             <details ${unprotList.length || (l.admission_gate_blocking_intents > 0) || (l.flat_unexplained_count > 0) ? 'open' : ''}>
               <summary>
                 <div><span class="wt-caret">&#9654;</span><b>1. X01 Ledger &amp; Risk Gate</b></div>
-                <span style="color:#94a3b8;">Blocks: ${l.admission_gate_blocking_intents ?? 0} | Unprotected: ${l.unprotected_open_entries ?? 0} | Unexplained: ${l.flat_unexplained_count ?? 0}</span>
+                <span style="color:var(--text3);">Blocks: ${l.admission_gate_blocking_intents ?? 0} | Unprotected: ${l.unprotected_open_entries ?? 0} | Unexplained: ${l.flat_unexplained_count ?? 0}</span>
               </summary>
               <div class="wt-body">
                 <div>24h Intents Updated: <code>${l.intents_updated_24h ?? 0}</code> &nbsp;|&nbsp; Hours Since Last Update: <code>${l.hours_since_last_intent_update ?? 'n/a'}</code></div>
@@ -5114,15 +5379,15 @@ window.renderWatchtowerTree = function() {
             <details>
               <summary>
                 <div><span class="wt-caret">&#9654;</span><b>2. Pipelines &amp; Alt-Data Moat</b></div>
-                <span style="color:#94a3b8;">Archive: ${window._esc(arch.latest_snapshot || 'none')} | Workflows tracked: ${wfNames.length}</span>
+                <span style="color:var(--text3);">Archive: ${window._esc(arch.latest_snapshot || 'none')} | Workflows tracked: ${wfNames.length}</span>
               </summary>
               <div class="wt-body">
                 <div style="margin-bottom:6px;"><b>Daily Archive:</b> <code>${window._esc(arch.latest_snapshot || 'none')}</code> (today_present=<code>${window._esc(arch.today_present)}</code>, total=<code>${window._esc(arch.total_snapshots ?? 0)}</code>)</div>
                 ${wfNames.length ? wfNames.map(name => {
                   const info = wfRuns[name] || {};
                   const conc = info.conclusion || info.status || 'unknown';
-                  const col = conc === 'failure' ? '#fca5a5' : (conc === 'success' ? '#6ee7b7' : '#fcd34d');
-                  return `<div style="padding:2px 0;">&bull; <span style="color:${col};font-weight:700;">[${window._esc(conc.toUpperCase())}]</span> ${window._esc(name)} <span style="color:#64748b;">(run #${window._esc(info.run_number ?? '?')}, ${window._esc(info.created_at || '')})</span></div>`;
+                  const col = conc === 'failure' ? 'var(--red)' : (conc === 'success' ? 'var(--green)' : 'var(--amber)');
+                  return `<div style="padding:2px 0;">&bull; <span style="color:${col};font-weight:700;">[${window._esc(conc.toUpperCase())}]</span> ${window._esc(name)} <span style="color:var(--text3);">(run #${window._esc(info.run_number ?? '?')}, ${window._esc(info.created_at || '')})</span></div>`;
                 }).join('') : '<div>No GitHub workflow breakdown attached.</div>'}
               </div>
             </details>` : ''}
@@ -5131,11 +5396,11 @@ window.renderWatchtowerTree = function() {
             <details>
               <summary>
                 <div><span class="wt-caret">&#9654;</span><b>3. Render Dashboard Health</b></div>
-                <span style="color:#94a3b8;">HTTP ${window._esc(rnd.http_status ?? 'N/A')}</span>
+                <span style="color:var(--text3);">HTTP ${window._esc(rnd.http_status ?? 'N/A')}</span>
               </summary>
               <div class="wt-body">
                 <div>Endpoint: <code>${window._esc(rnd.url || '/health')}</code> &nbsp;|&nbsp; Status: <code>HTTP ${window._esc(rnd.http_status ?? 'N/A')}</code></div>
-                <div style="margin-top:4px;color:#94a3b8;">Snippet: <code>${window._esc(rnd.snippet || '')}</code></div>
+                <div style="margin-top:4px;color:var(--text3);">Snippet: <code>${window._esc(rnd.snippet || '')}</code></div>
               </div>
             </details>` : ''}
           </div>
@@ -5194,6 +5459,7 @@ document.addEventListener('DOMContentLoaded', () => { window.loadAiIntelligenceP
 
 <script>
 window._quantState = { source: 'NEON', liveData: null, gateChart: null };
+let lastGateBars = [];
 
 window.setQuantSource = function(src) {
   window._quantState.source = src;
@@ -5201,11 +5467,11 @@ window.setQuantSource = function(src) {
   const bL = document.getElementById('qsrc-legacy');
   if (bN && bL) {
     if (src === 'NEON') {
-      bN.style.cssText = 'cursor:pointer;padding:5px 12px;border-radius:6px;font-size:12px;font-weight:700;border:1px solid #10b981;background:#064e3b;color:#6ee7b7;';
-      bL.style.cssText = 'cursor:pointer;padding:5px 12px;border-radius:6px;font-size:12px;font-weight:600;border:1px solid #334155;background:#0f172a;color:#94a3b8;';
+      bN.className = 'qsrc-btn active-neon';
+      bL.className = 'qsrc-btn';
     } else {
-      bL.style.cssText = 'cursor:pointer;padding:5px 12px;border-radius:6px;font-size:12px;font-weight:700;border:1px solid #38bdf8;background:#0c4a6e;color:#bae6fd;';
-      bN.style.cssText = 'cursor:pointer;padding:5px 12px;border-radius:6px;font-size:12px;font-weight:600;border:1px solid #334155;background:#0f172a;color:#94a3b8;';
+      bL.className = 'qsrc-btn active-legacy';
+      bN.className = 'qsrc-btn';
     }
   }
   window.applyQuantSlider();
@@ -5216,6 +5482,11 @@ window.renderF09GateChart = function(bars) {
   if (!ctx || typeof Chart === 'undefined') return;
   if (window._quantState.gateChart) window._quantState.gateChart.destroy();
   const list = bars || [];
+  lastGateBars = list;
+  const isLight = document.body.classList.contains('light-theme');
+  const tickCol = isLight ? '#475569' : '#94a3b8';
+  const gridCol = isLight ? 'rgba(15,23,42,0.07)' : 'rgba(255,255,255,0.05)';
+  const legCol = isLight ? '#0f172a' : '#cbd5e1';
   window._quantState.gateChart = new Chart(ctx, {
     type: 'bar',
     data: {
@@ -5230,10 +5501,10 @@ window.renderF09GateChart = function(bars) {
       responsive: true,
       maintainAspectRatio: false,
       scales: {
-        x: { stacked: true, ticks: { color: '#94a3b8', font: { size: 10 }, maxTicksLimit: 10 }, grid: { color: 'rgba(255,255,255,0.05)' } },
-        y: { stacked: true, ticks: { color: '#94a3b8', font: { size: 11 } }, grid: { color: 'rgba(255,255,255,0.05)' } }
+        x: { stacked: true, ticks: { color: tickCol, font: { size: 10 }, maxTicksLimit: 10 }, grid: { color: gridCol } },
+        y: { stacked: true, ticks: { color: tickCol, font: { size: 11 } }, grid: { color: gridCol } }
       },
-      plugins: { legend: { labels: { color: '#cbd5e1', font: { size: 11 } } } }
+      plugins: { legend: { labels: { color: legCol, font: { size: 11 } } } }
     }
   });
 };

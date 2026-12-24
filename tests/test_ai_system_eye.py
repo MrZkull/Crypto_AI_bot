@@ -169,3 +169,76 @@ def test_watchtower_agent_b_c_d_judge_lifecycle_and_telegram(monkeypatch, tmp_pa
     html_msg = eye.format_telegram_html({"verdict": verdict, "telemetry": bundle})
     assert "EYE OF THE PROJECT" in html_msg
     assert "CRITICAL" in html_msg
+
+
+def test_neon_consumption_v2_org_and_fallback_plus_no_self_loop(monkeypatch):
+    calls = []
+
+    def _fake_http(url, headers=None, payload=None, timeout=15.0):
+        calls.append(url)
+        if "users/me/organizations" in url:
+            return 200, {"organizations": [{"id": "org-123"}]}
+        if "consumption_history/v2/projects" in url:
+            assert "org_id=org-123" in url
+            assert "compute_unit_seconds" in url
+            return 200, {
+                "projects": [
+                    {
+                        "project_id": "proj-v2",
+                        "periods": [
+                            {
+                                "consumption": [
+                                    {
+                                        "metrics": [
+                                            {"metric_name": "compute_unit_seconds", "value": 10 * 3600},
+                                            {"metric_name": "public_network_transfer_bytes", "value": 500_000_000},
+                                        ]
+                                    }
+                                ]
+                            }
+                        ],
+                    }
+                ]
+            }
+        if "/health" in url:
+            return 200, {"status": "ok", "open_watchtower_incidents": 2}
+        if "generativelanguage.googleapis.com" in url:
+            return 200, {
+                "candidates": [{
+                    "content": {
+                        "parts": [{
+                            "text": json.dumps({
+                                "severity": "CRITICAL",
+                                "summary": "Neon HTTP 400 + open watchtower incidents count is 2.",
+                                "issues": ["Open watchtower incidents count is 2 on Render snippet."],
+                                "recommended_action": "Check Render.",
+                            })
+                        }]
+                    }
+                }]
+            }
+        return 400, {"message": "bad request"}
+
+    monkeypatch.setattr(eye, "_http_json", _fake_http)
+    res_v2 = eye.collect_neon_consumption(api_key="neon_k", project_ids=["proj-v2"])
+    assert res_v2["status"] == "OK"
+    assert res_v2["projects"][0]["compute_cu_hours"] == 10.0
+    assert res_v2["projects"][0]["transfer_gb"] == 0.5
+
+    # Render probe strips self-referential open_watchtower_incidents
+    c_probe = eye.agent_c_render_health_probe("https://example.invalid/health")
+    assert "open_watchtower_incidents" not in c_probe["snippet"]
+
+    # Gemini cannot fabricate CRITICAL from OK/WARN deterministic state
+    verdict = eye.gemini_judge(
+        {
+            "timestamp_utc": "2026-12-24T12:00:00+00:00",
+            "agent_a_ledger": {"status": "OK"},
+            "agent_b_workflows": {"latest_workflow_runs": {}},
+            "agent_c_render": c_probe,
+            "agent_d_neon_quota": res_v2,
+        },
+        api_key="gem_k",
+    )
+    assert verdict["severity"] == "OK"
+    assert all("open watchtower incidents" not in i.lower() for i in verdict["issues"])

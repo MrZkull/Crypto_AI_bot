@@ -452,6 +452,10 @@ def update_shadow_book(
             max_catchup_bars=max_cbars,
             max_catchup_drift_atr=max_catr,
         )
+        reason_counts: dict[str, int] = {}
+        for _d in _diags:
+            rc = str(_d.get("reason_code") or "UNKNOWN")
+            reason_counts[rc] = reason_counts.get(rc, 0) + 1
         open_syms = {str(p["symbol"]) for p in kept_open}
         used_heat = sum(float(p["weight"]) * risk_frac for p in kept_open)
         for cand in cands:
@@ -541,6 +545,9 @@ def update_shadow_book(
             "open_after": len(open_syms),
             "opened_this_cycle": opened_this_cycle,
             "closed_this_cycle": closed_this_cycle,
+            "symbols_evaluated": len(_diags),
+            "candidates_found": len(cands),
+            "reason_counts": reason_counts,
         }
     return variant_reports
 

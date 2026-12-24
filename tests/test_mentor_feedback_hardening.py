@@ -651,5 +651,146 @@ def test_deribit_maintenance_banner_auto_detect_and_clear(monkeypatch):
     assert res_o["maintenance"] is False
 
 
+def test_open_trades_history_sync_and_light_mode_invariants(monkeypatch):
+    html = (ROOT / "dashboard_static" / "index.html").read_text(encoding="utf-8")
+    # Ensure buildTradeProgress does not reference undefined `fmt`
+    bp_start = html.index("function buildTradeProgress(")
+    bp_end = html.index("const effectiveTp =", bp_start)
+    bp_trail = html[bp_start:bp_end]
+    assert "fmt(" not in bp_trail
+    assert "fmtPx(" in bp_trail
+    # History selected-lane indicator + Open Trades KPI updater + Light Theme overrides
+    assert 'id="historyLaneTitle"' in html
+    assert "ot-count" in html and "getElementById('ot-count')" in html
+    assert "body.light-theme .tab-guide-box" in html
+    assert "body.light-theme .wt-sev-crit" in html
+
+    # Verify _query_all_lanes_readonly moves an intent to history when latest F09 cycle proves 0 open positions
+    class _Cur:
+        def __init__(self, rows_seq):
+            self._seq = list(rows_seq)
+            self._cur = []
+
+        def execute(self, _sql, _params=None):
+            self._cur = self._seq.pop(0) if self._seq else []
+
+        def fetchall(self):
+            return list(self._cur)
+
+        def fetchone(self):
+            return self._cur[0] if self._cur else {}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+    class _Conn:
+        def __init__(self, seq):
+            self._seq = seq
+
+        def cursor(self):
+            return _Cur(self._seq)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+    import sys
+    import types
+    from datetime import datetime, timezone
+
+    cycle_ts = datetime(2026, 12, 24, 12, 6, 0, tzinfo=timezone.utc)
+    open_ts = datetime(2026, 12, 22, 8, 6, 0, tzinfo=timezone.utc).timestamp()
+    responses = [
+        # 1. f09_forward_cycles -> latest says 0 open_positions
+        [{
+            "cycle_id": "f09c_latest",
+            "account_id": "deribit_testnet_f09",
+            "spec_id": "F09_SWING_4H_DONCHIAN_TRAIL_EV_META",
+            "commit_sha": "0fc46677",
+            "mode": "LIVE-TESTNET",
+            "status": "COMPLETED",
+            "risk_equity_usdc": "8029.0",
+            "open_positions_count": 0,
+            "quarantined_locked_count": 0,
+            "executed_count": 0,
+            "trailing_edits_count": 0,
+            "is_pre_clock": False,
+            "payload_json": {"open_positions": [], "trailing_updates": []},
+            "created_at_utc": cycle_ts,
+        }],
+        # 2. order_intents (NEAR short still PROTECTED in intent row even though closed on exchange)
+        [{
+            "intent_id": "near-intent-1",
+            "client_order_id": "f09e_nearusdt_1797926400000_f09v1",
+            "instrument_id": "NEAR_USDC-PERPETUAL",
+            "side": "SELL",
+            "quantity": "40.1",
+            "filled_quantity": "40.1",
+            "average_fill_price": "2.0861",
+            "state": "FILLED",
+            "protection_state": "PROTECTED",
+            "payload_json": {},
+            "created_at": open_ts,
+            "updated_at": open_ts + 3600,
+        }],
+        [],  # 3. execution_exit_links
+        [],  # 4. execution_protection_links
+        [],  # 5. f09_funnel_shadow_book
+    ]
+    fake_psy = types.ModuleType("psycopg")
+    fake_psy.connect = lambda _dsn, **_kw: _Conn(responses)
+    fake_rows = types.ModuleType("psycopg.rows")
+    fake_rows.dict_row = object()
+    monkeypatch.setitem(sys.modules, "psycopg", fake_psy)
+    monkeypatch.setitem(sys.modules, "psycopg.rows", fake_rows)
+    monkeypatch.setenv("EXECUTION_LEDGER_READONLY_DSN", "postgresql://ro:pw@host/neondb")
+    monkeypatch.delenv("X01_NEON_DSN", raising=False)
+    monkeypatch.delenv("F10_LEDGER_READER_DSN", raising=False)
+    monkeypatch.delenv("F10_NEON_DSN", raising=False)
+    monkeypatch.setattr(dashboard, "_fetch_f10_live_prices", lambda _syms: {})
+    monkeypatch.setattr("scripts.check_f09_gate_status.evaluate_all_gates_readonly", lambda: {"x01_summary": {}})
+
+    ov = dashboard._query_all_lanes_readonly()
+    f09_lane = ov["lanes"]["F09_LIVE_TESTNET"]
+    assert f09_lane["open_trades"] == []
+    assert len(f09_lane["history"]) == 1
+    assert f09_lane["history"][0]["symbol"] == "NEARUSDT"
+    assert "EXCHANGE_FLAT" in f09_lane["history"][0]["close_reason"]
+
+
+def test_api_model_health_uses_live_telemetry_not_hardcoded_100s(monkeypatch):
+    monkeypatch.setattr(dashboard, "_cached_f09_telemetry", lambda **_kw: {
+        "ok": True,
+        "official_cycles": 12,
+        "cycles": [{"quarantined_locked_count": 2}],
+        "decisions": [{"reason_code": "SKIP_NO_BREAKOUT"} for _ in range(10)] + [{"reason_code": "SKIP_YOUNG_COIN"} for _ in range(22)],
+    })
+    monkeypatch.setattr(dashboard, "_cached_a01_shadow", lambda **_kw: {
+        "ok": True,
+        "model_stats": [
+            {"model_key": "gemini_flash_lite", "parse_failure_pct": 0.0},
+            {"model_key": "gemini_flash", "parse_failure_pct": 61.5},
+        ],
+        "effective_clusters": 5,
+        "open_evals_count": 27,
+        "resolved_evals_count": 81,
+        "efficacy_blinded": True,
+    })
+    monkeypatch.setattr(dashboard, "_cached_lanes_overview", lambda **_kw: {"lanes": {}})
+    with dashboard.app.test_request_context("/api/model_health"):
+        resp = dashboard.api_model_health()
+        assert resp.status_code == 200
+        body = resp.get_json()
+        assert body["ok"] is True
+        assert "Rule-Based F09" in body["test_accuracy"]
+        assert body["calibration"]["labels"] == ["gemini_flash_lite", "gemini_flash"]
+        assert body["calibration"]["live"] == [100.0, 38.5]
+
+
 
 
