@@ -1070,6 +1070,22 @@ def execute_f09_testnet_cycle(
     )
     dec_by_inst = {d["instrument_name"]: d for d in symbol_decisions}
 
+    # 0. Reconcile unresolved intents (including missing stop children / flat escalation)
+    _reconcile_runtime_errors: list[dict[str, Any]] = []
+    _gw_rec = gateway or getattr(client, "execution_gateway", None) or getattr(client, "gateway", None)
+    if _gw_rec is not None and hasattr(_gw_rec, "reconcile_unresolved_intents"):
+        try:
+            _gw_rec.reconcile_unresolved_intents(client, lane="F09", dry_run=not allow_live_orders)
+        except Exception as _rec_exc:
+            print(
+                f"[WARN] F09 reconcile_unresolved_intents failed ({type(_rec_exc).__name__}): {_rec_exc}",
+                file=sys.stderr,
+            )
+            _reconcile_runtime_errors.append({
+                "error": f"reconcile_runtime:{type(_rec_exc).__name__}",
+                "detail": str(_rec_exc)[:200],
+            })
+
     # 1. Ratchet trailing stops on existing open positions BEFORE new entries
     trailing_updates = ratchet_open_position_stops(
         client=client,
@@ -1346,6 +1362,50 @@ def execute_f09_testnet_cycle(
         stop_px = float(client.round_price(sym, raw_stop))
         spread_info = client.get_order_book_spread(sym)
         spread_pct = Decimal(str(spread_info.get("spread_pct", 999.0)))
+        best_bid_val = spread_info.get("best_bid") if isinstance(spread_info, Mapping) else None
+        best_ask_val = spread_info.get("best_ask") if isinstance(spread_info, Mapping) else None
+        _book_empty = (
+            spread_pct >= Decimal("999")
+            or (isinstance(spread_info, Mapping) and "best_bid" in spread_info and float(best_bid_val or 0) <= 0)
+            or (isinstance(spread_info, Mapping) and "best_ask" in spread_info and float(best_ask_val or 0) <= 0)
+        )
+        if _book_empty:
+            if inst in dec_by_inst:
+                dec_by_inst[inst]["decision"] = "SKIP"
+                dec_by_inst[inst]["reason_code"] = "TESTNET_BOOK_EMPTY"
+                dec_by_inst[inst]["counterfactual_side"] = cand["side"]
+                dec_by_inst[inst]["testnet_spread_bps"] = None
+            planned.append({
+                "symbol": sym,
+                "side": cand["side"],
+                "entry_price": live_px,
+                "stop_price": stop_px,
+                "spread_bps": None,
+                "admitted": False,
+                "reasons": ["TESTNET_BOOK_EMPTY"],
+                "quantity": "0",
+                "notional_usdc": "0",
+            })
+            continue
+        if spread_pct >= Decimal("0.01"):
+            _wide_bps = round(float(spread_pct) * 10000.0, 2)
+            if inst in dec_by_inst:
+                dec_by_inst[inst]["decision"] = "SKIP"
+                dec_by_inst[inst]["reason_code"] = "TESTNET_WIDE_SPREAD"
+                dec_by_inst[inst]["counterfactual_side"] = cand["side"]
+                dec_by_inst[inst]["testnet_spread_bps"] = _wide_bps
+            planned.append({
+                "symbol": sym,
+                "side": cand["side"],
+                "entry_price": live_px,
+                "stop_price": stop_px,
+                "spread_bps": _wide_bps,
+                "admitted": False,
+                "reasons": ["TESTNET_WIDE_SPREAD"],
+                "quantity": "0",
+                "notional_usdc": "0",
+            })
+            continue
         atr_pct = Decimal(str(cand["atr"])) / Decimal(str(live_px))
         liq_px = Decimal(str(live_px)) * (Decimal("0.55") if cand["side"] == "BUY" else Decimal("1.45"))
         funding_getter = getattr(client, "get_funding_rate", None)
@@ -1555,7 +1615,7 @@ def execute_f09_testnet_cycle(
     _universe_version = f"deribit_usdc_{len(_u_syms)}_{_hashlib.sha256(','.join(_u_syms).encode()).hexdigest()[:8]}"
     _gw_diag = gateway or getattr(client, "execution_gateway", None) or getattr(client, "gateway", None)
     _rec_blocking = list(getattr(_gw_diag, "last_reconcile_still_blocking", []) or [])
-    _rec_skipped = list(getattr(_gw_diag, "last_reconcile_skipped_errors", []) or [])
+    _rec_skipped = list(getattr(_gw_diag, "last_reconcile_skipped_errors", []) or []) + _reconcile_runtime_errors
     _heat_cap_binding = any(
         isinstance(p, Mapping) and "OPEN_RISK_HEAT_CAP" in (p.get("reasons") or [])
         for p in planned
@@ -1754,16 +1814,22 @@ def main(argv: Optional[list[str]] = None) -> int:
         _shadow_entries_for_neon: list[dict[str, Any]] = []
         try:
             from scripts.run_f09_mainnet_shadow import build_shadow_record
+            _testnet_book_blockers = {"TESTNET_BOOK_EMPTY", "TESTNET_WIDE_SPREAD"}
+            _shadow_blockers = {"MISSED_ENTRY_WINDOW"} | _testnet_book_blockers
             shadow_cands = [
                 {
                     "symbol": d.get("symbol"),
                     "instrument_name": d.get("instrument_name"),
-                    "side": str(d.get("decision", "")).replace("SIGNAL_", ""),
+                    "side": (
+                        str(d.get("decision", "")).replace("SIGNAL_", "")
+                        if str(d.get("decision", "")).startswith("SIGNAL_")
+                        else str(d.get("counterfactual_side") or "")
+                    ),
                     "reference_price": d.get("mainnet_close") or 0.0,
-                    "stop_price": d.get("stop_price") or (d.get("donchian_low") if d.get("decision") == "SIGNAL_BUY" else d.get("donchian_high")) or 0.0,
+                    "stop_price": d.get("stop_price") or (d.get("donchian_low") if (str(d.get("decision", "")) == "SIGNAL_BUY" or d.get("counterfactual_side") == "BUY") else d.get("donchian_high")) or 0.0,
                 }
                 for d in symbol_decisions
-                if str(d.get("decision", "")).startswith("SIGNAL_")
+                if str(d.get("decision", "")).startswith("SIGNAL_") or str(d.get("reason_code", "")) in _testnet_book_blockers
             ]
             shadow_rec = build_shadow_record(
                 candidates=shadow_cands,
@@ -1780,13 +1846,13 @@ def main(argv: Optional[list[str]] = None) -> int:
             for d in symbol_decisions:
                 dec_s = str(d.get("decision") or "")
                 rc_s = str(d.get("reason_code") or "")
-                if dec_s.startswith("SIGNAL_") or rc_s == "MISSED_ENTRY_WINDOW":
+                if dec_s.startswith("SIGNAL_") or rc_s in _shadow_blockers:
                     side_s = dec_s.replace("SIGNAL_", "") if dec_s.startswith("SIGNAL_") else str(d.get("counterfactual_side") or "")
                     if side_s in {"BUY", "SELL"}:
                         _shadow_entries_for_neon.append({
                             "symbol": d.get("symbol"),
                             "side": side_s,
-                            "post_signal_blocker": rc_s if rc_s == "MISSED_ENTRY_WINDOW" else default_blocker,
+                            "post_signal_blocker": rc_s if rc_s in _shadow_blockers else default_blocker,
                             "entry_assumption": "NEXT_BAR_OPEN",
                             "gate_e_label": "SHADOW_ELIGIBLE_NOT_EXECUTED",
                             "mainnet_close": d.get("mainnet_close"),

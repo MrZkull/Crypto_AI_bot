@@ -60,7 +60,7 @@ def _make_1d_bars(n_days: int = 120, *, start_px: float = 100.0, breakout_last: 
 
 
 def test_f10_exec_code_hash_unchanged_from_f09_contract() -> None:
-    assert compute_exec_code_hash(".") == "44c9bf2f7a01672118c7187da8fa93a1add6c2bc917a2e629e9b1b1c4f423f2d"
+    assert compute_exec_code_hash(".") == "c576583b5376eb868d22b13d3b45fac7e6c29524a78cf1f327538ac24d708dd8"
 
 
 def test_resample_closed_4h_to_1d_requires_six_complete_closed_bars() -> None:
