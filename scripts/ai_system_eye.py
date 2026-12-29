@@ -337,17 +337,121 @@ def agent_a_ledger_auditor(dsn: str) -> dict[str, Any]:
                     parity_results["x01"] = {"ok": False, "status": "SCHEMA_CHECK_ERROR", "error": type(_sp_exc).__name__}
 
                 f09_ro_dsn = (os.getenv("EXECUTION_LEDGER_READONLY_DSN") or os.getenv("EXECUTION_LEDGER_DSN") or "").strip().strip("'").strip('"')
+                f09_recent: list[dict[str, Any]] = []
+                f09_open_vs_flat: list[dict[str, Any]] = []
+
+                def _audit_f09_on_conn(_f09_conn: Any) -> None:
+                    nonlocal f09_recent, f09_open_vs_flat
+                    with _f09_conn.cursor() as _f09_cur:
+                        # B3: F09 cron delay telemetry (cycle_start_utc - bar_close_utc)
+                        try:
+                            _f09_cur.execute(
+                                """
+                                SELECT cycle_id, bar_timestamp_ms, spec_id, commit_sha, created_at_utc
+                                FROM f09_forward_cycles
+                                WHERE bar_timestamp_ms IS NOT NULL
+                                ORDER BY created_at_utc DESC
+                                LIMIT 42
+                                """
+                            )
+                            f09_recent = [dict(r) for r in _f09_cur.fetchall()]
+                            delays: list[float] = []
+                            for r in f09_recent:
+                                bts = int(r["bar_timestamp_ms"])
+                                ts_dt = r.get("created_at_utc")
+                                if ts_dt is not None:
+                                    bar_close_s = (bts + 14_400_000) / 1000.0
+                                    diff_m = (ts_dt.astimezone(timezone.utc).timestamp() - bar_close_s) / 60.0
+                                    if -5.0 <= diff_m <= 720.0:
+                                        delays.append(max(0.0, diff_m))
+                            delays.sort()
+                            if delays:
+                                p50_m = delays[int(0.5 * (len(delays) - 1))]
+                                p90_m = delays[int(0.9 * (len(delays) - 1))]
+                                findings["f09_cron_delay"] = {
+                                    "n": len(delays),
+                                    "p50_delay_min": round(p50_m, 2),
+                                    "p90_delay_min": round(p90_m, 2),
+                                    "max_delay_min": round(delays[-1], 2),
+                                    "p90_alert": p90_m > 10.0,
+                                }
+                            else:
+                                findings["f09_cron_delay"] = {"n": 0, "p90_alert": False}
+                        except Exception as _cd_exc:
+                            findings["f09_cron_delay"] = {"n": 0, "p90_alert": False, "error": type(_cd_exc).__name__}
+
+                        # Check F09 ledger-open intents vs exchange-flat snapshots across >=2 consecutive cycles
+                        try:
+                            _f09_cur.execute(
+                                """
+                                SELECT cycle_id, open_positions_count, payload_json, created_at_utc
+                                FROM f09_forward_cycles
+                                ORDER BY created_at_utc DESC
+                                LIMIT 4
+                                """
+                            )
+                            recent_cyc_rows = [dict(r) for r in _f09_cur.fetchall()]
+                            if len(recent_cyc_rows) >= 2:
+                                flat_cycles = []
+                                for rc in recent_cyc_rows[:2]:
+                                    pj = rc.get("payload_json") or {}
+                                    if isinstance(pj, str):
+                                        try:
+                                            pj = json.loads(pj)
+                                        except Exception:
+                                            pj = {}
+                                    open_pos = pj.get("open_positions") or []
+                                    open_insts = {str(p.get("instrument_name") or "") for p in open_pos if isinstance(p, dict)}
+                                    ts_dt = rc.get("created_at_utc")
+                                    flat_cycles.append((ts_dt, int(rc.get("open_positions_count") or 0), open_insts))
+                                _f09_cur.execute(
+                                    """
+                                    SELECT intent_id, client_order_id, instrument_id, side, filled_quantity, protection_state, created_at
+                                    FROM order_intents
+                                    WHERE account_id = 'deribit_testnet_f09'
+                                      AND reduce_only = FALSE
+                                      AND CAST(filled_quantity AS NUMERIC) > 0
+                                      AND protection_state NOT IN ('FLAT_VERIFIED', 'FLAT_UNEXPLAINED')
+                                    LIMIT 20
+                                    """
+                                )
+                                for oi in _f09_cur.fetchall():
+                                    oi_inst = str(oi.get("instrument_id") or "")
+                                    oi_ts = float(oi.get("created_at") or 0.0)
+                                    consecutive_flat = 0
+                                    for ts_dt, op_cnt, op_insts in flat_cycles:
+                                        cyc_ts = ts_dt.astimezone(timezone.utc).timestamp() if isinstance(ts_dt, datetime) else 0.0
+                                        if cyc_ts > oi_ts + 60.0 and (op_cnt == 0 or oi_inst not in op_insts):
+                                            consecutive_flat += 1
+                                    if consecutive_flat >= 2:
+                                        f09_open_vs_flat.append({
+                                            "intent_id": str(oi.get("intent_id") or "")[:12],
+                                            "client_order_id": str(oi.get("client_order_id") or ""),
+                                            "instrument_id": oi_inst,
+                                            "protection_state": str(oi.get("protection_state") or ""),
+                                            "consecutive_flat_cycles": consecutive_flat,
+                                        })
+                        except Exception as _ovf_exc:
+                            findings["f09_open_vs_exchange_flat_error"] = type(_ovf_exc).__name__
+
                 if f09_ro_dsn and f09_ro_dsn != clean_dsn:
                     try:
                         with psycopg.connect(f09_ro_dsn, row_factory=dict_row, connect_timeout=10) as f09_conn:
                             f09_conn.read_only = True
                             parity_results["f09"] = check_schema_parity_readonly(f09_conn, lane="f09")
                             parity_hb["f09_ran"] = True
+                            _audit_f09_on_conn(f09_conn)
                     except Exception as _f09_exc:
                         parity_results["f09"] = {"ok": False, "status": "SCHEMA_CHECK_ERROR", "error": type(_f09_exc).__name__}
-                elif not f09_ro_dsn:
+                elif f09_ro_dsn == clean_dsn and f09_ro_dsn:
                     parity_results["f09"] = check_schema_parity_readonly(conn, lane="f09")
                     parity_hb["f09_ran"] = True
+                    _audit_f09_on_conn(conn)
+                else:
+                    # Fail visibly instead of silently auditing X01 DB as if it were F09.
+                    parity_results["f09"] = {"ok": False, "status": "MISSING_F09_DSN"}
+                    findings["f09_cron_delay"] = {"n": 0, "p90_alert": False, "error": "MISSING_F09_DSN"}
+                    findings["f09_open_vs_exchange_flat_error"] = "MISSING_F09_DSN"
 
                 f10_dsn = (os.getenv("F10_LEDGER_READER_DSN") or os.getenv("F10_NEON_DSN") or "").strip().strip("'").strip('"')
                 if f10_dsn:
@@ -393,109 +497,17 @@ def agent_a_ledger_auditor(dsn: str) -> dict[str, Any]:
                 }
                 findings["schema_parity_heartbeat"] = parity_hb
 
-                # B3: F09 cron delay telemetry (cycle_start_utc - bar_close_utc) + Part C hash drift check
-                try:
-                    cur.execute(
-                        """
-                        SELECT cycle_id, bar_timestamp_ms, spec_id, commit_sha, created_at_utc
-                        FROM f09_forward_cycles
-                        WHERE bar_timestamp_ms IS NOT NULL
-                        ORDER BY created_at_utc DESC
-                        LIMIT 42
-                        """
-                    )
-                    f09_recent = [dict(r) for r in cur.fetchall()]
-                    delays: list[float] = []
-                    for r in f09_recent:
-                        bts = int(r["bar_timestamp_ms"])
-                        ts_dt = r.get("created_at_utc")
-                        if ts_dt is not None:
-                            bar_close_s = (bts + 14_400_000) / 1000.0
-                            diff_m = (ts_dt.astimezone(timezone.utc).timestamp() - bar_close_s) / 60.0
-                            if -5.0 <= diff_m <= 720.0:
-                                delays.append(max(0.0, diff_m))
-                    delays.sort()
-                    if delays:
-                        p50_m = delays[int(0.5 * (len(delays) - 1))]
-                        p90_m = delays[int(0.9 * (len(delays) - 1))]
-                        findings["f09_cron_delay"] = {
-                            "n": len(delays),
-                            "p50_delay_min": round(p50_m, 2),
-                            "p90_delay_min": round(p90_m, 2),
-                            "max_delay_min": round(delays[-1], 2),
-                            "p90_alert": p90_m > 10.0,
-                        }
-                    else:
-                        findings["f09_cron_delay"] = {"n": 0, "p90_alert": False}
-
-                    # Hash-drift verification across pinned F09/F10/A01 specs
-                    hash_mismatches: list[str] = []
-                    if f09_recent and str(f09_recent[0].get("spec_id") or "") not in {"", "F09_SWING_4H_DONCHIAN_TRAIL_EV_META"}:
-                        hash_mismatches.append(f"f09_spec_id={f09_recent[0].get('spec_id')}")
-                    expected_f10_hash = "4c0d92f77c856946d20f0876b39f5a07b03462d9d22dc3ffd64acecee99bea92"
-                    if findings.get("f10_latest_spec_hash") and findings["f10_latest_spec_hash"] != expected_f10_hash:
-                        hash_mismatches.append(f"f10_spec_hash={findings['f10_latest_spec_hash']}")
-                    expected_a01_ph = "11adb747656ebff8d7d57c8c899626b37272d5b9be0c8a29b8450b3f9a605604"
-                    if findings.get("a01_latest_prompt_hash") and findings["a01_latest_prompt_hash"] != expected_a01_ph:
-                        hash_mismatches.append(f"a01_prompt_hash={findings['a01_latest_prompt_hash']}")
-                    findings["hash_drift"] = {"ok": len(hash_mismatches) == 0, "mismatches": hash_mismatches}
-                except Exception as _cd_exc:
-                    findings["f09_cron_delay"] = {"n": 0, "p90_alert": False, "error": type(_cd_exc).__name__}
-
-                # Check F09 ledger-open intents vs exchange-flat snapshots across >1 consecutive cycle
-                f09_open_vs_flat: list[dict[str, Any]] = []
-                try:
-                    cur.execute(
-                        """
-                        SELECT cycle_id, open_positions_count, payload_json, created_at_utc
-                        FROM f09_forward_cycles
-                        ORDER BY created_at_utc DESC
-                        LIMIT 4
-                        """
-                    )
-                    recent_cyc_rows = [dict(r) for r in cur.fetchall()]
-                    if len(recent_cyc_rows) >= 2:
-                        flat_cycles = []
-                        for rc in recent_cyc_rows[:2]:
-                            pj = rc.get("payload_json") or {}
-                            if isinstance(pj, str):
-                                try:
-                                    pj = json.loads(pj)
-                                except Exception:
-                                    pj = {}
-                            open_pos = pj.get("open_positions") or []
-                            open_insts = {str(p.get("instrument_name") or "") for p in open_pos if isinstance(p, dict)}
-                            ts_dt = rc.get("created_at_utc")
-                            flat_cycles.append((ts_dt, int(rc.get("open_positions_count") or 0), open_insts))
-                        cur.execute(
-                            """
-                            SELECT intent_id, client_order_id, instrument_id, side, filled_quantity, protection_state, created_at
-                            FROM order_intents
-                            WHERE account_id = 'deribit_testnet_f09'
-                              AND reduce_only = FALSE
-                              AND CAST(filled_quantity AS NUMERIC) > 0
-                              AND protection_state NOT IN ('FLAT_VERIFIED', 'FLAT_UNEXPLAINED')
-                            LIMIT 20
-                            """
-                        )
-                        for oi in cur.fetchall():
-                            oi_inst = str(oi.get("instrument_id") or "")
-                            oi_ts = float(oi.get("created_at") or 0.0)
-                            consecutive_flat = 0
-                            for ts_dt, op_cnt, op_insts in flat_cycles:
-                                cyc_ts = ts_dt.astimezone(timezone.utc).timestamp() if isinstance(ts_dt, datetime) else 0.0
-                                if cyc_ts > oi_ts + 60.0 and (op_cnt == 0 or oi_inst not in op_insts):
-                                    consecutive_flat += 1
-                            if consecutive_flat >= 2:
-                                f09_open_vs_flat.append({
-                                    "intent_id": str(oi.get("intent_id") or "")[:12],
-                                    "client_order_id": str(oi.get("client_order_id") or ""),
-                                    "instrument_id": oi_inst,
-                                    "protection_state": str(oi.get("protection_state") or ""),
-                                    "consecutive_flat_cycles": consecutive_flat,
-                                })
-                except Exception as _ovf_exc:
-                    findings["f09_open_vs_exchange_flat_error"] = type(_ovf_exc).__name__
+                # Hash-drift verification across pinned F09/F10/A01 specs (uses real F09 DB rows)
+                hash_mismatches: list[str] = []
+                if f09_recent and str(f09_recent[0].get("spec_id") or "") not in {"", "F09_SWING_4H_DONCHIAN_TRAIL_EV_META"}:
+                    hash_mismatches.append(f"f09_spec_id={f09_recent[0].get('spec_id')}")
+                expected_f10_hash = "4c0d92f77c856946d20f0876b39f5a07b03462d9d22dc3ffd64acecee99bea92"
+                if findings.get("f10_latest_spec_hash") and findings["f10_latest_spec_hash"] != expected_f10_hash:
+                    hash_mismatches.append(f"f10_spec_hash={findings['f10_latest_spec_hash']}")
+                expected_a01_ph = "11adb747656ebff8d7d57c8c899626b37272d5b9be0c8a29b8450b3f9a605604"
+                if findings.get("a01_latest_prompt_hash") and findings["a01_latest_prompt_hash"] != expected_a01_ph:
+                    hash_mismatches.append(f"a01_prompt_hash={findings['a01_latest_prompt_hash']}")
+                findings["hash_drift"] = {"ok": len(hash_mismatches) == 0, "mismatches": hash_mismatches}
                 findings["f09_open_vs_exchange_flat"] = f09_open_vs_flat
 
                 findings["stale_unresolved_mutations_30m"] = stale_muts
@@ -896,6 +908,15 @@ def deterministic_judge(bundle: dict[str, Any]) -> dict[str, Any]:
             "PIPELINES",
             "WARN",
             f"F09 cron delay p90={cd.get('p90_delay_min')}m exceeded 10.0m (n={cd.get('n')}, p50={cd.get('p50_delay_min')}m).",
+        )
+    elif sp_hb.get("f09_ran") and int(cd.get("n") or 0) == 0 and "f09_cron_delay" in ledger:
+        if severity == "OK":
+            severity = "WARN"
+        _add_issue(
+            "ledger:f09_cron_delay_empty",
+            "PIPELINES",
+            "WARN",
+            f"F09 cron delay telemetry returned n=0 despite f09_ran=True (error={cd.get('error') or 'EMPTY_TABLE'}); verify F09 DB DSN wiring.",
         )
 
     hd = ledger.get("hash_drift") or {}

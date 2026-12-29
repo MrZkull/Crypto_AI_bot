@@ -15,6 +15,7 @@ import json
 import math
 import os
 import sys
+import time
 import uuid
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -450,6 +451,9 @@ def evaluate_latest_f09_candidates(
             symbol_decisions.append({**base_dec, "decision": "HOLD", "reason_code": funding_rejections.get(inst, "HOLD_FUNDING_INVALID")})
             continue
         eff_fz = float(row.funding_zscore_72h)
+        f8_raw = float(getattr(row, "funding_8h", 0.0) or 0.0)
+        base_dec["funding_8h_bps"] = round(f8_raw * 10000.0, 4)
+        base_dec["funding_low_base_flag"] = bool(abs(eff_fz) >= max_fz and abs(f8_raw) < 0.0001)
         if abs(eff_fz) >= max_fz:
             symbol_decisions.append({**base_dec, "decision": "SKIP", "reason_code": f"SKIP_FUNDING_CROWDED:|{eff_fz:.2f}|>={max_fz:.2f}"})
             continue
@@ -1177,7 +1181,10 @@ def execute_f09_testnet_cycle(
     open_sector_counts: dict[str, int] = {}
     for p in active_open_all:
         p_inst = str(p.get("instrument_name") or "")
-        p_sym = next((k for k, v in SYMBOL_MAP.items() if v == p_inst), "")
+        p_sym = next(
+            (k for k, v in SYMBOL_MAP.items() if (v.get("instrument") if isinstance(v, Mapping) else v) == p_inst),
+            "",
+        )
         if p_sym:
             sec = _portfolio_sector(p_sym)
             open_sector_counts[sec] = open_sector_counts.get(sec, 0) + 1
@@ -1187,16 +1194,32 @@ def execute_f09_testnet_cycle(
         elif sz < 0:
             open_side_counts["SELL"] += 1
 
-    # Restore durable Page-Hinkley slippage drift state across 4H cycles
+    # Restore durable Page-Hinkley slippage drift state across 4H cycles (Neon first, local file fallback)
     drift_state_path = Path(telemetry_path).with_name("f09_slippage_drift_state.json") if telemetry_path else None
     slippage_detector = PageHinkleyDriftDetector(delta=0.5, threshold=25.0, min_instances=5, direction="up")
-    if drift_state_path and drift_state_path.exists():
+    _ds: dict[str, Any] | None = None
+    _pg_drift_dsn = os.getenv("EXECUTION_LEDGER_DSN", "").strip()
+    if _pg_drift_dsn and os.getenv("EXECUTION_LEDGER_BACKEND", "").strip().lower() == "postgres":
+        try:
+            from f09_neon_telemetry import load_latest_f09_slippage_drift_state_postgres
+            _ds = load_latest_f09_slippage_drift_state_postgres(
+                dsn=_pg_drift_dsn,
+                account_id=os.getenv("DERIBIT_EXECUTION_ACCOUNT_ID", "deribit_testnet_f09"),
+                sslmode=os.getenv("EXECUTION_LEDGER_SSLMODE", "verify-full"),
+            )
+        except Exception:
+            _ds = None
+    if _ds is None and drift_state_path and drift_state_path.exists():
         try:
             _ds = json.loads(drift_state_path.read_text(encoding="utf-8"))
+        except Exception:
+            _ds = None
+    if isinstance(_ds, Mapping):
+        try:
             slippage_detector.n = int(_ds.get("n", 0))
             slippage_detector.mean = float(_ds.get("mean", 0.0))
             slippage_detector.cum_sum = float(_ds.get("cum_sum", 0.0))
-            slippage_detector.min_cum_sum = float(_ds.get("min_cum_sum", 0.0))
+            slippage_detector.ext_sum = float(_ds.get("ext_sum", _ds.get("min_cum_sum", 0.0)))
             slippage_detector.drift_detected = bool(_ds.get("drift_detected", False))
         except Exception:
             pass
@@ -1467,7 +1490,7 @@ def execute_f09_testnet_cycle(
                     "n": int(slippage_detector.n),
                     "mean": float(slippage_detector.mean),
                     "cum_sum": float(slippage_detector.cum_sum),
-                    "min_cum_sum": float(slippage_detector.min_cum_sum),
+                    "ext_sum": float(slippage_detector.ext_sum),
                     "drift_detected": bool(slippage_detector.drift_detected),
                 }), encoding="utf-8")
             except Exception:
@@ -1530,6 +1553,13 @@ def execute_f09_testnet_cycle(
     import hashlib as _hashlib
     _u_syms = sorted(SYMBOL_MAP.keys())
     _universe_version = f"deribit_usdc_{len(_u_syms)}_{_hashlib.sha256(','.join(_u_syms).encode()).hexdigest()[:8]}"
+    _gw_diag = gateway or getattr(client, "execution_gateway", None) or getattr(client, "gateway", None)
+    _rec_blocking = list(getattr(_gw_diag, "last_reconcile_still_blocking", []) or [])
+    _rec_skipped = list(getattr(_gw_diag, "last_reconcile_skipped_errors", []) or [])
+    _heat_cap_binding = any(
+        isinstance(p, Mapping) and "OPEN_RISK_HEAT_CAP" in (p.get("reasons") or [])
+        for p in planned
+    )
     result = {
         "status": "COMPLETED",
         "timestamp_utc": now.isoformat(),
@@ -1545,6 +1575,8 @@ def execute_f09_testnet_cycle(
         "late_run_entries_skipped": late_run_entries_skipped,
         "open_positions_count": len(open_instruments),
         "max_positions": max_positions,
+        "open_risk_fraction_slot_based": round(open_risk_fraction, 6),
+        "heat_cap_binding": _heat_cap_binding,
         "quarantined_locked_count": len(quarantined_locked_insts),
         "quarantined_locked_instruments": sorted(quarantined_locked_insts),
         "auto_quarantined_locked_instruments": sorted(auto_quarantined),
@@ -1554,14 +1586,16 @@ def execute_f09_testnet_cycle(
             "drift_detected": bool(locals()["slippage_detector"].drift_detected) if "slippage_detector" in locals() and locals()["slippage_detector"] is not None else False,
             "cum_sum": round(float(locals()["slippage_detector"].cum_sum), 4) if "slippage_detector" in locals() and locals()["slippage_detector"] is not None else 0.0,
             "mean": round(float(locals()["slippage_detector"].mean), 4) if "slippage_detector" in locals() and locals()["slippage_detector"] is not None else 0.0,
+            "ext_sum": round(float(locals()["slippage_detector"].ext_sum), 4) if "slippage_detector" in locals() and locals()["slippage_detector"] is not None else 0.0,
         },
         "btc_regime": btc_regime,
         "candle_rejections": candle_rejections,
-        "reconcile_still_blocking": list(getattr(getattr(client, "gateway", None), "last_reconcile_still_blocking", []) or []),
-        "reconcile_skipped_errors": list(getattr(getattr(client, "gateway", None), "last_reconcile_skipped_errors", []) or []),
+        "reconcile_still_blocking": _rec_blocking,
+        "reconcile_skipped_errors": _rec_skipped,
         "stuck_blocker_alert_2h": any(
             float(b.get("age_sec") or 0.0) >= 7200.0
-            for b in (getattr(getattr(client, "gateway", None), "last_reconcile_still_blocking", []) or [])
+            for b in _rec_blocking
+            if isinstance(b, Mapping)
         ),
         "trailing_updates": trailing_updates,
         "candidates_evaluated": len(candidates),
@@ -1660,6 +1694,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         q_set = {x.strip() for x in args.quarantined_instruments.split(",") if x.strip()}
         mainnet_stats: dict[str, Any] = {}
         funding_fetch_errors: dict[str, str] = {}
+        candle_fetch_errors: dict[str, str] = {}
+        allow_entries_this_run = allow_live
         if args.refresh_live_candles:
             mainnet_client = MainnetPublicClient(
                 base_url=str(spec.get("market_data_rule", {}).get("signal_base_url", DERIBIT_MAINNET_PUBLIC_BASE))
@@ -1669,9 +1705,15 @@ def main(argv: Optional[list[str]] = None) -> int:
             c4, mainnet_stats = fetch_mainnet_4h_candles(
                 mainnet_client, c4, instruments=insts, now_utc_ms=now_ms
             )
+            candle_fetch_errors = dict(mainnet_stats.get("fetch_errors") or {})
             fh, funding_fetch_errors = fetch_mainnet_funding_history(
                 mainnet_client, fh, instruments=insts, now_utc_ms=now_ms, lookback_hours=120
             )
+            # Fail closed on new entries if BTC or >20% of universe failed to download
+            # (prevents silent Top-10 rank shifts), while still allowing trailing-stop ratchets.
+            max_missing_allowed = max(3, int(0.20 * len(insts)))
+            if "BTC_USDC-PERPETUAL" in candle_fetch_errors or len(candle_fetch_errors) > max_missing_allowed:
+                allow_entries_this_run = False
         res = execute_f09_testnet_cycle(
             client=client,
             gateway=gateway,
@@ -1679,11 +1721,14 @@ def main(argv: Optional[list[str]] = None) -> int:
             funding_hourly=fh,
             spec=spec,
             tier_cap_usdc=Decimal(str(args.tier_cap_usdc)),
-            allow_live_orders=allow_live,
+            allow_live_orders=allow_entries_this_run,
             now_utc=now,
             telemetry_path=Path(args.telemetry_file),
             quarantined_instruments=[x.strip() for x in args.quarantined_instruments.split(",") if x.strip()],
         )
+        if args.refresh_live_candles and allow_live and not allow_entries_this_run:
+            res["status"] = "HOLD_MARKET_DATA_INCOMPLETE"
+            res["allow_live_orders_requested"] = True
         commit_sha = resolve_commit_sha()
         spec_hash = compute_spec_hash(spec)
         data_source_hash = compute_data_source_hash(
@@ -1697,11 +1742,67 @@ def main(argv: Optional[list[str]] = None) -> int:
         res["data_source_hash"] = data_source_hash
         if mainnet_stats:
             res["mainnet_dropped_incomplete_buckets"] = mainnet_stats.get("dropped_incomplete_buckets", {})
+        if candle_fetch_errors:
+            res["candle_fetch_errors"] = candle_fetch_errors
         if funding_fetch_errors:
             res["funding_fetch_errors"] = funding_fetch_errors
 
         account_id = os.getenv("DERIBIT_EXECUTION_ACCOUNT_ID", "deribit_testnet_f09")
         symbol_decisions = res.get("symbol_decisions") or []
+
+        # Build read-only mainnet paper shadow record BEFORE Neon write so it persists durably in Neon too
+        _shadow_entries_for_neon: list[dict[str, Any]] = []
+        try:
+            from scripts.run_f09_mainnet_shadow import build_shadow_record
+            shadow_cands = [
+                {
+                    "symbol": d.get("symbol"),
+                    "instrument_name": d.get("instrument_name"),
+                    "side": str(d.get("decision", "")).replace("SIGNAL_", ""),
+                    "reference_price": d.get("mainnet_close") or 0.0,
+                    "stop_price": d.get("stop_price") or (d.get("donchian_low") if d.get("decision") == "SIGNAL_BUY" else d.get("donchian_high")) or 0.0,
+                }
+                for d in symbol_decisions
+                if str(d.get("decision", "")).startswith("SIGNAL_")
+            ]
+            shadow_rec = build_shadow_record(
+                candidates=shadow_cands,
+                symbol_decisions=symbol_decisions,
+                now_ms=int(now.timestamp() * 1000),
+            )
+            res["mainnet_shadow_record"] = shadow_rec
+            dr_guard = res.get("daily_risk_guard") or {}
+            default_blocker = (
+                f"DAILY_RISK_BLOCKED:{dr_guard.get('reason')}"
+                if (dr_guard.get("enforced") and dr_guard.get("allowed") is False)
+                else ("HOLD_MARKET_DATA_INCOMPLETE" if res.get("status") == "HOLD_MARKET_DATA_INCOMPLETE" else "NONE")
+            )
+            for d in symbol_decisions:
+                dec_s = str(d.get("decision") or "")
+                rc_s = str(d.get("reason_code") or "")
+                if dec_s.startswith("SIGNAL_") or rc_s == "MISSED_ENTRY_WINDOW":
+                    side_s = dec_s.replace("SIGNAL_", "") if dec_s.startswith("SIGNAL_") else str(d.get("counterfactual_side") or "")
+                    if side_s in {"BUY", "SELL"}:
+                        _shadow_entries_for_neon.append({
+                            "symbol": d.get("symbol"),
+                            "side": side_s,
+                            "post_signal_blocker": rc_s if rc_s == "MISSED_ENTRY_WINDOW" else default_blocker,
+                            "entry_assumption": "NEXT_BAR_OPEN",
+                            "gate_e_label": "SHADOW_ELIGIBLE_NOT_EXECUTED",
+                            "mainnet_close": d.get("mainnet_close"),
+                            "stop_price": d.get("stop_price"),
+                            "atr": d.get("atr"),
+                            "funding_zscore_72h": d.get("funding_zscore_72h"),
+                        })
+            shadow_path = Path("artifacts/f09_mainnet_shadow.jsonl")
+            shadow_path.parent.mkdir(parents=True, exist_ok=True)
+            with shadow_path.open("a", encoding="utf-8") as _sfh:
+                _sfh.write(json.dumps(shadow_rec, sort_keys=True) + "\n")
+            res["mainnet_shadow_logged"] = True
+        except Exception as _sexc:
+            res["mainnet_shadow_logged"] = False
+            res["mainnet_shadow_error"] = type(_sexc).__name__
+
         telemetry_sink = "JSONL_ONLY"
         dsn = os.getenv("EXECUTION_LEDGER_DSN", "").strip()
         if args.ledger_backend == "postgres" and dsn:
@@ -1722,34 +1823,17 @@ def main(argv: Optional[list[str]] = None) -> int:
             )
             telemetry_sink = pg_status
             res["neon_telemetry_status"] = pg_status
-
-        # Append read-only mainnet paper shadow record on every 4H evaluation
-        try:
-            from scripts.run_f09_mainnet_shadow import build_shadow_record
-            shadow_cands = [
-                {
-                    "symbol": d.get("symbol"),
-                    "instrument_name": d.get("instrument_name"),
-                    "side": str(d.get("decision", "")).replace("SIGNAL_", ""),
-                    "reference_price": d.get("mainnet_close") or 0.0,
-                    "stop_price": d.get("stop_price") or (d.get("donchian_low") if d.get("decision") == "SIGNAL_BUY" else d.get("donchian_high")) or 0.0,
-                }
-                for d in symbol_decisions
-                if str(d.get("decision", "")).startswith("SIGNAL_")
-            ]
-            shadow_rec = build_shadow_record(
-                candidates=shadow_cands,
-                symbol_decisions=symbol_decisions,
-                now_ms=int(now.timestamp() * 1000),
-            )
-            shadow_path = Path("artifacts/f09_mainnet_shadow.jsonl")
-            shadow_path.parent.mkdir(parents=True, exist_ok=True)
-            with shadow_path.open("a", encoding="utf-8") as _sfh:
-                _sfh.write(json.dumps(shadow_rec, sort_keys=True) + "\n")
-            res["mainnet_shadow_logged"] = True
-        except Exception as _sexc:
-            res["mainnet_shadow_logged"] = False
-            res["mainnet_shadow_error"] = type(_sexc).__name__
+            if _shadow_entries_for_neon:
+                from f09_neon_telemetry import persist_f09_funnel_shadow_entries_postgres
+                _sb_ok, _sb_cnt, _sb_status = persist_f09_funnel_shadow_entries_postgres(
+                    dsn=dsn,
+                    account_id=account_id,
+                    bar_timestamp_ms=res.get("bar_timestamp_ms"),
+                    entries=_shadow_entries_for_neon,
+                    sslmode=os.getenv("EXECUTION_LEDGER_SSLMODE", "verify-full"),
+                )
+                res["funnel_shadow_book_status"] = _sb_status
+                res["funnel_shadow_book_inserted"] = _sb_cnt
 
         # Ping external dead-man's switch if configured
         _dm_url = (os.getenv("F09_DEADMAN_WEBHOOK_URL") or "").strip()

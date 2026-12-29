@@ -2,7 +2,7 @@ name: CryptoBot AI · Eye Watchtower & Alt-Data Archive
 
 on:
   schedule:
-    # Staggered at minute :17 every 4 hours so it never collides with :00 Deribit rate limits
+    # Staggered at minute :23 every 4 hours so it never collides with :00 Deribit rate limits
     - cron: "23 */4 * * *"
   workflow_dispatch:
     inputs:
@@ -40,6 +40,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           X01_LEDGER_READER_DSN: ${{ secrets.X01_LEDGER_READER_DSN }}
+          EXECUTION_LEDGER_READONLY_DSN: ${{ secrets.EXECUTION_LEDGER_READONLY_DSN }}
           F10_LEDGER_READER_DSN: ${{ secrets.F10_LEDGER_READER_DSN }}
           A01_NEON_DSN: ${{ secrets.A01_NEON_DSN }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
@@ -62,6 +63,8 @@ jobs:
         if: always()
         env:
           X01_LEDGER_READER_DSN: ${{ secrets.X01_LEDGER_READER_DSN }}
+          EXECUTION_LEDGER_READONLY_DSN: ${{ secrets.EXECUTION_LEDGER_READONLY_DSN }}
+          F10_LEDGER_READER_DSN: ${{ secrets.F10_LEDGER_READER_DSN }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}

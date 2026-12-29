@@ -64,3 +64,20 @@ jobs:
           export SSL_CERT_FILE="$(python -c 'import certifi; print(certifi.where())')"
           export PGSSLROOTCERT="$SSL_CERT_FILE"
           python scripts/run_f10_testnet_live.py --mode "$MODE"
+
+      - name: Alert Telegram on failure or cancellation
+        if: failure() || cancelled()
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          WF_STATUS: ${{ job.status }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ -z "$TELEGRAM_TOKEN" ] || [ -z "$TELEGRAM_CHAT_ID" ]; then exit 0; fi
+          python - <<'PY' || true
+          import os, requests
+          tok = os.environ["TELEGRAM_TOKEN"]
+          cid = os.environ["TELEGRAM_CHAT_ID"]
+          msg = f"ALERT F10 workflow ended with {os.environ['WF_STATUS']}: {os.environ['RUN_URL']}"
+          requests.post(f"https://api.telegram.org/bot{tok}/sendMessage", json={"chat_id": cid, "text": msg}, timeout=10)
+          PY

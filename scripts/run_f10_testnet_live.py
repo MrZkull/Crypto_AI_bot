@@ -177,16 +177,17 @@ def ensure_sqlite_f10_tables(ledger: ExecutionLedger) -> None:
     ledger._conn.commit()
 
 
-def fetch_mainnet_4h_candles(
+def fetch_mainnet_4h_candles_with_errors(
     instruments: Sequence[str],
     *,
     now_utc_ms: int,
     lookback_days: int = 120,
     mainnet_client: Any = None,
-) -> pd.DataFrame:
-    """Fetch closed 1H candles from Deribit Mainnet public API and aggregate into closed 4H bars."""
+) -> tuple[pd.DataFrame, dict[str, str]]:
+    """Fetch closed 1H candles from Deribit Mainnet with strict (connect, read) timeouts and error reporting."""
     start_ms = int(now_utc_ms) - int(lookback_days) * DAY_MS
     frames: list[pd.DataFrame] = []
+    fetch_errors: dict[str, str] = {}
     sess = requests.Session()
     for idx_i, inst in enumerate(instruments):
         if idx_i > 0 and mainnet_client is None:
@@ -195,18 +196,32 @@ def fetch_mainnet_4h_candles(
             if mainnet_client is not None and hasattr(mainnet_client, "get_tradingview_chart_data"):
                 res = mainnet_client.get_tradingview_chart_data(inst, start_ms, int(now_utc_ms), "60")
             else:
-                resp = sess.get(
-                    "https://www.deribit.com/api/v2/public/get_tradingview_chart_data",
-                    params={
-                        "instrument_name": inst,
-                        "start_timestamp": start_ms,
-                        "end_timestamp": int(now_utc_ms),
-                        "resolution": "60",
-                    },
-                    timeout=15,
-                )
-                res = (resp.json() or {}).get("result") or {}
+                res = None
+                last_err: Exception | None = None
+                for attempt in range(2):
+                    try:
+                        resp = sess.get(
+                            "https://www.deribit.com/api/v2/public/get_tradingview_chart_data",
+                            params={
+                                "instrument_name": inst,
+                                "start_timestamp": start_ms,
+                                "end_timestamp": int(now_utc_ms),
+                                "resolution": "60",
+                            },
+                            timeout=(5.0, 10.0),
+                        )
+                        resp.raise_for_status()
+                        res = (resp.json() or {}).get("result") or {}
+                        last_err = None
+                        break
+                    except Exception as exc:
+                        last_err = exc
+                        if attempt == 0:
+                            time.sleep(0.3)
+                if last_err is not None:
+                    raise last_err
             if not isinstance(res, Mapping) or res.get("status") != "ok" or not res.get("ticks"):
+                fetch_errors[str(inst)] = "CHART_STATUS_NOT_OK_OR_EMPTY"
                 continue
             d1h = pd.DataFrame({
                 "timestamp_ms": [int(t) for t in res["ticks"]],
@@ -231,17 +246,36 @@ def fetch_mainnet_4h_candles(
             )
             g = g[(g["cnt"] == 4) & ((g["bar_4h_ms"] + FOUR_HOURS_MS) <= int(now_utc_ms))].copy()
             if g.empty:
+                fetch_errors[str(inst)] = "NO_COMPLETE_4H_BUCKETS"
                 continue
             g["instrument_name"] = inst
             g = g.rename(columns={"bar_4h_ms": "timestamp_ms"})[
                 ["instrument_name", "timestamp_ms", "open", "high", "low", "close", "volume"]
             ]
             frames.append(g)
-        except Exception:
+        except Exception as exc:
+            fetch_errors[str(inst)] = f"FETCH_ERROR:{type(exc).__name__}"
             continue
     if not frames:
-        return pd.DataFrame(columns=["instrument_name", "timestamp_ms", "open", "high", "low", "close", "volume"])
-    return pd.concat(frames, ignore_index=True).sort_values(["instrument_name", "timestamp_ms"]).reset_index(drop=True)
+        return pd.DataFrame(columns=["instrument_name", "timestamp_ms", "open", "high", "low", "close", "volume"]), fetch_errors
+    return pd.concat(frames, ignore_index=True).sort_values(["instrument_name", "timestamp_ms"]).reset_index(drop=True), fetch_errors
+
+
+def fetch_mainnet_4h_candles(
+    instruments: Sequence[str],
+    *,
+    now_utc_ms: int,
+    lookback_days: int = 120,
+    mainnet_client: Any = None,
+) -> pd.DataFrame:
+    """Backward-compatible wrapper returning the 4H DataFrame."""
+    df, _ = fetch_mainnet_4h_candles_with_errors(
+        instruments,
+        now_utc_ms=now_utc_ms,
+        lookback_days=lookback_days,
+        mainnet_client=mainnet_client,
+    )
+    return df
 
 
 def fetch_mainnet_funding_history(
@@ -259,7 +293,7 @@ def fetch_mainnet_funding_history(
         resp = requests.get(
             "https://www.deribit.com/api/v2/public/get_funding_rate_history",
             params={"instrument_name": instrument, "start_timestamp": int(start_ms), "end_timestamp": int(end_ms)},
-            timeout=15,
+            timeout=(5.0, 10.0),
         )
         res = (resp.json() or {}).get("result") or []
         return list(res) if isinstance(res, list) else []
@@ -741,9 +775,10 @@ def execute_f10_cycle(
 
     ensure_sqlite_f10_tables(ledger)
 
+    candle_fetch_errors: dict[str, str] = {}
     if bars_1d_by_inst is None:
         insts = [usdt_to_deribit_instrument(s) for s in SYMBOLS]
-        c4h = fetch_mainnet_4h_candles(insts, now_utc_ms=now_ms, lookback_days=120)
+        c4h, candle_fetch_errors = fetch_mainnet_4h_candles_with_errors(insts, now_utc_ms=now_ms, lookback_days=120)
         bars_1d_by_inst = resample_closed_4h_to_1d(c4h, now_utc_ms=now_ms)
 
     btc_df = bars_1d_by_inst.get("BTC_USDC-PERPETUAL")
@@ -822,8 +857,8 @@ def execute_f10_cycle(
             allow_live_orders=allow_live,
         )
 
-    # Admit new Testnet entries ONLY if live-testnet, not halted, and daily risk passes
-    if allow_live and not halted and gateway is not None and client is not None:
+    # Always record a read-only equity checkpoint (even if halted) so daily baseline never drifts stale.
+    if allow_live and gateway is not None and client is not None:
         summary_eq = _read_testnet_equity_usdc(client)
         if summary_eq > 0:
             snap_err: str | None = None
@@ -856,7 +891,12 @@ def execute_f10_cycle(
         else:
             daily_risk_status = {"allowed": False, "reason": "ZERO_OR_UNREADABLE_EQUITY"}
 
-        if daily_risk_status["allowed"]:
+    # Admit new Testnet entries ONLY if live-testnet, not halted, BTC data present, and daily risk passes
+    btc_data_missing = "BTC_USDC-PERPETUAL" in candle_fetch_errors or "BTC_USDC-PERPETUAL" not in bars_1d_by_inst
+    if allow_live and not halted and gateway is not None and client is not None:
+        if btc_data_missing:
+            live_actions.append({"symbol": "BTCUSDT", "status": "SKIP_MARKET_DATA_INCOMPLETE"})
+        elif daily_risk_status["allowed"]:
             allow_live_catchup = bool(cfg["signal_rule"]["catchup_rule"].get("enabled_in_live", False))
             live_cands, _ = evaluate_variant_latest_signals(
                 bars_1d_by_inst,
@@ -1019,6 +1059,7 @@ def execute_f10_cycle(
         "halt_reason": halt_reason,
         "shadow_drawdown_r": round(dd_r, 3),
         "shadow_drawdown_pct": round(dd_pct, 5),
+        "candle_fetch_errors": candle_fetch_errors,
         "wave_heartbeat": wave_heartbeat,
         "shadow_variants": shadow_report,
         "recovery": recovery_report,
@@ -1105,6 +1146,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(json.dumps(clear_f10_manual_halt(ledger, ack=args.ack, actor=args.actor), indent=2))
             return 0
 
+        # Fetch read-only Mainnet 4H candles BEFORE acquiring the 300s Testnet ownership lease,
+        # so slow public market-data responses can never expire the execution lease before reconcile.
+        now_pref = datetime.now(timezone.utc)
+        now_pref_ms = int(now_pref.timestamp() * 1000)
+        insts_pref = [usdt_to_deribit_instrument(s) for s in SYMBOLS]
+        c4h_pref, c_errs_pref = fetch_mainnet_4h_candles_with_errors(
+            insts_pref, now_utc_ms=now_pref_ms, lookback_days=120
+        )
+        bars_1d_pref = resample_closed_4h_to_1d(c4h_pref, now_utc_ms=now_pref_ms)
+
         gateway = None
         client = None
         if args.mode == "live-testnet":
@@ -1125,7 +1176,24 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             client.bind_execution_gateway(gateway)
 
-        res = execute_f10_cycle(ledger=ledger, gateway=gateway, client=client, mode=args.mode)
+        res = execute_f10_cycle(
+            ledger=ledger,
+            gateway=gateway,
+            client=client,
+            mode=args.mode,
+            bars_1d_by_inst=bars_1d_pref,
+            now_utc=now_pref,
+        )
+        if c_errs_pref:
+            merged_errs = dict(res.get("candle_fetch_errors") or {})
+            merged_errs.update(c_errs_pref)
+            res["candle_fetch_errors"] = merged_errs
+            if res.get("cycle_id"):
+                _exec_write(
+                    ledger,
+                    "UPDATE f10_forward_cycles SET payload_json = ? WHERE cycle_id = ?",
+                    (json.dumps(res, default=str), res["cycle_id"]),
+                )
         print(json.dumps(res, indent=2, default=str))
         return 0
     finally:

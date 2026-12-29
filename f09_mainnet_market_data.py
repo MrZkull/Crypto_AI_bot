@@ -23,9 +23,9 @@ FOUR_HOURS_MS = 4 * ONE_HOUR_MS
 class MainnetPublicClient:
     """Read-only HTTP JSON-RPC client pinned strictly to Deribit Mainnet public endpoints."""
 
-    def __init__(self, *, base_url: str = DERIBIT_MAINNET_PUBLIC_BASE, timeout_seconds: float = 15.0, session=None):
+    def __init__(self, *, base_url: str = DERIBIT_MAINNET_PUBLIC_BASE, timeout_seconds: float | tuple[float, float] = (5.0, 12.0), session=None):
         self.base_url = str(base_url).rstrip("/")
-        self.timeout_seconds = float(timeout_seconds)
+        self.timeout_seconds = timeout_seconds if isinstance(timeout_seconds, tuple) else (5.0, float(timeout_seconds))
         self.session = session or requests.Session()
         self._rpc_id = 0
 
@@ -75,6 +75,7 @@ def fetch_mainnet_4h_candles(
     instruments: Sequence[str],
     now_utc_ms: int,
     lookback_bars: int = 120,
+    max_wall_seconds: float = 120.0,
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
     """Fetch Mainnet 1H bars, resample exact 4H UTC buckets, and report incomplete-bucket counts."""
     effective_4h_bars = max(int(lookback_bars), 1160) if base_candles_4h.empty else int(lookback_bars)
@@ -82,8 +83,12 @@ def fetch_mainnet_4h_candles(
     fetched_frames: list[pd.DataFrame] = []
     dropped_incomplete_buckets: dict[str, int] = {}
     fetch_errors: dict[str, str] = {}
+    deadline = time.monotonic() + float(max_wall_seconds)
 
     for idx_i, inst in enumerate(instruments):
+        if time.monotonic() >= deadline:
+            fetch_errors[inst] = "FETCH_BUDGET_EXCEEDED"
+            continue
         if idx_i > 0:
             time.sleep(0.06)
         try:
@@ -213,13 +218,18 @@ def fetch_mainnet_funding_history(
     instruments: Sequence[str],
     now_utc_ms: int,
     lookback_hours: int = 120,
+    max_wall_seconds: float = 90.0,
 ) -> tuple[pd.DataFrame, dict[str, str]]:
     """Fetch hourly funding history (interest_1h, interest_8h) from Mainnet public API."""
     start_ms = int(now_utc_ms) - (max(int(lookback_hours), 96) * ONE_HOUR_MS)
     fetched_frames: list[pd.DataFrame] = []
     fetch_errors: dict[str, str] = {}
+    deadline = time.monotonic() + float(max_wall_seconds)
 
     for idx_i, inst in enumerate(instruments):
+        if time.monotonic() >= deadline:
+            fetch_errors[inst] = "FUNDING_FETCH_BUDGET_EXCEEDED"
+            continue
         if idx_i > 0:
             time.sleep(0.05)
         try:

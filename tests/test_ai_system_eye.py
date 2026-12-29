@@ -9,7 +9,7 @@ import scripts.ai_system_eye as eye
 
 class _FakeCursor:
     def __init__(self, responses):
-        self._responses = list(responses)
+        self._responses = responses
         self._cur = []
 
     def execute(self, _sql, _params=None):
@@ -79,7 +79,7 @@ def test_watchtower_agent_a_ledger_auditor_smoke(monkeypatch):
         "scripts.check_schema_parity.check_schema_parity_readonly",
         lambda _conn, lane="f09": {"ok": True, "status": "OK", "missing_tables": [], "missing_columns": {}},
     )
-    monkeypatch.delenv("EXECUTION_LEDGER_READONLY_DSN", raising=False)
+    monkeypatch.setenv("EXECUTION_LEDGER_READONLY_DSN", "postgresql://reader:pw@host/neondb?sslmode=require")
     monkeypatch.delenv("EXECUTION_LEDGER_DSN", raising=False)
     monkeypatch.delenv("F10_LEDGER_READER_DSN", raising=False)
     monkeypatch.delenv("F10_NEON_DSN", raising=False)
@@ -93,6 +93,17 @@ def test_watchtower_agent_a_ledger_auditor_smoke(monkeypatch):
     assert res["schema_parity"]["ok"] is True
     assert res["f09_cron_delay"]["n"] == 1
     assert res["hash_drift"]["ok"] is True
+
+    # Missing EXECUTION_LEDGER_READONLY_DSN must fail visibly (never silently audit X01 as F09)
+    responses.extend([
+        [{"cnt": 0}], [{"cnt": 0}], [], [{"last_ts": 1798000000, "total_24h": 4}],
+        [{"column_name": "average_fill_price"}], [], [], [{"has_tbl": True}], [],
+        [{"has_f09": True}], [{"column_name": "decision_id"}], [],
+    ])
+    monkeypatch.delenv("EXECUTION_LEDGER_READONLY_DSN", raising=False)
+    res_missing = eye.agent_a_ledger_auditor("postgresql://reader:pw@host/neondb?sslmode=require")
+    assert res_missing["schema_parity"]["lanes"]["f09"]["status"] == "MISSING_F09_DSN"
+    assert res_missing["f09_cron_delay"]["error"] == "MISSING_F09_DSN"
 
 
 def test_watchtower_agent_b_c_d_judge_lifecycle_and_telegram(monkeypatch, tmp_path):

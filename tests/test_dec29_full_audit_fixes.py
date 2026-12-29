@@ -1,0 +1,208 @@
+from __future__ import annotations
+
+import inspect
+from datetime import datetime, timezone
+from decimal import Decimal
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import pandas as pd
+
+import dashboard
+import f09_neon_telemetry as fnt
+from deribit_execution_gateway import create_deribit_execution_gateway
+from exchange_reliability import CircuitBreaker, ExecutionLedger, OrderState
+from scripts import ai_system_eye as eye
+from scripts import run_f09_testnet_live as f09
+from scripts import run_f10_testnet_live as f10
+
+
+def test_dashboard_email_masking_hides_pii() -> None:
+    assert dashboard._mask_email_for_api("ikar36405@gmail.com") == "i***5@gmail.com"
+    assert dashboard._mask_email_for_api("ab@example.com") == "**@example.com"
+    assert dashboard._mask_email_for_api("") == ""
+
+
+def test_gitignore_excludes_root_email_tracker() -> None:
+    gi = Path(".gitignore").read_text(encoding="utf-8")
+    assert "/email_tracker.json" in gi.splitlines()
+
+
+def test_history_estimated_rows_use_win_loss_color_and_dashed_est_badge() -> None:
+    html = Path("dashboard_static/index.html").read_text(encoding="utf-8")
+    assert "EST · ${win?'WIN':'LOSS'}" in html
+    assert "const pnlColor = win ? 'var(--green)' : 'var(--red)';" in html
+    assert "title=\"Estimated/unreconciled — excluded from verified KPI totals\"" in html
+
+
+def test_watchtower_flags_empty_f09_cron_delay_when_f09_ran() -> None:
+    bundle = {
+        "agent_a_ledger": {
+            "status": "OK",
+            "admission_gate_blocking_intents": 0,
+            "flat_unexplained_count": 0,
+            "unprotected_open_entries": 0,
+            "schema_parity": {"ok": True, "status": "OK"},
+            "schema_parity_heartbeat": {"f09_ran": True, "x01_ran": True, "f10_ran": True, "a01_ran": True},
+            "f09_cron_delay": {"n": 0, "p90_alert": False},
+        },
+        "agent_b_workflows": {"status": "OK", "workflows": []},
+        "agent_c_render": {"healthy": True, "http_status": 200},
+        "agent_d_neon_quota": {"status": "OK", "projects": [], "alerts": []},
+    }
+    v = eye.deterministic_judge(bundle)
+    assert v["severity"] == "WARN"
+    assert any(i["issue_key"] == "ledger:f09_cron_delay_empty" for i in v["structured_issues"])
+
+
+def test_f10_main_fetches_candles_before_acquiring_lease() -> None:
+    src = inspect.getsource(f10.main)
+    fetch_pos = src.index("fetch_mainnet_4h_candles_with_errors")
+    gw_pos = src.index("create_deribit_execution_gateway")
+    assert fetch_pos < gw_pos
+
+
+def test_f10_fetch_errors_reported_and_btc_missing_skips_live_entry(tmp_path: Path) -> None:
+    class BadClient:
+        def get_tradingview_chart_data(self, inst, start_ms, end_ms, res):
+            return {"status": "no_data", "ticks": []}
+
+    df, errs = f10.fetch_mainnet_4h_candles_with_errors(
+        ["BTC_USDC-PERPETUAL"], now_utc_ms=1_800_000_000_000, mainnet_client=BadClient()
+    )
+    assert df.empty
+    assert "BTC_USDC-PERPETUAL" in errs
+
+    ledger = ExecutionLedger(str(tmp_path / "f10.sqlite"), require_writer_fence=True)
+    try:
+        client = MagicMock()
+        client.get_account_summary.return_value = {"equity": 1000.0}
+        client.get_positions.return_value = []
+        client.get_all_open_orders.return_value = []
+        client.get_risk_capital_snapshot.return_value = {"risk_equity": 1000.0}
+        res = f10.execute_f10_cycle(
+            ledger=ledger,
+            gateway=None,
+            client=client,
+            mode="shadow-only",
+            bars_1d_by_inst={},
+            now_utc=datetime(2026, 12, 29, 12, 0, tzinfo=timezone.utc),
+        )
+        assert "candle_fetch_errors" in res
+    finally:
+        ledger.close()
+
+
+def test_f09_sector_lookup_handles_dict_symbol_map_and_execution_gateway_attr() -> None:
+    src = inspect.getsource(f09.execute_f09_testnet_cycle)
+    assert 'v.get("instrument") if isinstance(v, Mapping) else v' in src
+    assert '_gw_diag = gateway or getattr(client, "execution_gateway", None)' in src
+    assert 'res["candle_fetch_errors"]' in inspect.getsource(f09.main)
+    assert 'HOLD_MARKET_DATA_INCOMPLETE' in inspect.getsource(f09.main)
+
+
+def test_f09_funding_low_base_flag_telemetry_present() -> None:
+    src = inspect.getsource(f09.evaluate_latest_f09_candidates)
+    assert "funding_low_base_flag" in src
+    assert "funding_8h_bps" in src
+
+
+def test_f09_neon_shadow_helpers_safe_without_dsn() -> None:
+    assert fnt.load_latest_f09_slippage_drift_state_postgres(dsn="", account_id="deribit_testnet_f09") is None
+    ok, cnt, status = fnt.persist_f09_funnel_shadow_entries_postgres(
+        dsn="",
+        account_id="deribit_testnet_f09",
+        bar_timestamp_ms=1798502400000,
+        entries=[{"symbol": "LTCUSDT", "side": "SELL"}],
+    )
+    assert (ok, cnt, status) == (False, 0, "SKIPPED_NO_DSN")
+
+
+def test_gateway_escalates_missing_stop_child_on_cancelled_partial_fill_when_flat(tmp_path: Path) -> None:
+    ledger = ExecutionLedger(str(tmp_path / "gw.sqlite"), require_writer_fence=True)
+    gw = create_deribit_execution_gateway(
+        ledger,
+        CircuitBreaker(),
+        account_id="deribit_testnet_f09",
+        owner_id="test_owner",
+        close_ledger=False,
+    )
+    try:
+        fence = gw.coordinator.writer_fence
+        # Simulate NEARUSDT: IOC partial fill (CANCELLED + PROTECTED 23.5) + ACKNOWLEDGED stop child
+        parent = ledger.create_intent(
+            exchange="DERIBIT",
+            environment="testnet",
+            account_id="deribit_testnet_f09",
+            client_order_id="f09e_nearusdt_test",
+            instrument_id="NEAR_USDC-PERPETUAL",
+            side="SELL",
+            quantity="40.1",
+            settlement_currency="USDC",
+            reduce_only=False,
+            payload={"order_type": "limit"},
+            writer_fence=fence,
+        )
+        ledger.transition(parent["intent_id"], OrderState.SUBMITTING, event_type="SUBMISSION_CLAIMED", writer_fence=fence)
+        ledger.record_fill(
+            parent["intent_id"],
+            cumulative_filled_quantity="23.5",
+            average_fill_price="2.086",
+            exchange_order_id="USDC-ENTRY-1",
+            writer_fence=fence,
+        )
+        ledger.transition(parent["intent_id"], OrderState.CANCELLED, event_type="TERMINAL_WITH_PARTIAL_FILL", writer_fence=fence)
+
+        child = ledger.create_intent(
+            exchange="DERIBIT",
+            environment="testnet",
+            account_id="deribit_testnet_f09",
+            client_order_id="f09s_nearusdt_test",
+            instrument_id="NEAR_USDC-PERPETUAL",
+            side="BUY",
+            quantity="23.5",
+            settlement_currency="USDC",
+            reduce_only=True,
+            payload={"order_type": "stop_market"},
+            writer_fence=fence,
+        )
+        ledger.link_exit_order(parent["intent_id"], child["intent_id"], payload={}, writer_fence=fence)
+        ledger.transition(child["intent_id"], OrderState.SUBMITTING, event_type="SUBMISSION_CLAIMED", writer_fence=fence)
+        ledger.transition(
+            child["intent_id"],
+            OrderState.ACKNOWLEDGED,
+            exchange_order_id="USDC-SLMB-999",
+            event_type="EXCHANGE_ACKNOWLEDGED",
+            writer_fence=fence,
+        )
+        ledger.link_protection_order(parent["intent_id"], child["intent_id"], payload={}, writer_fence=fence)
+        ledger.mark_protected(
+            parent["intent_id"],
+            protected_quantity="23.5",
+            required_quantity="23.5",
+            payload={},
+            writer_fence=fence,
+        )
+
+        class FlatClient:
+            def get_order(self, oid):
+                return None
+
+            def get_order_history_by_instrument_name(self, inst, count=50):
+                return []
+
+            def get_positions(self):
+                return []
+
+            def get_all_open_orders(self):
+                return []
+
+        gw.reconcile_unresolved_intents(FlatClient(), lane="F09", flat_recheck_delay_s=0.0, dry_run=False)
+        p_after = ledger.get_intent(parent["intent_id"])
+        c_after = ledger.get_intent(child["intent_id"])
+        assert p_after["protection_state"] == "FLAT_UNEXPLAINED"
+        assert Decimal(str(p_after["required_protection_quantity"])) == Decimal("0")
+        assert c_after["state"] == OrderState.CANCELLED.value
+    finally:
+        gw.close()
+        ledger.close()

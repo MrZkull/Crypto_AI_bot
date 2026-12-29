@@ -52,7 +52,7 @@ def _sample_bars(n: int = 250, *, breakout_at: int | None = None, trend_up: bool
 
 
 def test_a01_does_not_alter_exec_code_hash() -> None:
-    assert compute_exec_code_hash(".") == "5cc3e0a9ab514e03d0a2a375405c1e7b8964a8777cd0559a8a1bf2900d6a28fe"
+    assert compute_exec_code_hash(".") == "44c9bf2f7a01672118c7187da8fa93a1add6c2bc917a2e629e9b1b1c4f423f2d"
     assert len(A01_PROMPT_HASH) == 64
 
 

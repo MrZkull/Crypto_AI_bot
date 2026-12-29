@@ -60,7 +60,7 @@ def _make_1d_bars(n_days: int = 120, *, start_px: float = 100.0, breakout_last: 
 
 
 def test_f10_exec_code_hash_unchanged_from_f09_contract() -> None:
-    assert compute_exec_code_hash(".") == "5cc3e0a9ab514e03d0a2a375405c1e7b8964a8777cd0559a8a1bf2900d6a28fe"
+    assert compute_exec_code_hash(".") == "44c9bf2f7a01672118c7187da8fa93a1add6c2bc917a2e629e9b1b1c4f423f2d"
 
 
 def test_resample_closed_4h_to_1d_requires_six_complete_closed_bars() -> None:
@@ -457,7 +457,7 @@ def test_run_f10_main_live_testnet_shares_order_breaker_with_client(tmp_path: Pa
     monkeypatch.setattr(mod, "verify_f10_postgres_isolation", lambda l: {"isolated": True})
     monkeypatch.setattr(mod.requests.Session, "get", lambda *a, **kw: None)
 
-    def _fake_cycle(*, ledger, gateway, client, mode):
+    def _fake_cycle(*, ledger, gateway, client, mode, **_kw):
         seen["mode"] = mode
         seen["bound"] = client.execution_gateway is gateway
         seen["same_breaker"] = gateway.coordinator.breaker is client._get_order_breaker()
