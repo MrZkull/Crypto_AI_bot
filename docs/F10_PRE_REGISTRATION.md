@@ -13,7 +13,7 @@
 | `f10_spec_hash` (`config/f10_spec_v1.json`) | `4c0d92f77c856946d20f0876b39f5a07b03462d9d22dc3ffd64acecee99bea92` | Enforced fail-closed at startup in `f10_daily_ensemble.verify_f10_spec_freeze()` and `scripts/run_f10_testnet_live.py`; written to every `f10_forward_cycles.spec_hash` row; CI fails on any edit to `config/f10_spec_v1.json`. |
 | `audit_script_sha256` (`research/f10_strategy_audit.py`) | `3cae6ebb315de7f096f53d49675904eba2ea484c344feb2c1c971956f0c321f9` | Updated to print `sum_m2` ($\sum m_c^2$) explicitly alongside Kish `eff_n_kish`. Original commit baseline `2bd19db1` / `0156e8b7`. |
 | `data_hash` (26 `data/historical/*_4h.parquet` files) | `da8a9fa101103529bc1f0497d689db5ffecd68491df42c6c613d3d608db9d292` | SHA-256 over sorted `(filename + NUL + bytes)` of all 26 `*_4h.parquet` files (`2023-01-22` to `2026-09-16`). |
-| `exec_code_hash` (`f09_run_contract.py`) | `44c9bf2f7a01672118c7187da8fa93a1add6c2bc917a2e629e9b1b1c4f423f2d` | Updated once in 2026-12-29 batched maintenance window from `5cc3e0a9...` (F09/gateway fixes only; F10 spec unchanged). |
+| `exec_code_hash` (`f09_run_contract.py`) | `c576583b5376eb868d22b13d3b45fac7e6c29524a78cf1f327538ac24d708dd8` | Updated in PR #52 from `44c9bf2f...` (F09 reconcile wiring & Testnet book reason codes only; F10 spec unchanged). |
 | Honest Cumulative Trial Count (`N`) | `120` | Encompasses all 10 F10 variants audited plus prior F09 / 4H / mutation variants evaluated on the archive. Fixed permanently for forward DSR evaluation. |
 
 ---

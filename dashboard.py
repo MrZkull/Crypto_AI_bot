@@ -943,9 +943,14 @@ def _log_email_attempt(recipient: str, scope: str, summary: dict, status: str):
     bust(EMAIL_TRACKER_FILE)
     logs = get(EMAIL_TRACKER_FILE, [])
     if not isinstance(logs, list): logs = []
+    for row in logs:
+        if isinstance(row, dict):
+            for k in ("recipient", "recipient_email", "email", "to"):
+                if row.get(k):
+                    row[k] = _mask_email_for_api(row[k])
     log_entry = {
         "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
-        "recipient": recipient, "scope": scope,
+        "recipient": _mask_email_for_api(recipient), "scope": scope,
         "total_trades": summary.get('total_trades', 0),
         "net_pnl": summary.get('net_pnl', 0), "status": status
     }
@@ -958,9 +963,7 @@ def _log_email_attempt(recipient: str, scope: str, summary: dict, status: str):
         except Exception: pass
     _cache[EMAIL_TRACKER_FILE] = logs
     _cache_ts[EMAIL_TRACKER_FILE] = time.time()
-    if not _dashboard_read_only_mode():
-
-        gh_push(EMAIL_TRACKER_FILE, logs)
+    # Never push email_tracker.json via GitHub Contents API (bypasses .gitignore on public repo).
 
 
 def _gist_patch_files(files_map: dict) -> bool:
