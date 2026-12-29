@@ -4,7 +4,7 @@
 **Execution Status:** `SHADOW_ONLY` (0 Testnet orders, 0 Mainnet orders; no Testnet/Mainnet execution until forward + replay gates pass)  
 **Cost Ceiling:** `$0.00 / month` (Free-tier / no-credit-card API endpoints only)  
 **Budgeted Engineering Time-Box:** `<= 2 hours / week` (never starves F09 / F10 / X01 monitoring)  
-**Parent Contract Safety:** Does **not** modify `F09`, `F10`, or `EXECUTION_HASH_FILES` (`exec_code_hash` remains `5cc3e0a9ab514e03d0a2a375405c1e7b8964a8777cd0559a8a1bf2900d6a28fe`). Any `A01` failure is isolated and cannot fail `F09`, `F10`, or `X01`.
+**Parent Contract Safety:** Does **not** modify `F09`, `F10`, or `EXECUTION_HASH_FILES` (current batched `exec_code_hash` after 2026-12-29 audit window: `44c9bf2f7a01672118c7187da8fa93a1add6c2bc917a2e629e9b1b1c4f423f2d`, updated from `5cc3e0a9ab514e03d0a2a375405c1e7b8964a8777cd0559a8a1bf2900d6a28fe` strictly by F09/gateway safety fixes). Any `A01` failure is isolated and cannot fail `F09`, `F10`, or `X01`.
 
 ---
 

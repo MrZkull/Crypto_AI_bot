@@ -35,7 +35,7 @@ def _synthetic_history(n: int = 240, trend: float = 0.008) -> pd.DataFrame:
 
 
 def test_path_simulator_does_not_change_exec_code_hash() -> None:
-    assert compute_exec_code_hash(".") == "5cc3e0a9ab514e03d0a2a375405c1e7b8964a8777cd0559a8a1bf2900d6a28fe"
+    assert compute_exec_code_hash(".") == "44c9bf2f7a01672118c7187da8fa93a1add6c2bc917a2e629e9b1b1c4f423f2d"
 
 
 def test_vol_standardized_templates_use_full_history_and_center_drift() -> None:

@@ -989,7 +989,8 @@ class DeribitExecutionGateway:
                     )
                     or []
                 )
-            except Exception:
+            except Exception as _pp_exc:
+                log.warning("protected_entry_intents query skipped (%s): %s", type(_pp_exc).__name__, _pp_exc)
                 prot_parents = []
             for p_ent in prot_parents:
                 pid = str(p_ent.get("intent_id") or "")
@@ -997,7 +998,8 @@ class DeribitExecutionGateway:
                     continue
                 try:
                     links = list(self.ledger.active_protection_links(pid) or [])
-                except Exception:
+                except Exception as _lnk_exc:
+                    log.warning("active_protection_links query skipped parent=%s (%s): %s", pid, type(_lnk_exc).__name__, _lnk_exc)
                     links = []
                 for lnk in links:
                     child_iid = str(lnk.get("protective_intent_id") or lnk.get("child_intent_id") or "")
@@ -1014,6 +1016,90 @@ class DeribitExecutionGateway:
                         snap = raw_snap.get("order", raw_snap) if isinstance(raw_snap, Mapping) and isinstance(raw_snap.get("order"), Mapping) else raw_snap
                         if isinstance(snap, Mapping) and str(snap.get("order_state") or "").lower() != "not_found":
                             self.observe_order_state(snap, client=client)
+                        elif snap is None or (isinstance(snap, Mapping) and str(snap.get("order_state") or "").lower() == "not_found"):
+                            # Triggered stop ID disappeared (or purged on Testnet). Recover by label immediately
+                            # BEFORE Testnet history expires; if exchange is verified flat twice with zero open
+                            # orders, escalate parent to FLAT_UNEXPLAINED instead of staying silently PROTECTED.
+                            p_inst = str(p_ent.get("instrument_id") or "")
+                            child_lbl = str((child_intent or {}).get("client_order_id") or "").strip()
+                            lbl_recovered = False
+                            if p_inst and child_lbl:
+                                hist_rows: list[dict] = []
+                                if hasattr(client, "get_order_history_by_instrument_name"):
+                                    try:
+                                        hist_rows = list(client.get_order_history_by_instrument_name(p_inst, count=50) or [])
+                                    except Exception:
+                                        hist_rows = []
+                                elif hasattr(client, "get_order_history_by_instrument"):
+                                    try:
+                                        hist_rows = list(client.get_order_history_by_instrument(p_inst, count=50) or [])
+                                    except Exception:
+                                        hist_rows = []
+                                lbl_matches = [o for o in hist_rows if isinstance(o, Mapping) and str(o.get("label") or "") == child_lbl]
+                                if lbl_matches:
+                                    self.reconcile_order_label(child_lbl, lbl_matches, queries_complete=True)
+                                    lbl_recovered = True
+                            if (
+                                not lbl_recovered
+                                and not dry_run
+                                and p_inst
+                                and hasattr(client, "get_positions")
+                                and hasattr(client, "get_all_open_orders")
+                                and hasattr(self.ledger, "mark_flat_unexplained")
+                            ):
+                                t_chk1 = time.time()
+                                pos1 = list(client.get_positions() or [])
+                                ord1 = list(client.get_all_open_orders() or [])
+                                inst_pos1 = [p for p in pos1 if isinstance(p, Mapping) and str(p.get("instrument_name") or "") == p_inst and float(p.get("size") or 0.0) != 0.0]
+                                inst_ord1 = [o for o in ord1 if isinstance(o, Mapping) and str(o.get("instrument_name") or "") == p_inst]
+                                if not inst_pos1 and not inst_ord1:
+                                    if flat_recheck_delay_s > 0:
+                                        time.sleep(min(float(flat_recheck_delay_s), 1.0))
+                                    t_chk2 = time.time()
+                                    pos2 = list(client.get_positions() or [])
+                                    ord2 = list(client.get_all_open_orders() or [])
+                                    inst_pos2 = [p for p in pos2 if isinstance(p, Mapping) and str(p.get("instrument_name") or "") == p_inst and float(p.get("size") or 0.0) != 0.0]
+                                    inst_ord2 = [o for o in ord2 if isinstance(o, Mapping) and str(o.get("instrument_name") or "") == p_inst]
+                                    if not inst_pos2 and not inst_ord2:
+                                        ev_missing = {
+                                            "positions_snapshot_complete": True,
+                                            "open_orders_snapshot_complete": True,
+                                            "signed_position_zero": True,
+                                            "open_order_count": 0,
+                                            "positions_verified_flat_reads": 2,
+                                            "snapshot_timestamps": [t_chk1, t_chk2],
+                                            "lane": lane_norm,
+                                            "missing_child_order_id": child_oid,
+                                            "missing_child_label": child_lbl,
+                                            "reason": "PROTECTED_CHILD_NOT_FOUND_EXCHANGE_FLAT",
+                                        }
+                                        child_state_now = str((child_intent or {}).get("state") or "")
+                                        child_fill_now = Decimal(str((child_intent or {}).get("filled_quantity") or "0"))
+                                        if child_fill_now == 0 and child_state_now in {
+                                            OrderState.ACKNOWLEDGED.value,
+                                            OrderState.RECONCILING.value,
+                                            OrderState.UNKNOWN.value,
+                                        }:
+                                            self.coordinator.reconcile_orphan_stop_order_gone(
+                                                child_iid,
+                                                evidence_ref=f"missing_child_exchange_flat:{child_oid}",
+                                                exchange_order_id=child_oid,
+                                                details={"source": "protected_child_not_found_flat_recheck"},
+                                            )
+                                        if hasattr(self.ledger, "deactivate_protection_links"):
+                                            self.ledger.deactivate_protection_links(
+                                                parent_intent_id=pid,
+                                                **self._lease_kwargs(),
+                                            )
+                                        self.ledger.mark_flat_unexplained(
+                                            pid,
+                                            evidence=ev_missing,
+                                            **self._lease_kwargs(),
+                                        )
+                                        log.critical(
+                                            "%s FLAT_UNEXPLAINED (missing stop child %s, exchange flat): parent=%s inst=%s",
+                                            lane_norm, child_oid, pid, p_inst,
+                                        )
                     except Exception as exc:
                         log.warning("PROTECTED child poll skipped for %s (%s)", child_oid, type(exc).__name__)
 
@@ -1054,7 +1140,11 @@ class DeribitExecutionGateway:
             if not pid or pid in seen_ids:
                 continue
             fresh_p = self.ledger.get_intent(pid)
-            if fresh_p and Decimal(str(fresh_p.get("required_protection_quantity") or "0")) <= 0:
+            if (
+                fresh_p
+                and str(fresh_p.get("protection_state") or "") not in {"FLAT_VERIFIED", "FLAT_UNEXPLAINED"}
+                and Decimal(str(fresh_p.get("required_protection_quantity") or "0")) <= 0
+            ):
                 unresolved.append(fresh_p)
                 seen_ids.add(pid)
         if not unresolved:
@@ -1073,6 +1163,17 @@ class DeribitExecutionGateway:
                 cid = str(intent.get("client_order_id") or "")
                 inst = str(intent.get("instrument_id") or "")
                 if not cid:
+                    continue
+                if (
+                    str(intent.get("protection_state") or "") == "FLAT_UNEXPLAINED"
+                    and Decimal(str(intent.get("required_protection_quantity") or "0")) <= 0
+                ):
+                    # Never silently launder FLAT_UNEXPLAINED into FLAT_VERIFIED without real exit evidence.
+                    self.last_reconcile_still_blocking.append({
+                        "intent_id": str(intent.get("intent_id") or ""),
+                        "instrument_id": inst,
+                        "protection_state": "FLAT_UNEXPLAINED",
+                    })
                     continue
                 rows = [o for o in open_orders if str(o.get("label") or "") == cid]
                 hist_ok = False

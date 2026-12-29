@@ -1426,11 +1426,32 @@ def api_get_stored_report(report_id):
     buffer.seek(0)
     return send_file(buffer, mimetype="application/pdf", as_attachment=True, download_name=f"CryptoBot_Report_{report_id[:8]}.pdf")
 
+def _mask_email_for_api(raw: Any) -> str:
+    s = str(raw or "").strip()
+    if "@" not in s:
+        return s
+    local, dom = s.split("@", 1)
+    if len(local) <= 2:
+        masked_local = "*" * len(local)
+    else:
+        masked_local = local[0] + "***" + local[-1]
+    return f"{masked_local}@{dom}"
+
 @app.route("/api/email_tracker", methods=["GET"])
 def api_email_tracker():
     logs = get(EMAIL_TRACKER_FILE, [])
     if not isinstance(logs, list): logs = []
-    return jsonify(list(reversed(logs[-50:])))
+    sanitized = []
+    for row in reversed(logs[-50:]):
+        if isinstance(row, dict):
+            item = dict(row)
+            for k in ("recipient", "recipient_email", "email", "to"):
+                if item.get(k):
+                    item[k] = _mask_email_for_api(item[k])
+            sanitized.append(item)
+        else:
+            sanitized.append(row)
+    return jsonify(sanitized)
 
 @app.route("/api/download_report_pdf", methods=["POST", "OPTIONS"])
 def api_download_report_pdf():
